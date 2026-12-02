@@ -148,9 +148,18 @@ def avoiding_water(function: Callable) -> Callable:
     return wrapped
 
 
-def fence_drowning_death(state: Any, client: Any, death: Any, recovery: dict, position: Any, dimension: str) -> None:
-    """Record a drowning once per death so food searches avoid the spot."""
-    if not drowned(death) or not position:
+def fence_drowning_death(
+    state: Any, client: Any, death: Any, recovery: dict, position: Any, dimension: str,
+    aquatic: bool = False,
+) -> None:
+    """Record a drowning once per death so searches and relocations avoid it.
+
+    ``aquatic`` is the death block read before respawn. By the time recovery
+    reads the dead player's state it rarely still names the damage source:
+    live A1 fenced 4 of 104 drownings from 2026-11-04 to 12-01, and none at
+    the lake that killed it most.
+    """
+    if not (drowned(death) or aquatic) or not position:
         return
     try:
         spot = [int(position[axis]) for axis in ("x", "y", "z")]

@@ -647,7 +647,7 @@ class DeathRecoveryAction(BaseAction):
             )
             expected_critical = _critical_inventory(get_inventory(context.client))
             recovery_state = context.state.custom_data.setdefault("death_recovery", {})
-            fence_drowning_death(context.state, context.client, state, recovery_state, death_position, death_dimension)
+            fence_drowning_death(context.state, context.client, state, recovery_state, death_position, death_dimension, death_was_aquatic)
             pending_location = recovery_state.get("pending_location")
             resuming_pending = (
                 isinstance(pending_location, (list, tuple))

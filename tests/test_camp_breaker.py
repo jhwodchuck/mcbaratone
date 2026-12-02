@@ -27,6 +27,28 @@ def _client(x=100, y=64, z=-200):
     ))
 
 
+class _Lake:
+    """Bridge fake: the player's feet are in ``feet``; chat settings are kept."""
+
+    def __init__(self, feet="minecraft:grass_block", positions=((100, 64, -200),), dead=False):
+        self.feet, self.positions, self.dead = feet, list(positions), dead
+        self.chats = []
+
+    def dispatch(self, route, payload=None, **_kwargs):
+        if route == "get_state":
+            x, y, z = self.positions.pop(0) if len(self.positions) > 1 else self.positions[0]
+            return {"block_position": {"x": x, "y": y, "z": z}, "is_dead": self.dead}
+        if route == "get_block":
+            return {"id": self.feet}
+        if route == "chat":
+            self.chats.append(payload["message"])
+        return {}
+
+
+def _lake_client(**kwargs):
+    return SimpleNamespace(transport=_Lake(**kwargs))
+
+
 def test_repeated_identical_holds_accumulate():
     state = _state()
     for expected in range(1, 5):
@@ -153,14 +175,7 @@ def test_measured_relocation_clears_streak_when_route_reports_failure():
     state = _state()
     for _ in range(camp_breaker.CAMP_HOLD_LIMIT):
         camp_breaker.record_hold(state, "food 0<14")
-    positions = iter((100, 196))
-    client = SimpleNamespace(
-        transport=SimpleNamespace(
-            dispatch=lambda *_a, **_k: {
-                "block_position": {"x": next(positions), "y": 64, "z": -200}
-            }
-        )
-    )
+    client = _lake_client(positions=((100, 64, -200), (196, 64, -200)))
 
     moved = camp_breaker.break_camp(
         client, state, goto=lambda *_a, **_k: False
@@ -263,3 +278,87 @@ def test_a_corrupt_or_future_stamp_does_not_block_rescue(stamp):
     assert camp_breaker.self_rescue_if_escalated(
         _client(), state, _escalated(), goto=travel, now=1000.0)
     assert len(moves) == 1
+
+
+# -- a relocation must not end afloat (A1 2026-11-09..12-01) -------------------
+# A column goal counts a lake's surface as arrival; the route stops, nothing
+# swims, and the bot sinks. 65 of A1's 165 deaths came within 12 blocks of a
+# relocation column, mostly on lake beds at y 47-58.
+DISTANCE = camp_breaker.CAMP_BREAK_DISTANCE
+
+
+def _column(heading, x=100, z=-200):
+    return (x + heading[0] * DISTANCE, z + heading[1] * DISTANCE)
+
+
+def test_the_relocation_route_avoids_water_and_restores_it_after():
+    """With water avoided, a lake column ends the trip on its shore."""
+    client, during = _lake_client(), []
+
+    def travel(c, _x, _z, **_kwargs):
+        during.append(list(c.transport.chats))
+        return True
+
+    assert camp_breaker.break_camp(client, _state(), goto=travel)
+    (chats,) = during
+    assert chats[-1].startswith("#set blocksToAvoid ") and "minecraft:water" in chats[-1]
+    assert client.transport.chats[-1] == "#set reset blocksToAvoid", (
+        "Baritone saves #set, so a leaked ban would block later swims")
+
+
+@pytest.mark.parametrize("route_result", [True, False, RuntimeError("bridge reset")],
+                         ids=["arrived", "route-failed", "route-raised"])
+def test_a_relocation_that_ends_afloat_swims_to_dry_land(monkeypatch, route_result):
+    from baritone_client.common import surface_recovery
+
+    client, swims = _lake_client(feet="minecraft:water"), []
+
+    def swim(c, **kwargs):
+        swims.append((kwargs, list(c.transport.chats)))
+        return True
+
+    def travel(*_args, **_kwargs):
+        if isinstance(route_result, Exception):
+            raise route_result
+        return route_result
+
+    monkeypatch.setattr(surface_recovery, "reach_breathing_air", swim)
+    camp_breaker.break_camp(client, _state(), goto=travel)
+
+    (kwargs, chats_then), = swims
+    assert kwargs["require_stable_support"] is True, "stop on dry footing, not afloat"
+    assert kwargs["timeout"] == camp_breaker.SHORE_SWIM_TIMEOUT
+    assert chats_then[-1] == "#set reset blocksToAvoid", "the swim needs water routes back"
+
+
+@pytest.mark.parametrize("feet, dead", [("minecraft:grass_block", False), ("minecraft:water", True)],
+                         ids=["dry-land", "dead"])
+def test_no_swim_on_dry_land_or_after_death(monkeypatch, feet, dead):
+    from baritone_client.common import surface_recovery
+
+    monkeypatch.setattr(surface_recovery, "reach_breathing_air",
+                        lambda *_a, **_k: pytest.fail("nothing to swim from"))
+    assert camp_breaker.break_camp(
+        _lake_client(feet=feet, dead=dead), _state(), goto=lambda *_a, **_k: True)
+
+
+def test_a_column_fenced_by_an_earlier_drowning_is_skipped():
+    """Headings rotate around home, so one lake column recurs until fenced."""
+    state, targets = _state(), []
+    lake = _column(camp_breaker._HEADINGS[0])
+    state.custom_data["drowning_hazards"] = [
+        {"x": lake[0] + 5, "y": 47, "z": lake[1] - 4, "deaths": 9}]
+
+    assert camp_breaker.break_camp(
+        _client(), state, goto=lambda _c, x, z, **_k: targets.append((x, z)) or True)
+    assert targets == [_column(camp_breaker._HEADINGS[1])]
+
+
+def test_every_heading_fenced_stays_put():
+    state = _state()
+    state.custom_data["drowning_hazards"] = [
+        {"x": x, "y": 50, "z": z, "deaths": 1}
+        for x, z in map(_column, camp_breaker._HEADINGS)]
+
+    assert not camp_breaker.break_camp(
+        _client(), state, goto=lambda *_a, **_k: pytest.fail("every column drowns the bot"))
