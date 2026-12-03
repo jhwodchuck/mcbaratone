@@ -297,6 +297,30 @@ def test_nether_grave_recovery_uses_persisted_overworld_portal(monkeypatch):
     assert entered == [(-19, 85, -35)]
 
 
+def test_a_death_on_a_lake_bed_is_fenced_without_a_damage_source(monkeypatch):
+    """The death block, read before respawn, still shows the water."""
+    context = _context({"has_death_location": False})
+    transport = context.client.transport
+    bridge = transport.dispatch
+
+    def dispatch(route, payload):
+        if route == "get_block" and (payload["x"], payload["y"], payload["z"]) == (-66, 63, -125):
+            return {"id": "minecraft:water"}
+        return bridge(route, payload)
+
+    transport.dispatch = dispatch
+    # The fence is written before respawn; the grave trip is not under test.
+    monkeypatch.setattr(
+        death_recovery_action, "_respawn_after_death_area_clears",
+        lambda _client: ActionResult.fail("stopped at respawn"),
+    )
+
+    DeathRecoveryAction().execute(context)
+
+    assert context.state.custom_data["drowning_hazards"] == [
+        {"x": -66, "y": 63, "z": -125, "deaths": 1}]
+
+
 def test_death_recovery_falls_back_to_pre_respawn_position(monkeypatch):
     context = _context({"has_death_location": False})
     destinations = []

@@ -186,6 +186,17 @@ def test_drowning_death_is_fenced_once_per_death():
     assert len(state.custom_data[hazards.HAZARD_KEY]) == 1
 
 
+def test_a_death_in_water_is_fenced_once_the_damage_source_is_gone():
+    """Live A1 fenced 4 of 104 drownings: the dead state rarely names one."""
+    state, client = SimpleNamespace(custom_data={}), SimpleNamespace()
+    lake_bed = {"x": -313, "y": 47, "z": -104}
+    hazards.fence_drowning_death(state, client, {}, {}, lake_bed, "minecraft:overworld", aquatic=True)
+    assert client._drowning_hazards == ((-313, 47, -104),)
+
+    hazards.fence_drowning_death(state, client, {}, {}, {"x": 5, "y": 64, "z": 5}, "minecraft:overworld")
+    assert len(state.custom_data[hazards.HAZARD_KEY]) == 1, "a dry death with no source is not a drowning"
+
+
 def test_hunting_for_emergency_food_never_routes_through_water(monkeypatch):
     from baritone_client.common import emergency_food
 
