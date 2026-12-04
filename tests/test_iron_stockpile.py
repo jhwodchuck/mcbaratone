@@ -436,6 +436,129 @@ def test_armour_upkeep_offers_and_runs_the_iron_trip(bot, monkeypatch):
     assert ran == [1]
 
 
+def _house_loads_with_a_crafting_table_in_the_anchor(w):
+    w.blocks[(0, 69, 0)] = "minecraft:cobblestone"
+    w.blocks[(0, 70, 0)] = "minecraft:air"
+    w.blocks[(0, 71, 0)] = "minecraft:crafting_table"
+
+
+def _walk_and_prepare(monkeypatch, go_home):
+    calls = []
+
+    def prepare(*_args):
+        calls.append("prepare")
+        return "preparation deferred"
+
+    def goto(client, x, y, z, **kwargs):
+        assert (x, y, z) == (0, 70, 0) and callable(kwargs.pop("on_defense"))
+        calls.append(kwargs)
+        return go_home(client, kwargs)
+
+    monkeypatch.setattr("baritone_client.common.navigation.goto", goto)
+    monkeypatch.setattr("baritone_client.automator.iron_preparation.prepare_iron_inventory", prepare)
+    return calls
+
+
+@pytest.mark.parametrize("blocked", ["head", "floor"])
+def test_a_home_cell_no_player_fits_in_is_reached_at_any_stand_nearby(bot, monkeypatch, blocked):
+    if blocked == "head":  # live A1: the anchor ended up under a crafting table
+        _house_loads_with_a_crafting_table_in_the_anchor(bot)
+    else:  # a spill turned the floor into water
+        bot.blocks[(0, 69, 0)] = "minecraft:water"
+    bot.pos = (20, 70, 0)
+
+    def go_home(_client, _goal):
+        bot.pos = (3, 71, 0)  # a stand beside the house
+        return True
+
+    calls = _walk_and_prepare(monkeypatch, go_home)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000)
+    assert calls == [{"timeout": 300, "tolerance": 4.0, "radius": 4}, "prepare"]
+    assert not ok and "preparation deferred" in detail
+
+
+def test_an_unreadable_home_cell_is_tried_exactly_then_at_a_nearby_stand(bot, monkeypatch):
+    for dy in (-1, 0, 1):
+        bot.blocks[(0, 70 + dy, 0)] = "minecraft:void_air"  # far away, not loaded
+    bot.pos = (500, 70, 500)
+
+    def go_home(_client, goal):
+        if "radius" not in goal:
+            bot.pos = (4, 70, 3)  # stalled outside; the house is loaded now
+            _house_loads_with_a_crafting_table_in_the_anchor(bot)
+            return False
+        bot.pos = (3, 71, 0)
+        return True
+
+    calls = _walk_and_prepare(monkeypatch, go_home)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000)
+    assert calls == [
+        {"timeout": 300, "tolerance": 2.0},
+        {"timeout": 300, "tolerance": 4.0, "radius": 4},
+        "prepare",
+    ]
+    assert not ok and "preparation deferred" in detail
+
+
+@pytest.mark.parametrize("survival_abort", [True, False])
+def test_no_nearby_stand_after_a_survival_abort_or_while_the_cell_still_fits(bot, monkeypatch, survival_abort):
+    for dy in (-1, 0, 1):
+        bot.blocks[(0, 70 + dy, 0)] = "minecraft:void_air"
+    bot.pos = (500, 70, 500)
+
+    def go_home(client, _goal):
+        client._last_navigation_survival_abort = survival_abort
+        if survival_abort:
+            _house_loads_with_a_crafting_table_in_the_anchor(bot)
+        else:  # loaded and open: an exact goal that fails is not a blocked cell
+            for dy, block in ((-1, "minecraft:cobblestone"), (0, "minecraft:air"), (1, "minecraft:air")):
+                bot.blocks[(0, 70 + dy, 0)] = block
+        return False
+
+    calls = _walk_and_prepare(monkeypatch, go_home)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000)
+    assert calls == [{"timeout": 300, "tolerance": 2.0}]
+    assert not ok and "could not get home" in detail
+
+
+def test_a_nearby_stand_still_has_to_be_within_home_range(bot, monkeypatch):
+    _house_loads_with_a_crafting_table_in_the_anchor(bot)
+    bot.pos = (20, 70, 0)
+
+    def go_home(_client, _goal):
+        bot.pos = (1, 73, 0)  # on the roof: inside the goal radius, too high for home
+        return True
+
+    calls = _walk_and_prepare(monkeypatch, go_home)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000)
+    assert calls == [{"timeout": 300, "tolerance": 4.0, "radius": 4}]
+    assert not ok and "could not get home" in detail
+
+
+def test_the_walk_home_routes_around_water_and_restores_it(bot, monkeypatch):
+    bot.pos = (20, 70, 0)
+    chat, routing = [], []
+    real = bot.dispatch
+
+    def dispatch(route, payload):
+        if route == "chat":
+            chat.append(payload["message"])
+        return real(route, payload)
+
+    bot.transport = SimpleNamespace(dispatch=dispatch)
+
+    def go_home(client, _goal):
+        routing.append(getattr(client, "_avoiding_water", False))
+        bot.pos = (0, 70, 0)
+        return True
+
+    calls = _walk_and_prepare(monkeypatch, go_home)
+    iron_stockpile.run_supply_trip(bot, state(), now=1000)
+    assert calls[-1] == "prepare" and routing == [True]
+    assert chat[0].startswith("#set blocksToAvoid ") and "minecraft:water" in chat[0]
+    assert chat[-1] == "#set reset blocksToAvoid" and bot._avoiding_water is False
+
+
 def test_a_trip_starts_by_walking_home_when_the_bot_is_far_away(bot):
     with_ore(bot, 64)
     bot.pos = (500, 70, 500)  # nowhere near the base, so its chunks are unreadable
