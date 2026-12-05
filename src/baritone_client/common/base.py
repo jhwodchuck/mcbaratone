@@ -1299,13 +1299,33 @@ def _house_block_id(client, x: int, y: int, z: int) -> str:
         return ""
 
 
+#: Water needs no clearing before a placement: Minecraft replaces it with the
+#: placed block or door, and the placement harness already skips the break for
+#: liquids. ``break_block`` cannot remove water, so treating it as a wrong
+#: block blocked live A1's floor, wall and doorway repairs for days with
+#: "exact wrong target ... remained minecraft:water".
+_HOUSE_REPLACEABLE_WATER = frozenset({"minecraft:water", "minecraft:flowing_water"})
+_HOUSE_AIR = frozenset({"", "minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
+
+
 def _clear_wrong_house_target(
     client, x: int, y: int, z: int, requested_block: str
 ) -> bool:
     """Clear exactly one wrong occupied structure target under a build guard."""
     current = _house_block_id(client, x, y, z)
-    air_blocks = {"", "minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
-    if current in air_blocks or current == requested_block:
+    if current in _HOUSE_AIR or current == requested_block:
+        return True
+    if current in _HOUSE_REPLACEABLE_WATER:
+        return True
+    return _break_house_block(client, x, y, z, current)
+
+
+def _break_house_block(client, x: int, y: int, z: int, current: Optional[str] = None) -> bool:
+    """Break one exact block with digging enabled only for that block."""
+    if current is None:
+        current = _house_block_id(client, x, y, z)
+    air_blocks = _HOUSE_AIR
+    if current in air_blocks:
         return True
     # Breaking is mining: make the same tool guarantee gather_stone and
     # stone_descent make. A bare hand cannot clear deepslate inside the 12s
@@ -1406,7 +1426,8 @@ def _place_north_wall_door(client, x: int, y: int, z: int, item_id: str) -> bool
                 break
         for clear_y in (y, y + 1):
             block_id = _house_block_id(client, x, clear_y, z)
-            if block_id in _ALL_DOORS or block_id in air_blocks:
+            if (block_id in _ALL_DOORS or block_id in air_blocks
+                    or block_id in _HOUSE_REPLACEABLE_WATER):
                 continue
             client.transport.dispatch(
                 "break_block", {"x": int(x), "y": int(clear_y), "z": int(z)}
@@ -1417,8 +1438,9 @@ def _place_north_wall_door(client, x: int, y: int, z: int, item_id: str) -> bool
                     break
                 time.sleep(0.2)
             client.transport.dispatch("cancel", {})
+        # A door placed into water displaces it, so water counts as clear.
         doorway_clear = all(
-            _house_block_id(client, x, clear_y, z) in air_blocks
+            _house_block_id(client, x, clear_y, z) in air_blocks | _HOUSE_REPLACEABLE_WATER
             for clear_y in (y, y + 1)
         )
         client.transport.dispatch("chat", {"message": "#set allowBreak false"})
@@ -1486,6 +1508,106 @@ def _matches_house_role(block_id: str, role: str) -> bool:
     return block_id in _ALL_PLANKS
 
 
+#: Throwaway and natural blocks that never belong inside the starter house.
+#: Live A1 (2026-12-05): 21 of the 25 interior cells at head height held
+#: cobblestone or dirt. Every chest had a solid block on its lid, and
+#: Minecraft never opens a chest under one. The furnace sat in a sealed air
+#: pocket, and no crafting table had a free stand beside it. Furnishings are
+#: deliberately absent from this set: clearing may remove scaffolding, never
+#: storage, workstations, beds or lights.
+_HOUSE_INTERIOR_CLUTTER = frozenset({
+    "minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:dirt",
+    "minecraft:coarse_dirt", "minecraft:grass_block", "minecraft:gravel",
+    "minecraft:sand", "minecraft:netherrack", "minecraft:stone",
+    "minecraft:deepslate", "minecraft:andesite", "minecraft:diorite",
+    "minecraft:granite", "minecraft:tuff",
+})
+#: Blocks used to displace a water source before it is broken out again.
+_HOUSE_WATER_FILLERS = (
+    "minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:dirt",
+    "minecraft:netherrack",
+)
+#: Cells cleared per pass, keeping one pass inside the command budget.
+_HOUSE_INTERIOR_BATCH = 16
+
+
+def _house_interior_cells(x: int, y: int, z: int, size: int = 7, height: int = 4):
+    """Interior cells of the starter house, nearest the north doorway first.
+
+    Clearing in this order grows the open space inward from the door, so
+    each next block is beside space already cleared and the route to it
+    never has to cut through the shell.
+    """
+    door = (x + size // 2, y + 1, z + 1)
+    cells = [
+        (x + dx, y + dy, z + dz)
+        for dx in range(1, size - 1)
+        for dy in range(1, height)
+        for dz in range(1, size - 1)
+    ]
+    return sorted(cells, key=lambda cell: (
+        sum(abs(cell[axis] - door[axis]) for axis in range(3)), cell[1], cell[0], cell[2],
+    ))
+
+
+def house_interior_clutter(client, x: int, y: int, z: int):
+    """Return ``((x, y, z), block)`` for interior clutter and water, door first."""
+    found = []
+    for cell in _house_interior_cells(x, y, z):
+        block = _house_block_id(client, *cell)
+        if block in _HOUSE_INTERIOR_CLUTTER or block in _HOUSE_REPLACEABLE_WATER:
+            found.append((cell, block))
+    return found
+
+
+def _house_water_source(client, x: int, y: int, z: int) -> bool:
+    """Whether water here is a source; a bridge without state counts as one."""
+    try:
+        data = client.transport.dispatch(
+            "get_block", {"x": int(x), "y": int(y), "z": int(z)}
+        )
+    except Exception:
+        return False
+    state = data.get("state") if isinstance(data, dict) else None
+    return not isinstance(state, dict) or str(state.get("level", "0")) == "0"
+
+
+def clear_house_interior(client, x: int, y: int, z: int,
+                         budget: int = _HOUSE_INTERIOR_BATCH) -> bool:
+    """Dig throwaway clutter and standing water out of the house interior.
+
+    True only when a fresh survey finds the interior clear. One call works on
+    at most ``budget`` cells, doorway first. A water source is displaced with
+    a throwaway block that is then broken. Flowing water drains on its own
+    once no source feeds it, so it is left for the next survey.
+    """
+    clutter = house_interior_clutter(client, x, y, z)
+    if not clutter:
+        return True
+    print(f"Good house interior: {len(clutter)} cluttered cell(s); clearing up to {budget}")
+    worked = 0
+    for (cx, cy, cz), block in clutter:
+        if worked >= budget:
+            break
+        if block in _HOUSE_REPLACEABLE_WATER:
+            if not _house_water_source(client, cx, cy, cz):
+                continue
+            filler = first_available_item(client, _HOUSE_WATER_FILLERS)
+            if filler is None:
+                print("Good house interior: no throwaway block to displace standing water")
+                continue
+            worked += 1
+            if not robust_place(client, cx, cy, cz, filler):
+                continue
+            _break_house_block(client, cx, cy, cz)  # now holds the filler
+        else:
+            worked += 1
+            _break_house_block(client, cx, cy, cz, block)
+    remaining = house_interior_clutter(client, x, y, z)
+    print(f"Good house interior: {len(remaining)} cluttered cell(s) remain")
+    return not remaining
+
+
 def summarize_house_progress(client, x: int, y: int, z: int) -> dict[str, int | bool]:
     """Return the starter house's current completion state by block role."""
     from .house_progress import summarize_house_progress as summarize
@@ -1493,6 +1615,7 @@ def summarize_house_progress(client, x: int, y: int, z: int) -> dict[str, int | 
     return summarize(
         client, x, y, z, wait_for_chunk_loaded, _good_house_plan,
         _house_block_id, _matches_house_role, _house_door_aligned,
+        interior_clutter=house_interior_clutter,
     )
 
 
@@ -1796,6 +1919,13 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
         elif not door_present:
             print("No door available (doorway left open)")
 
+        # 5. Interior: scaffolding left inside seals chests and furnaces and
+        # leaves no stand beside a table, however complete the shell is.
+        # One bounded batch per pass; the return value stays structural so
+        # BASE_CONSTRUCTION and ENCHANTING do not count clutter as a failed
+        # shell repair. House upkeep keeps returning until the interior is clear.
+        interior_clear = clear_house_interior(client, x, y, z)
+
         # Verify the world, not command return values.  This counts blocks
         # retained from previous attempts and catches commands that returned
         # success without putting the requested block at the target.
@@ -1816,7 +1946,8 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
             f"Good House verified: {total_correct}/{len(plan)} blocks "
             f"(floor={floor_correct}/49 walls={shell_correct}/70 "
             f"roof={roof_correct}/49 repairs={repaired} failed={failed} "
-            f"door={'yes' if door_placed else 'no'})"
+            f"door={'yes' if door_placed else 'no'} "
+            f"interior={'clear' if interior_clear else 'cluttered'})"
         )
         # A starter house is a survival boundary, not a cosmetic build.  The
         # old 95% threshold accepted holes in the floor and exterior wall; the
