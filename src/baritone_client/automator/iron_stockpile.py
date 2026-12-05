@@ -245,6 +245,49 @@ def _near(client: Any, anchor: Tuple[int, int, int], distance: float) -> bool:
         return False
 
 
+def _home_cell_fits(client: Any, anchor: Tuple[int, int, int]) -> Optional[bool]:
+    """Whether a player fits in the anchor cell; None while it is unreadable."""
+    from ..common.escape_recovery import _passable
+
+    x, y, z = anchor
+    floor, feet, head = (_block(client, x, y + dy, z) for dy in (-1, 0, 1))
+    if any(block in ("", "minecraft:void_air") for block in (floor, feet, head)):
+        return None
+    solid_floor = not _passable(floor) and floor not in ("minecraft:water", "minecraft:lava")
+    return solid_floor and _passable(feet) and _passable(head)
+
+
+def _walk_home(client: Any, anchor: Tuple[int, int, int]) -> bool:
+    """Reach home for storage preparation, routing around water.
+
+    Normally that means the anchor cell itself: a bot below the house must
+    climb out exactly and never count a cave under the floor as home. But the
+    anchor is a remembered cell, not a promise that a player still fits there.
+    Live A1's (-411,79,-12) ended up inside the starter house under a crafting
+    table, so the exact goal stalled within seconds 70-100 times a day
+    (2026-11-29..12-04) and almost no trip started. When the cell provably
+    cannot hold a player, any stand within ``HOME_RANGE`` is home.
+
+    The same walk once crossed a lake from a relocation column; a drowned
+    attacked mid-swim and the bot sank.
+    """
+    from ..common.navigation import goto, recovery_navigation_defense
+    from ..common.water_hazards import avoiding_water
+
+    @avoiding_water
+    def walk(_client: Any, **goal: Any) -> bool:
+        return bool(goto(_client, *anchor, timeout=300,
+                         on_defense=lambda: recovery_navigation_defense(_client), **goal))
+
+    if _home_cell_fits(client, anchor) is not False:
+        if walk(client, tolerance=2.0) and _near(client, anchor, HOME_RANGE):
+            return True
+        # Far-away chunks read as unknown; the walk may have loaded the house.
+        if getattr(client, "_last_navigation_survival_abort", False) or _home_cell_fits(client, anchor) is not False:
+            return False
+    return walk(client, tolerance=HOME_RANGE, radius=int(HOME_RANGE)) and _near(client, anchor, HOME_RANGE)
+
+
 def _at_cell(client: Any, target: Tuple[int, int, int]) -> bool:
     position = _live(client).get("block_position") or {}
     try:
@@ -292,7 +335,7 @@ def _schedule(rec: dict, now: float, ok: bool) -> None:
 
 def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
     """One bounded trip. Returns the scheduler's (success, detail, before, after)."""
-    from ..common.navigation import goto, recovery_navigation_defense
+    from ..common.navigation import goto
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..common.tunnel_miner import MineAbort, TunnelMiner, route_travel_seconds
     from ..common.tunnel_planner import loop_erase
@@ -315,9 +358,7 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
 
     if anchor is not None and not _near(client, anchor, HOME_RANGE):
         # Storage preparation needs actual home arrival, even after a short flee.
-        if (not goto(client, *anchor, timeout=300, tolerance=2.0,
-                     on_defense=lambda: recovery_navigation_defense(client))
-                or not _near(client, anchor, HOME_RANGE)):
+        if not _walk_home(client, anchor):
             return done(False, "could not get home to start a mining trip", retry_after=600.0)
     _make_room(client, state)
     from .iron_preparation import prepare_iron_inventory
