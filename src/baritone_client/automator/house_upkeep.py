@@ -112,7 +112,8 @@ def run_house_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
 
     Returns the scheduler's (success, detail, before, after) contract, where
     before/after are the world-verified block+door count out of 169
-    (168 planned blocks plus the door).
+    (168 planned blocks plus the door). A pass that only clears interior
+    clutter also succeeds; ``detail`` reports the clutter left.
     """
     from ..common import base as house_utils
     from ..common.navigation import goto
@@ -152,22 +153,30 @@ def run_house_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     # and the closing `after > before` test then reported a successful repair
     # for a house that was already standing and had not been touched.
     before, progress = _survey()
+    clutter_before = int(progress.get("interior_clutter", 0) or 0)
+    # A complete shell full of scaffolding is not a usable house: its chests
+    # and furnace cannot be opened, so it still needs a repair pass.
     if (before == 169 and progress["floor"] == 49 and progress["shell"] == 70
-            and progress["roof"] == 49 and progress["door_present"] is True):
+            and progress["roof"] == 49 and progress["door_present"] is True
+            and clutter_before == 0):
         _mark_house_repaired(state)
         return False, "starter house structure freshly verified complete", before, before
     complete = house_utils.build_good_house(client, x, y, z)
     after, progress = _survey()
-    if complete:
+    clutter_after = int(progress.get("interior_clutter", 0) or 0)
+    # build_good_house reports the shell only; it clears one bounded batch of
+    # clutter per pass, so keep coming back until the interior is clear too.
+    if complete and clutter_after == 0:
         _mark_house_repaired(state)
 
     detail = (
         f"starter house floor={progress['floor']}/{progress['floor_total']} "
         f"walls={progress['shell']}/{progress['shell_total']} "
         f"roof={progress['roof']}/{progress['roof_total']} "
-        f"door={'yes' if progress['door_present'] else 'no'}"
+        f"door={'yes' if progress['door_present'] else 'no'} "
+        f"interior clutter={clutter_after}"
     )
-    if after > before:
+    if after > before or clutter_after < clutter_before:
         return True, detail, before, after
     return False, detail, before, after
 

@@ -15,8 +15,10 @@ def summarize_house_progress(
     block_id: Callable[..., str],
     matches_role: Callable[[str, str], bool],
     door_aligned: Callable[..., bool],
+    *,
+    interior_clutter: Callable[..., Any] | None = None,
 ) -> dict[str, int | bool]:
-    """Count complete starter-house blocks by their structural role."""
+    """Count complete starter-house blocks by role, plus interior clutter."""
     wait_for_chunk(client, x, y, z)
     totals = {"floor": 0, "shell": 0, "roof": 0}
     complete = {"floor": 0, "shell": 0, "roof": 0}
@@ -24,6 +26,9 @@ def summarize_house_progress(
         totals[role] += 1
         complete[role] += int(matches_role(block_id(client, tx, ty, tz), role))
     return {
+        "interior_clutter": (
+            len(interior_clutter(client, x, y, z)) if interior_clutter else 0
+        ),
         "floor": complete["floor"],
         "shell": complete["shell"],
         "roof": complete["roof"],
