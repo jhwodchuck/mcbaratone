@@ -116,6 +116,7 @@ def run_house_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     clutter also succeeds; ``detail`` reports the clutter left.
     """
     from ..common import base as house_utils
+    from ..common.house_clearing import clear_house_interior
     from ..common.navigation import goto
 
     origin = _house_origin(state)
@@ -162,10 +163,12 @@ def run_house_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
         _mark_house_repaired(state)
         return False, "starter house structure freshly verified complete", before, before
     complete = house_utils.build_good_house(client, x, y, z)
+    # build_good_house is the shell only. Interior clearing works one bounded
+    # batch per pass, so keep coming back until the interior is clear too.
+    if clutter_before:
+        clear_house_interior(client, x, y, z)
     after, progress = _survey()
     clutter_after = int(progress.get("interior_clutter", 0) or 0)
-    # build_good_house reports the shell only; it clears one bounded batch of
-    # clutter per pass, so keep coming back until the interior is clear too.
     if complete and clutter_after == 0:
         _mark_house_repaired(state)
 

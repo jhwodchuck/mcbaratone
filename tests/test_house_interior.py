@@ -15,7 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from baritone_client.automator import house_upkeep
-from baritone_client.common import base
+from baritone_client.common import base, house_clearing
 
 ORIGIN = (10, 64, 20)
 DOOR = (ORIGIN[0] + 3, ORIGIN[1] + 1, ORIGIN[2])
@@ -52,6 +52,7 @@ class _World:
     def __init__(self, blocks):
         self.blocks = dict(blocks)
         self.calls = []
+        self.chats = []
 
     def block(self, key):
         value = self.blocks.get(key, "minecraft:air")
@@ -61,6 +62,8 @@ class _World:
         payload = payload or {}
         key = tuple(payload.get(axis) for axis in ("x", "y", "z"))
         self.calls.append((command, key))
+        if command == "chat":
+            self.chats.append(payload.get("message"))
         if command == "get_block":
             block_id, state = self.block(key)
             return {"id": block_id, **({"state": state} if state else {})}
@@ -166,16 +169,16 @@ def test_interior_clutter_is_cleared_from_the_doorway_inward_and_furnishings_kep
     }
     world = _World({**{cell: "minecraft:cobblestone" for cell in clutter}, **furnishings})
 
-    assert base.clear_house_interior(_client(world), *ORIGIN)
+    assert house_clearing.clear_house_interior(_client(world), *ORIGIN)
     assert world.broken() == [(13, 65, 21), (13, 66, 21), (12, 65, 22), (15, 67, 25)]
     assert all(world.blocks[cell] == block for cell, block in furnishings.items())
 
 
 def test_one_pass_clears_a_bounded_batch_nearest_the_doorway(clock):
-    interior = base._house_interior_cells(*ORIGIN)
+    interior = house_clearing.interior_cells(*ORIGIN)
     world = _World({cell: "minecraft:dirt" for cell in interior[:20]})
 
-    assert not base.clear_house_interior(_client(world), *ORIGIN, budget=16)
+    assert not house_clearing.clear_house_interior(_client(world), *ORIGIN, budget=16)
     assert world.broken() == interior[:16]
     assert sorted(world.blocks) == sorted(interior[16:20])
 
@@ -191,7 +194,7 @@ def test_a_water_source_is_displaced_then_dug_out_and_flowing_water_left_to_drai
         base, "count_item", lambda _c, item: 5 if item == "minecraft:cobblestone" else 0
     )
 
-    assert not base.clear_house_interior(_client(world), *ORIGIN)
+    assert not house_clearing.clear_house_interior(_client(world), *ORIGIN)
     assert placed == [(source, "minecraft:cobblestone")]
     assert world.broken() == [source]
     assert source not in world.blocks
@@ -206,29 +209,32 @@ def test_without_a_throwaway_block_the_source_waits_for_a_later_pass(
     monkeypatch.setattr(base, "count_item", lambda *_a: 0)
     monkeypatch.setattr(base, "robust_place", lambda *_a: pytest.fail("nothing to place"))
 
-    assert not base.clear_house_interior(_client(world), *ORIGIN)
+    assert not house_clearing.clear_house_interior(_client(world), *ORIGIN)
     assert world.broken() == []
 
 
-def test_each_house_pass_clears_one_batch_and_still_reports_the_shell(
-    monkeypatch, clock, capsys,
-):
-    interior = base._house_interior_cells(*ORIGIN)
+def test_a_clearing_pass_hands_breaking_back_on_when_it_is_done(clock):
+    world = _World({(13, 65, 21): "minecraft:cobblestone"})
+
+    assert house_clearing.clear_house_interior(_client(world), *ORIGIN)
+    assert world.broken() == [(13, 65, 21)]
+    # Each break opens and closes its own window inside a guard that holds
+    # breaking off; the pass must not leave every later task unable to mine.
+    assert world.chats[0] == "#set allowBreak false"
+    assert world.chats[-1] == "#set allowBreak true"
+
+
+def test_build_good_house_still_leaves_the_interior_alone(monkeypatch, clock):
+    """BASE_CONSTRUCTION and ENCHANTING keep their old shell-only build."""
+    interior = house_clearing.interior_cells(*ORIGIN)
     blocks = _complete_shell()
-    blocks.update({cell: "minecraft:cobblestone" for cell in interior[:17]})
+    blocks.update({cell: "minecraft:cobblestone" for cell in interior[:3]})
     world = _World(blocks)
     monkeypatch.setattr(base, "count_item", lambda *_a: 9)
     monkeypatch.setattr(base, "wait_for_safe_daylight", lambda *_a, **_k: True)
 
-    # Clutter is not a failed shell repair: BASE_CONSTRUCTION and ENCHANTING
-    # read this result, and must not burn repair attempts on scaffolding.
     assert base.build_good_house(_client(world), *ORIGIN)
-    assert world.broken() == interior[:16]
-    assert "interior=cluttered" in capsys.readouterr().out
-
-    assert base.build_good_house(_client(world), *ORIGIN)
-    assert world.broken() == interior[:17]
-    assert "interior=clear" in capsys.readouterr().out
+    assert world.broken() == []
 
 
 def test_the_survey_counts_interior_clutter_and_water_but_not_furnishings():
@@ -246,25 +252,30 @@ def test_the_survey_counts_interior_clutter_and_water_but_not_furnishings():
     assert (progress["floor"], progress["shell"], progress["roof"]) == (49, 70, 49)
 
 
-def _upkeep(monkeypatch, surveys, build):
+def _upkeep(monkeypatch, surveys, build, cleared=None, **shell_overrides):
     state = SimpleNamespace(custom_data={"structures": {"starter_house": {"origin": list(ORIGIN)}}})
     shell = {"floor": 49, "shell": 70, "roof": 49, "floor_total": 49,
-             "shell_total": 70, "roof_total": 49, "door_present": True}
+             "shell_total": 70, "roof_total": 49, "door_present": True, **shell_overrides}
     progress = iter([{**shell, "interior_clutter": count} for count in surveys])
     monkeypatch.setattr(base, "summarize_house_progress", lambda *_a: next(progress))
     monkeypatch.setattr(base, "build_good_house", build)
+    monkeypatch.setattr(
+        house_clearing, "clear_house_interior",
+        lambda *_a: (cleared if cleared is not None else []).append(_a[1:]) or False,
+    )
     monkeypatch.setattr("baritone_client.common.navigation.goto", lambda *_a, **_k: True)
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
     return house_upkeep.run_house_upkeep(client, state), state
 
 
 def test_upkeep_repairs_a_complete_shell_full_of_scaffolding(monkeypatch):
-    calls = []
+    calls, cleared = [], []
     (success, detail, before, after), state = _upkeep(
-        monkeypatch, [40, 40, 24], lambda *_a: calls.append(1) or True
+        monkeypatch, [40, 40, 24], lambda *_a: calls.append(1) or True, cleared
     )
 
     assert calls == [1]
+    assert cleared == [ORIGIN]
     assert success and before == after == 169
     assert "interior clutter=24" in detail
     assert not house_upkeep._house_repaired(state)
@@ -278,3 +289,15 @@ def test_upkeep_marks_the_house_repaired_only_once_the_interior_is_clear(monkeyp
     assert success
     assert "interior clutter=0" in detail
     assert house_upkeep._house_repaired(state)
+
+
+def test_upkeep_skips_the_interior_pass_when_the_near_survey_is_clear(monkeypatch):
+    builds, cleared = [], []
+    (success, _detail, _before, _after), state = _upkeep(
+        monkeypatch, [0, 0, 0], lambda *_a: builds.append(1) or False, cleared, roof=40
+    )
+
+    assert builds == [1]
+    assert cleared == []
+    assert not success
+    assert not house_upkeep._house_repaired(state)
