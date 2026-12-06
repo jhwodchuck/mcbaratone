@@ -162,11 +162,14 @@ def run_house_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
             and clutter_before == 0):
         _mark_house_repaired(state)
         return False, "starter house structure freshly verified complete", before, before
-    complete = house_utils.build_good_house(client, x, y, z)
     # build_good_house is the shell only. Interior clearing works one bounded
     # batch per pass, so keep coming back until the interior is clear too.
+    # Clear first: Baritone may dig through a wall to reach an interior cell
+    # (live on A1 2026-12-05, two wall blocks beside the door), and the shell
+    # repair that follows closes the hole in the same pass.
     if clutter_before:
         clear_house_interior(client, x, y, z)
+    complete = house_utils.build_good_house(client, x, y, z)
     after, progress = _survey()
     clutter_after = int(progress.get("interior_clutter", 0) or 0)
     if complete and clutter_after == 0:
