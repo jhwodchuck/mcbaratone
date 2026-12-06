@@ -281,6 +281,15 @@ def test_upkeep_repairs_a_complete_shell_full_of_scaffolding(monkeypatch):
     assert not house_upkeep._house_repaired(state)
 
 
+def test_upkeep_clears_the_interior_before_repairing_the_shell(monkeypatch):
+    # Baritone can dig through a wall to reach an interior cell; the shell
+    # repair has to come after the clearing so it closes that hole.
+    order = []
+    _upkeep(monkeypatch, [40, 40, 24], lambda *_a: order.append("shell") or True, order)
+
+    assert order == [ORIGIN, "shell"]
+
+
 def test_upkeep_marks_the_house_repaired_only_once_the_interior_is_clear(monkeypatch):
     (success, detail, _before, _after), state = _upkeep(
         monkeypatch, [3, 3, 0], lambda *_a: True
