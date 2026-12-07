@@ -6,6 +6,7 @@ import pytest
 
 from baritone_client.common import tunnel_miner as tm
 from baritone_client.common import tunnel_planner as tp
+from baritone_client.common.resources import equip_best_pickaxe as REAL_EQUIP_BEST_PICKAXE
 
 AIR = "minecraft:air"
 STONE = "minecraft:stone"
@@ -710,6 +711,43 @@ def test_dig_keeps_pickaxe_return_reserve(world, remaining):
     else:
         miner.dig(target)
         assert len(world.dug) == 1
+
+
+def test_a_spent_pickaxe_first_on_the_hotbar_does_not_block_a_fresh_one(world, monkeypatch):
+    """Live A1 2026-12-07: a stone pickaxe with 19 uses left in hotbar slot 0
+    and a new one in slot 35. Equipping by id held the spent one, and seven
+    trips aborted on their first block ("pickaxe return reserve", 0 moves)."""
+    from baritone_client.common import resources
+
+    monkeypatch.setattr(resources, "equip_best_pickaxe", REAL_EQUIP_BEST_PICKAXE)
+    pick = {"id": "minecraft:stone_pickaxe", "count": 1, "max_damage": 131}
+    slots = {0: dict(pick, damage=112), 35: dict(pick, damage=0)}
+    slots.update({n: {"id": "minecraft:bow", "count": 1} for n in range(1, 9)})
+    held = [0]
+    original = world.transport.dispatch
+
+    def dispatch(route, payload):
+        if route == "get_inventory":
+            rows = [dict(item, slot=slot) for slot, item in sorted(slots.items())]
+            return {"inventory": rows, "snapshot_valid": True, "selected_slot": held[0]}
+        if route == "select_slot":
+            held[0] = payload["slot"]
+            return {}
+        if route == "inventory_click":
+            source, hotbar = payload["slot"], payload["button"]
+            slots[source], slots[hotbar] = slots[hotbar], slots[source]
+            return {}
+        if route == "close_screen":
+            return {}
+        return original(route, payload)
+
+    world.transport.dispatch = dispatch
+    miner = make_miner(world)
+
+    miner.dig((0, 69, 0))
+
+    assert len(world.dug) == 1
+    assert slots[held[0]]["damage"] == 0
 
 
 @pytest.mark.parametrize("case", ["missing", "boolean", "error", "stale", "selected", "wrong_tool", "mapping", "duplicate"])

@@ -112,14 +112,14 @@ def find_item_slot(client, item_id: str) -> Optional[int]:
         return None
 
 
-def select_item(client, item_id: str, allow_swap: bool = False) -> bool:
+def select_item(client, item_id: str, allow_swap: bool = False, *, slot: Optional[int] = None) -> bool:
     """
     Select item in hotbar.
-    
+
     Args:
         item_id: Item to select
         allow_swap: If True, swap item from inventory to hotbar if needed
-        
+        slot: Only the stack in this exact slot; two stacks can differ in wear
     Returns:
         True if item found and selected
     """
@@ -127,9 +127,9 @@ def select_item(client, item_id: str, allow_swap: bool = False) -> bool:
     data = response.get("data", response) if isinstance(response, dict) else {}
     inventory = data.get("inventory", []) if isinstance(data, dict) else []
     carried = [
-        entry
-        for entry in inventory
+        entry for entry in inventory
         if entry.get("id") == item_id and int(entry.get("count", 0)) > 0
+        and (slot is None or int(entry.get("slot", -1)) == slot)
     ]
     if not carried:
         return False
