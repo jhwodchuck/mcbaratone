@@ -48,6 +48,8 @@ TORCH_EVERY = 7
 #: Kept inside the planner's window: a cell more than 6 blocks from the bot is unplannable.
 PLAN_MOVES = 5
 MAX_TRAIL = 400
+#: Steps a trip may back up its own tunnel when no ore plans from the cell it is in.
+BACKTRACK_STEPS = 6
 MIN_FREE_SLOTS = 3
 PICKAXE_RETURN_RESERVE = 32
 MINING_PICKAXES = {f"minecraft:{tier}_pickaxe" for tier in ("stone", "iron", "diamond", "netherite")}
@@ -131,6 +133,8 @@ class TunnelMiner:
             (cell[0], cell[1] - 1, cell[2]) for cell in self.trail
         }
         self.skip: Set[Cell] = set()
+        #: Skipped only because no route reached them from where the bot stood.
+        self._unplanned: Set[Cell] = set()
         self.stats = TripStats()
         self._since_torch = 0
         self._torch_failures = 0
@@ -565,6 +569,31 @@ class TunnelMiner:
             return True
         return False
 
+    def _back_up(self, here: Cell) -> bool:
+        """Step one cell back along our own tunnel after no route left ``here``.
+
+        Each target is tried through single waypoint cells a few staircase
+        steps away, so the cell the bot stands in decides where they land.
+        Live A1 2026-12-05..07: the saved route ended beside a cave, every
+        waypoint toward the nearest ores landed in cave air or gravel, and
+        trip after trip walked down, found no route and walked home with no
+        iron. One step back the same ores planned through solid stone.
+
+        The trail keeps the dead end until a move from the new cell cuts it
+        off, so a back-up that finds nothing leaves the saved route as it
+        was. Ores that only failed to plan from the old cell get another try;
+        ores judged unsafe stay skipped.
+        """
+        trail = loop_erase(self.trail)
+        if here not in trail or trail.index(here) < 2:
+            return False  # never back out past the first step below the entrance
+        previous = trail[trail.index(here) - 1]
+        print(f"TUNNEL MINER: no route from {here}; backing up to {previous}")
+        self._hop([previous])
+        self.skip -= self._unplanned
+        self._unplanned.clear()
+        return True
+
     def _protected_floors(self, here: Cell) -> Set[Cell]:
         """Floors for the complete saved/current route, across plan batches."""
         return self._protected_floor_cells | {
@@ -575,6 +604,7 @@ class TunnelMiner:
     def mine(self, raw_goal: int, raw_now: Callable[[], int]) -> str:
         """Dig toward iron until the goal, the clock or a safety limit."""
         misses = 0
+        backtracks = 0
         while True:
             self.check()
             if raw_now() >= raw_goal:
@@ -608,7 +638,9 @@ class TunnelMiner:
             ) if goals else None
             if goals and not path:
                 # Unreachable from here: forget ores we could have planned to.
-                self.skip.update(o for o in ores if any(view.inside(c) for c in approach_cells(o)))
+                unreachable = {o for o in ores if any(view.inside(c) for c in approach_cells(o))}
+                self.skip |= unreachable
+                self._unplanned |= unreachable
             if not path:
                 target = self.pick_target(here)
                 if target is None:
@@ -626,8 +658,13 @@ class TunnelMiner:
                             break
                 if not path:
                     self.skip.add(target)
+                    self._unplanned.add(target)
                     misses += 1
                     if misses >= 3:
+                        if backtracks < BACKTRACK_STEPS and self._back_up(here):
+                            backtracks += 1
+                            misses = 0
+                            continue
                         return "no safe route"
                     continue
             misses = 0

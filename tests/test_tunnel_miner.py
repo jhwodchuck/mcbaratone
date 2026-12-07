@@ -610,6 +610,56 @@ def test_retreat_never_turns_a_broken_step_into_mining(world):
     assert miner.trail == MID_SPINE
 
 
+LONG_SPINE = [(i, 70 - i, 0) for i in range(11)]
+FAR_IRON = [(10, 56, 15), (11, 56, 15), (10, 56, 16)]  # out of view: only find_blocks sees them
+
+
+def _cave(world, xs, ys, zs):
+    cells = {(x, y, z) for x in xs for y in ys for z in zs}
+    for cell in cells:
+        world.blocks.pop(cell, None)
+    return cells
+
+
+def test_a_route_end_whose_waypoints_all_land_in_a_cave_backs_up_and_mines(world, capsys):
+    """Live A1 2026-12-05..07: 31 trips in 32 hours ended 'no safe route' at one route end."""
+    _open_spine(world, LONG_SPINE)
+    # Every waypoint from (10, 60, 0) toward the far ores lands in this pocket;
+    # one step back they land in the stone beside it.
+    cave = _cave(world, [10], range(56, 59), range(3, 6))
+    for cell in FAR_IRON:
+        world.blocks[cell] = IRON
+    miner = make_miner(world, spine=LONG_SPINE)
+    miner.descend(LONG_SPINE)
+
+    reason = miner.mine(1, lambda: world.raw_iron)
+
+    assert reason == "quota" and world.raw_iron == 1
+    assert "no route from (10, 60, 0); backing up to (9, 61, 0)" in capsys.readouterr().out
+    assert (10, 60, 0) not in tp.loop_erase(miner.trail)  # the dead end left the saved route
+    assert not cave & {cell for cell, _b in world.dug}
+    assert miner.retreat() is True and world.pos == ENTRANCE
+
+
+@pytest.mark.parametrize("spine,backups", [(LONG_SPINE, tm.BACKTRACK_STEPS), (LONG_SPINE[:3], 1)])
+def test_backing_up_is_bounded_and_keeps_the_route_when_nothing_plans(world, capsys, spine, backups):
+    _open_spine(world, spine)
+    _cave(world, range(-20, 21), range(40, 67), range(3, 9))  # a cave wall between route and ore
+    for cell in FAR_IRON:
+        world.blocks[cell] = IRON
+    miner = make_miner(world, spine=spine)
+    miner.descend(spine)
+
+    reason = miner.mine(1, lambda: world.raw_iron)
+
+    assert reason == "no safe route" and world.dug == []
+    assert capsys.readouterr().out.count("backing up to") == backups
+    # Never backs out past the first step below the entrance.
+    assert world.pos == spine[len(spine) - 1 - backups] and spine.index(world.pos) >= 1
+    assert tp.loop_erase(miner.trail) == spine  # the saved route is kept as it was
+    assert miner.retreat() is True and world.pos == ENTRANCE
+
+
 def test_retreat_walks_each_recorded_cell_and_proves_the_entrance(world):
     spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
     for frm, to in zip(spine, spine[1:]):
