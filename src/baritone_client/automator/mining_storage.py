@@ -135,6 +135,13 @@ def _bank(client, state, x, y, z, required, items, retains):
             print(f"IRON PREPARATION: local chest interaction rejected ({exc})")
             may_expand = False
             continue
+        if free_slots(client) < required and _at_home(client, anchor):
+            from .spent_gear import bank_spent_gear
+
+            try:
+                bank_spent_gear(client, chest, state=state)  # worn tools no bank list names
+            except CommandError as exc:
+                print(f"IRON PREPARATION: spent-gear interaction rejected ({exc})")
         if free_slots(client) >= required:
             return True
         if not _at_home(client, anchor):

@@ -42,6 +42,9 @@ def home(monkeypatch):
         return 4
     monkeypatch.setattr("baritone_client.common.inventory.deposit_excess_to_chest", deposit)
     monkeypatch.setattr("baritone_client.common.tunnel_miner.free_slots", lambda _c: observed.free)
+    observed.spent = []  # chests offered spent tools; the tests below opt in
+    monkeypatch.setattr("baritone_client.automator.spent_gear.bank_spent_gear",
+                        lambda _c, chest, **_k: observed.spent.append(chest) or 0)
     return client, state, anchor, blocks, stock, actions, observed
 
 
@@ -122,6 +125,47 @@ def test_existing_overflow_is_reused_without_new_gather_or_build(home):
     home[3][(5, 71, 1)] = "minecraft:chest"
     assert bank(home)
     assert [a[0] for a in home[5]] == ["deposit"]
+
+
+def test_spent_tools_banked_at_an_existing_chest_make_room_without_expansion(home, monkeypatch):
+    """Live A1 2026-12-07: nothing carried was on a bank list, so every chest
+    moved 0 stacks. Five spent tool stacks banked by wear made the room."""
+    chest = (5, 71, 1)
+    home[1].custom_data["mining_storage"] = {"chest": list(chest)}
+    home[3][chest] = "minecraft:chest"
+    home[6].bank = False  # the by-id bank list matches nothing
+    home[6].free = 9
+
+    def bank_spent(_c, at, *, state):
+        assert state is home[1]
+        home[6].spent.append(at)
+        home[6].free += 5
+        return 5
+
+    monkeypatch.setattr("baritone_client.automator.spent_gear.bank_spent_gear", bank_spent)
+    monkeypatch.setattr(storage, "_full", lambda *_a: pytest.fail("room was made; no full-chest check"))
+    assert bank(home)
+    assert home[6].spent == [chest]
+    assert [a[0] for a in home[5]] == ["deposit"]
+
+
+def test_spent_tools_are_not_offered_once_the_bank_list_made_room(home):
+    chest = (5, 71, 1)
+    home[1].custom_data["mining_storage"] = {"chest": list(chest)}
+    home[3][chest] = "minecraft:chest"
+    assert bank(home)
+    assert home[6].spent == []
+
+
+def test_spent_tools_are_never_banked_away_from_a_safe_home(home, monkeypatch):
+    chest = (5, 71, 1)
+    home[1].custom_data["mining_storage"] = {"chest": list(chest)}
+    home[3][chest] = "minecraft:chest"
+    home[6].bank = False
+    checks = iter([True, False, False])  # safe for the deposit, then not
+    monkeypatch.setattr(storage, "_at_home", lambda *_a: next(checks, False))
+    assert not bank(home)
+    assert home[6].spent == []
 
 
 def test_occupied_corners_can_use_an_observed_wall_cell(home):

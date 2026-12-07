@@ -607,3 +607,8 @@ def test_a_route_that_lost_its_first_steps_is_entered_at_the_first_intact_step(b
     assert (21, 70, 0) in arrivals and (16, 70, 0) not in arrivals, "walk to step 5, the first supported step"
     assert walked[0][0] == (21, 70, 0) and len(walked[0]) == 7
     assert st.custom_data[iron_stockpile.KEY]["entrance"] == spine[0], "the surface entrance still anchors the miner"
+
+
+def test_amethyst_is_banked_as_clutter_before_a_trip():
+    """No phase uses amethyst; on A1 2026-12-07 it held 2 of 27 used slots."""
+    assert {"minecraft:amethyst_shard", "minecraft:amethyst_block"} <= iron_stockpile.CLUTTER
