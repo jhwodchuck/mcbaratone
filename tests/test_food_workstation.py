@@ -44,7 +44,7 @@ class _Client:
         if route == "select_slot":
             self.selected = _payload["slot"]
             return {"accepted": True}
-        if route == "look_at":
+        if route in ("look_at", "close_screen"):
             return {"accepted": True}
         if route == "use_item":
             if self.use_closes:
