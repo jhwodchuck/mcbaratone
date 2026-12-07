@@ -232,6 +232,12 @@ def _open_from_side(client, origin, side):
     return _pulse_door_from_side(client, origin, side, want_open=True)
 
 
+def _refused(side, want_open, reason):
+    """Name the check that stopped a door pulse; every refusal was silent."""
+    print(f"HOUSE DOOR: {'opening' if want_open else 'closing'} from {side} refused: {reason}")
+    return False
+
+
 def close_house_door_from_inside(client, origin):
     """Close the saved-house door with one aimed, observed pulse from inside.
 
@@ -253,29 +259,29 @@ def _pulse_door_from_side(client, origin, side, *, want_open):
     if opened is want_open:
         return True
     if opened is not before:
-        return False
+        return _refused(side, want_open, "door state unreadable")
     if want_open:
         # The closed panel lies on the doorway's north plane.
         aim = (ox + 3.5, oy + 2.5, oz + 0.05)
     else:
         panel_x = _open_panel_x(client, upper)
         if panel_x is None:
-            return False
+            return _refused(side, want_open, "door hinge unreadable")
         aim = (ox + 3 + panel_x, oy + 2.5, oz + 0.5)
     stand = (ox + 3, oy + 1, oz + (1 if side == "inside" else -1))
     from .navigation import goto
 
     if not _safe_door_stand(client, stand):
-        return False
+        return _refused(side, want_open, f"stand {stand} is not a safe standing cell")
     fresh = _state(client)
     if fresh is None:
-        return False
+        return _refused(side, want_open, "player not ready (health, footing or pathing)")
     if tuple(math.floor(value) for value in fresh[1]) != stand:
         try:
             if not goto(client, *stand, timeout=20, tolerance=0.5, radius=0):
-                return False
-        except Exception:
-            return False
+                return _refused(side, want_open, f"could not reach stand {stand}")
+        except Exception as exc:
+            return _refused(side, want_open, f"could not reach stand {stand} ({exc})")
     fresh = _state(client)
     if (
         fresh is None
@@ -283,35 +289,42 @@ def _pulse_door_from_side(client, origin, side, *, want_open):
         or math.floor(fresh[1][1]) != oy + 1
         or _door_state(client, lower, upper) is not before
     ):
-        return False
+        return _refused(side, want_open, f"not settled on stand {stand} with the door unchanged")
     live, _ = fresh
     try:
         from .survival_farm import _hostile_close
 
         if _hostile_close(client, live):
-            return False
-    except Exception:
-        return False
+            return _refused(side, want_open, "hostile nearby")
+    except Exception as exc:
+        return _refused(side, want_open, f"hostile check failed ({exc})")
     if not _door_interaction_safe(client, lambda _client: True):
-        return False
+        return _refused(side, want_open, "door interaction not safe")
 
     slots = _safe_tool_slot(client)
     if slots is None:
-        return False
+        return _refused(side, want_open, "no tool in the hotbar to click with")
     previous, chosen = slots
     try:
+        # use_item presses the use key, and Minecraft ignores key presses
+        # while a screen is open. A bread or torch craft leaves the crafting
+        # table open, so on live A1 every departure click after one did
+        # nothing (2026-12-06). Close any screen and confirm it closed.
+        client.transport.dispatch("close_screen", {})
         # Aim at the known panel, not the unreachable block center. A single
         # pulse is followed by observed state; never retoggle.
         client.transport.dispatch("look_at", dict(zip(("x", "y", "z"), aim)))
         time.sleep(0.2)
         fresh = _state(client)
+        if fresh is not None and fresh[0].get("has_gui") is True:
+            return _refused(side, want_open, f"the {fresh[0].get('screen')} screen is still open")
         if (
             fresh is None
             or tuple(math.floor(value) for value in fresh[1]) != stand
             or _door_state(client, lower, upper) is not before
             or not _door_interaction_safe(client, lambda _client: True)
         ):
-            return False
+            return _refused(side, want_open, "moved, or the door changed, before the click")
         client.transport.dispatch("use_item", {"duration_ms": 0})
     except Exception:
         pass
@@ -319,16 +332,16 @@ def _pulse_door_from_side(client, origin, side, *, want_open):
         restored = chosen == previous or _restore_slot(client, previous)
 
     if not restored:
-        return False
+        return _refused(side, want_open, "could not restore the held slot")
     # Reconcile even an uncertain dispatch, but do not send another toggle.
     for _ in range(8):
         observed = _door_state(client, lower, upper)
         if observed is want_open:
             return True
         if observed is None:
-            return False
+            return _refused(side, want_open, "door state unreadable after the click")
         time.sleep(0.1)
-    return False
+    return _refused(side, want_open, "the door did not change after the click")
 
 
 def prepare_house_door_for_departure(client: Any, state: Any, anchor: Optional[Sequence[int]]) -> bool:

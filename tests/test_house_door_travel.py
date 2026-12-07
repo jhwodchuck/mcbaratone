@@ -19,6 +19,8 @@ class _DoorClient:
         self.facing = "south"
         self.hinge = "left"
         self.use_applies = True
+        self.screen = "none"
+        self.screen_closes = True
         self.routes = []
         self.transport = SimpleNamespace(dispatch=self.dispatch)
 
@@ -31,6 +33,7 @@ class _DoorClient:
                 "health": 20, "is_dead": False, "is_pathing": False,
                 "is_on_ground": True, "dimension": "minecraft:overworld",
                 "game_mode": "survival",
+                "screen": self.screen, "has_gui": self.screen != "none",
             }
         if route == "get_block":
             position = tuple(payload[key] for key in ("x", "y", "z"))
@@ -52,8 +55,13 @@ class _DoorClient:
             return {"accepted": True}
         if route == "look_at":
             return {"accepted": True}
+        if route == "close_screen":
+            if self.screen_closes:
+                self.screen = "none"
+            return {"accepted": True}
         if route == "use_item":
-            if self.use_applies:
+            # Minecraft ignores the use key while any screen is open.
+            if self.use_applies and self.screen == "none":
                 self.open = not self.open
             return {"accepted": True}
         raise AssertionError(f"unexpected route {route}")
@@ -107,6 +115,45 @@ def test_departure_opens_door_from_saved_interior_or_doorway(monkeypatch, state,
     assert client.open is True
     assert client.position == (HOUSE[0] + 3.25, HOUSE[1] + 1, HOUSE[2] + 1.25)
     assert [route for route, _ in client.routes].count("use_item") == 1
+
+
+INSIDE = (HOUSE[0] + 4.25, HOUSE[1] + 1, HOUSE[2] + 1.25)
+
+
+def test_departure_closes_a_crafting_screen_left_open_before_clicking(monkeypatch, state):
+    # Live A1: a bread craft left the crafting table open, the use key was
+    # ignored, and every iron trip after it was refused at the door.
+    client = _DoorClient(INSIDE)
+    client.screen = "CraftingScreen"
+    _world(monkeypatch, client)
+
+    assert house_door_travel.prepare_house_door_for_departure(client, state, HOME)
+    routes = [route for route, _ in client.routes]
+    assert client.open is True
+    assert routes.index("close_screen") < routes.index("use_item")
+
+
+def test_a_screen_that_will_not_close_is_refused_without_a_click(monkeypatch, state, capsys):
+    client = _DoorClient(INSIDE)
+    client.screen = "CraftingScreen"
+    client.screen_closes = False
+    _world(monkeypatch, client)
+
+    assert not house_door_travel.prepare_house_door_for_departure(client, state, HOME)
+    assert not any(route == "use_item" for route, _ in client.routes)
+    assert client.selected == 0
+    assert ("HOUSE DOOR: opening from inside refused: the CraftingScreen screen "
+            "is still open") in capsys.readouterr().out
+
+
+def test_a_click_that_changes_nothing_names_the_reason(monkeypatch, state, capsys):
+    client = _DoorClient(INSIDE)
+    client.use_applies = False
+    _world(monkeypatch, client)
+
+    assert not house_door_travel.prepare_house_door_for_departure(client, state, HOME)
+    assert ("HOUSE DOOR: opening from inside refused: the door did not change "
+            "after the click") in capsys.readouterr().out
 
 
 def test_unobserved_toggle_is_not_retried(monkeypatch, state):
