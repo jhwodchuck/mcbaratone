@@ -55,6 +55,7 @@ CLUTTER = frozenset(
         "bone", "rotten_flesh", "spider_eye", "string", "gunpowder", "flint",
         "poisonous_potato", "cobbled_deepslate", "moss_block", "wildflowers",
         "oak_sapling", "birch_sapling", "acacia_sapling", "spruce_sapling",
+        "amethyst_shard", "amethyst_block",  # no phase uses either; 2 of 27 A1 slots
     )
 )
 MIN_Y = 12
