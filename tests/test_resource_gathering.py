@@ -3792,7 +3792,7 @@ def test_equip_best_pickaxe_prefers_durability_over_tier(monkeypatch):
 
     chosen = []
     monkeypatch.setattr("baritone_client.common.inventory.select_item",
-                        lambda _c, item_id, allow_swap=False: chosen.append(item_id) or True)
+                        lambda _c, item_id, allow_swap=False, slot=None: chosen.append((item_id, slot)) or True)
 
     transport = _PickTransport([
         # diamond: 1561 max, 1555 damage -> 6 uses left
@@ -3801,7 +3801,7 @@ def test_equip_best_pickaxe_prefers_durability_over_tier(monkeypatch):
         {"slot": 1, "id": "minecraft:iron_pickaxe", "count": 1, "damage": 10},
     ])
     assert res.equip_best_pickaxe(SimpleNamespace(transport=transport)) is True
-    assert chosen == ["minecraft:iron_pickaxe"]
+    assert chosen == [("minecraft:iron_pickaxe", 1)]
 
 
 def test_equip_best_pickaxe_ignores_fully_broken_tools(monkeypatch):
@@ -3809,7 +3809,7 @@ def test_equip_best_pickaxe_ignores_fully_broken_tools(monkeypatch):
 
     chosen = []
     monkeypatch.setattr("baritone_client.common.inventory.select_item",
-                        lambda _c, item_id, allow_swap=False: chosen.append(item_id) or True)
+                        lambda _c, item_id, allow_swap=False, **_k: chosen.append(item_id) or True)
 
     transport = _PickTransport([
         {"slot": 0, "id": "minecraft:iron_pickaxe", "count": 1, "damage": 250},   # spent
@@ -3834,9 +3834,81 @@ def test_equip_best_pickaxe_swaps_a_pick_out_of_main_inventory(monkeypatch):
 
     swaps = []
     monkeypatch.setattr("baritone_client.common.inventory.select_item",
-                        lambda _c, item_id, allow_swap=False: swaps.append(allow_swap) or True)
+                        lambda _c, item_id, allow_swap=False, slot=None: swaps.append((allow_swap, slot)) or True)
     transport = _PickTransport([
         {"slot": 30, "id": "minecraft:diamond_pickaxe", "count": 1, "damage": 0},
     ])
     assert res.equip_best_pickaxe(SimpleNamespace(transport=transport)) is True
-    assert swaps == [True], "must allow the hotbar swap"
+    assert swaps == [(True, 30)], "must allow the hotbar swap of that exact stack"
+
+
+class _SlotTransport(_PickTransport):
+    """Keeps real slots, so select_slot and the hotbar SWAP move stacks."""
+
+    def __init__(self, items):
+        super().__init__(items)
+        self.selected = 0
+
+    def dispatch(self, route, payload=None):
+        self.calls.append((route, payload))
+        if route == "get_inventory":
+            return {"inventory": [dict(item) for item in self.items], "selected_slot": self.selected}
+        if route == "select_slot":
+            self.selected = payload["slot"]
+        if route == "inventory_click":
+            assert payload["type"] == "SWAP"
+            source, hotbar = payload["slot"], payload["button"]
+            for item in self.items:
+                if item["slot"] == source:
+                    item["slot"] = hotbar
+                elif item["slot"] == hotbar:
+                    item["slot"] = source
+        return {}
+
+    def held(self):
+        return next(item for item in self.items if item["slot"] == self.selected)
+
+
+def test_equip_best_pickaxe_swaps_in_the_durable_stack_not_the_first_of_its_kind():
+    """Live A1 2026-12-07: a stone pickaxe with 19 uses left in hotbar slot 0
+    and a new one in slot 35, with every hotbar slot full. Selecting by id
+    took the first hotbar match, the worn one, and the tunnel miner aborted
+    every trip on its first block ("pickaxe return reserve")."""
+    from baritone_client.common import resources as res
+
+    items = [{"slot": 0, "id": "minecraft:stone_pickaxe", "count": 1, "damage": 112, "max_damage": 131}]
+    items += [{"slot": n, "id": "minecraft:bow", "count": 1} for n in range(1, 9)]
+    items.append({"slot": 35, "id": "minecraft:stone_pickaxe", "count": 1, "damage": 0, "max_damage": 131})
+    transport = _SlotTransport(items)
+
+    assert res.equip_best_pickaxe(SimpleNamespace(transport=transport)) is True
+    assert transport.held()["id"] == "minecraft:stone_pickaxe"
+    assert transport.held()["damage"] == 0
+
+
+def test_equip_best_pickaxe_selects_the_durable_hotbar_stack_without_a_swap():
+    from baritone_client.common import resources as res
+
+    transport = _SlotTransport([
+        {"slot": 2, "id": "minecraft:iron_pickaxe", "count": 1, "damage": 240},
+        {"slot": 6, "id": "minecraft:iron_pickaxe", "count": 1, "damage": 3},
+    ])
+
+    assert res.equip_best_pickaxe(SimpleNamespace(transport=transport)) is True
+    assert transport.selected == 6
+    assert not any(route == "inventory_click" for route, _payload in transport.calls)
+
+
+def test_select_item_without_a_slot_still_takes_the_first_hotbar_match():
+    from baritone_client.common.inventory import select_item
+
+    transport = _SlotTransport([
+        {"slot": 2, "id": "minecraft:torch", "count": 5},
+        {"slot": 6, "id": "minecraft:torch", "count": 9},
+    ])
+
+    assert select_item(SimpleNamespace(transport=transport), "minecraft:torch") is True
+    assert transport.selected == 2
+    assert select_item(SimpleNamespace(transport=transport), "minecraft:torch", slot=6) is True
+    assert transport.selected == 6
+    assert select_item(SimpleNamespace(transport=transport), "minecraft:torch", slot=7) is False

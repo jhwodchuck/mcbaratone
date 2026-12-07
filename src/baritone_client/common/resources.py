@@ -297,7 +297,8 @@ def equip_best_pickaxe(client, pickaxe_ids: Optional[list[str]] = None) -> bool:
 
     Live 2026-08-02: Bot17 failed "Prepare deep-mining tools + bucket"
     repeatedly while carrying two worn iron pickaxes; the kit check measures
-    total durability but nothing ever equipped the better tool.
+    total durability but nothing ever equipped the better tool. It is selected
+    by slot: by id, a spent twin first on the hotbar won (live A1 2026-12-07).
     """
     from .inventory import select_item
 
@@ -308,7 +309,7 @@ def equip_best_pickaxe(client, pickaxe_ids: Optional[list[str]] = None) -> bool:
         return False
     data = response.get("data", response)
 
-    best = None  # (remaining, tier_rank, item_id)
+    best, best_slot = None, None  # (remaining, tier_rank, item_id); offhand has no slot
     for section in ("inventory", "offhand"):
         for item in data.get(section, []) or []:
             item_id = str(item.get("id", ""))
@@ -321,13 +322,13 @@ def equip_best_pickaxe(client, pickaxe_ids: Optional[list[str]] = None) -> bool:
             tier = _PICKAXE_TIERS.index(item_id) if item_id in _PICKAXE_TIERS else -1
             candidate = (remaining, tier, item_id)
             if best is None or candidate > best:
-                best = candidate
+                best, best_slot = candidate, item.get("slot") if section == "inventory" else None
 
     if best is None:
         return False
     # select_item routes through the harness hotbar swap, so a pickaxe in the
     # main inventory is moved into a reachable slot rather than silently left.
-    return bool(select_item(client, best[2], allow_swap=True))
+    return bool(select_item(client, best[2], allow_swap=True, slot=best_slot))
 
 
 def remaining_pickaxe_durability(
