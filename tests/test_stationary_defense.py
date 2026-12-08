@@ -1,3 +1,4 @@
+import math
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -5,8 +6,10 @@ import pytest
 
 from baritone_client.common import combat, combat_melee, cornered_defense
 from baritone_client.common.stationary_defense import (
+    approach_seconds,
     fight_without_pursuit,
     stationary_defense_active,
+    stationary_pursuit_refused,
 )
 from baritone_client.common.tasks import PlayerDeathDetected
 
@@ -166,3 +169,91 @@ def test_alternative_attacker_after_failed_relocation_is_stationary(monkeypatch)
     )
     assert seen == [True]
     assert not stationary_defense_active(client)
+
+
+def witch_fixture(monkeypatch, x=5.5, rise=1.5, mob="witch"):
+    """Live A1 2026-12-08: witch 5-6 m off, 1-2 blocks up, no arrows."""
+    client, target, calls = combat_fixture(monkeypatch, math.hypot(x, rise), mob)
+    target["position"] = {"x": x, "y": 64 + rise, "z": 0}
+    timeouts = []
+
+    def approach(*_args, **kwargs):
+        calls.append(("approach", {}))
+        timeouts.append(kwargs["timeout"])
+        target["distance"] = 3
+        return True
+
+    monkeypatch.setattr(combat, "goto", approach)
+    return client, target, calls, timeouts
+
+
+def test_cornered_bot_closes_on_a_nearby_witch_and_strikes(monkeypatch):
+    client, target, calls, timeouts = witch_fixture(monkeypatch)
+    assert fight_without_pursuit(
+        client, combat.safe_combat, target["id"], no_retreat=True, max_duration=12
+    )
+    assert [route for route, _ in calls if route in {"approach", "strike"}] == ["approach", "strike"]
+    assert timeouts == [5]
+
+
+def test_failed_escape_against_a_witch_fights_instead_of_standing(monkeypatch):
+    client, _target, calls, _timeouts = witch_fixture(monkeypatch)
+
+    def no_escape(value, _threat):
+        value._last_escape_failure_reason = "no_safe_endpoint"
+        return False
+
+    monkeypatch.setattr(combat, "run_away", no_escape)
+    assert combat.defend_or_flee(client)
+    assert combat.defend_or_flee(client)
+    assert ("approach", {}) in calls and ("strike", {}) in calls
+
+
+@pytest.mark.parametrize("x, rise, mob", [
+    (5.5, 3.0, "witch"),      # on a ledge out of step reach
+    (9.0, 0.0, "witch"),      # beyond a short walk
+    (5.0, 0.0, "blaze"),      # flies: a walk does not reach it
+    (5.0, 0.0, "ghast"),
+    (5.0, 0.0, "zombie"),     # melee mobs come to the player
+])
+def test_close_in_stays_bounded(monkeypatch, x, rise, mob):
+    client, target, calls, _timeouts = witch_fixture(monkeypatch, x, rise, mob)
+    assert not fight_without_pursuit(
+        client, combat.safe_combat, target["id"], no_retreat=True, max_duration=1
+    )
+    assert not any(route in {"approach", "strike"} for route, _ in calls)
+
+
+@pytest.mark.parametrize("target, player", [
+    ({"type": "minecraft:witch"}, {"block_position": {"x": 0, "y": 64, "z": 0}}),
+    ({"type": "minecraft:witch", "position": {"x": 5, "y": 64, "z": 0}}, {}),
+    ({"type": "minecraft:witch", "position": {"x": float("nan"), "y": 64, "z": 0}},
+     {"position": {"x": 0, "y": 64, "z": 0}}),
+])
+def test_close_in_needs_both_positions(target, player):
+    from baritone_client.common.stationary_defense import close_in_allowed
+
+    assert not close_in_allowed(target, player)
+    client = object()
+    assert fight_without_pursuit(
+        client, lambda value, _t: stationary_pursuit_refused(value, 5.0, target, player), {}
+    )
+
+
+def test_close_in_refused_for_unknown_distance():
+    target = {"type": "minecraft:witch", "position": {"x": 5, "y": 64, "z": 0}}
+    player = {"position": {"x": 0, "y": 64, "z": 0}}
+    for distance in (float("nan"), float("inf"), None):
+        assert fight_without_pursuit(
+            object(), lambda value, _t: stationary_pursuit_refused(value, distance, target, player), {}
+        )
+    assert not fight_without_pursuit(
+        object(), lambda value, _t: stationary_pursuit_refused(value, 5.0, target, player), {}
+    )
+
+
+def test_only_in_place_defense_shortens_the_approach():
+    client = object()
+    assert approach_seconds(client, 30) == 15
+    assert approach_seconds(client, 2.5) == 2
+    assert fight_without_pursuit(client, lambda value, _t: approach_seconds(value, 30), {}) == 5

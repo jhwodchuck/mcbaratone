@@ -5,7 +5,7 @@ from functools import partial, wraps
 
 from . import combat as api
 from .combat_action import dispatch_held_item_use, exclusive_combat_action
-from .stationary_defense import stationary_pursuit_refused
+from .stationary_defense import approach_seconds, stationary_pursuit_refused
 
 # Cover one blaze fireball volley without delaying every sword swing by nearly
 # two seconds. Live Bot16 reduced a blaze to 2 HP, then died because the old
@@ -433,7 +433,7 @@ def execute_safe_combat(
                 time.sleep(0.05)
                 continue
 
-        if stationary_pursuit_refused(client, distance):
+        if stationary_pursuit_refused(client, distance, target, state):
             client.transport.dispatch("cancel", {})
             return finish("cornered_pursuit_refused")
         if distance >= 4.5 and not _equip_target_weapon(client, target):
@@ -487,7 +487,7 @@ def execute_safe_combat(
                 tx,
                 ty,
                 tz,
-                timeout=min(15, int(remaining)),
+                timeout=approach_seconds(client, remaining),
                 check_interval=0.5,
                 tolerance=3.0,
                 on_defense=navigation_watchdog,
