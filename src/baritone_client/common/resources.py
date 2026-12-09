@@ -2320,6 +2320,7 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:iron_chestplate": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:iron_chestplate", qty),
     "minecraft:iron_leggings": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:iron_leggings", qty),
     "minecraft:iron_boots": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:iron_boots", qty),
+    "minecraft:golden_helmet": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:golden_helmet", qty),
     "minecraft:diamond_pickaxe": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:diamond_pickaxe", qty),
     "minecraft:diamond_sword": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:diamond_sword", qty),
     "minecraft:bow": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:bow", qty),

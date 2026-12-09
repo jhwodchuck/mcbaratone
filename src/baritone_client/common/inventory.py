@@ -3,6 +3,8 @@
 from typing import Dict, Optional, List, Tuple
 import logging
 import time
+from .armor_swap import swap_armor_in
+from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
 
 logger = logging.getLogger(__name__)
@@ -297,13 +299,18 @@ def armor_piece_is_durable(
     return remaining is None or remaining >= minimum_remaining
 
 
+def _ward_stands_in(identity, minimum_rank: int) -> bool:
+    """A golden helmet (the Nether piglin ward) protects like iron: 2 points."""
+    return identity[:2] == ("golden", "helmet") and minimum_rank <= _ARMOR_RANK["iron"]
+
+
 def has_full_armor(client, minimum_material: str = "iron") -> bool:
     """Verify all four equipped pieces meet a minimum material tier."""
     minimum_rank = _ARMOR_RANK.get(minimum_material, _ARMOR_RANK["iron"])
     equipped = get_equipped_armor(client)
     for piece in _ARMOR_PIECES:
         identity = _armor_identity(equipped.get(piece, ""))
-        if not identity or identity[2] < minimum_rank:
+        if not identity or (identity[2] < minimum_rank and not _ward_stands_in(identity, minimum_rank)):
             return False
     return True
 
@@ -319,10 +326,12 @@ def has_durable_full_armor(
     for piece in _ARMOR_PIECES:
         item = equipped.get(piece)
         identity = _armor_identity(item.get("id", "")) if item else None
-        if not identity or identity[2] < minimum_rank:
+        ward = bool(identity) and _ward_stands_in(identity, minimum_rank)
+        if not identity or (identity[2] < minimum_rank and not ward):
             return False
         remaining = _remaining_durability(item)
-        if remaining is not None and remaining < minimum_remaining:
+        floor = min(minimum_remaining, WARD_FLOOR) if ward else minimum_remaining
+        if remaining is not None and remaining < floor:
             return False
     return True
 
@@ -334,7 +343,10 @@ def equip_best_armor(client) -> int:
     except Exception:
         pass
 
+    kept = kept_ward_pieces(client)  # gold stays on in the Nether (piglins)
     for piece in _ARMOR_PIECES:
+        if piece in kept:
+            continue
         response = client.transport.dispatch("get_inventory", {})
         data = response.get("data", response)
         equipped_details = get_equipped_armor_details(client)
@@ -367,35 +379,7 @@ def equip_best_armor(client) -> int:
         if _best_rank <= current_rank and (current_remaining or 0) >= _best_remaining:
             continue
         try:
-            inventory_slot = int(best_item["slot"])
-            if not 0 <= inventory_slot < 36:
-                raise ValueError("Armor candidate is not in player inventory")
-            player_slot = 36 + inventory_slot if 0 <= inventory_slot <= 8 else inventory_slot
-            # Stage the exact stack in hotbar zero, exchange with armor,
-            # restore the hotbar. SWAP needs neither cursor nor empty space.
-            staged = inventory_slot != 0
-            if staged:
-                client.transport.dispatch("inventory_click", {
-                    "slot": player_slot, "type": "SWAP", "button": 0, "sync_id": 0})
-            client.transport.dispatch(
-                "inventory_click",
-                {"slot": _PLAYER_ARMOR_CONTAINER_SLOTS[piece], "type": "SWAP", "button": 0, "sync_id": 0},
-            )
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                worn = get_equipped_armor_details(client).get(piece, {})
-                if (
-                    worn.get("id") == best_item["id"]
-                    and worn.get("damage", 0) == best_item.get("damage", 0)
-                    and worn.get("components", {}) == best_item.get("components", {})
-                ):
-                    break
-                time.sleep(0.1)
-            else:
-                raise RuntimeError("Selected armor was not observed equipped")
-            if staged:
-                client.transport.dispatch("inventory_click", {
-                    "slot": player_slot, "type": "SWAP", "button": 0, "sync_id": 0})
+            swap_armor_in(client, piece, best_item)
         except Exception as exc:
             logger.warning("Failed to equip %s: %s", best_item.get("id"), exc)
             # Unknown clicks require reconciliation, not mutation/rollback.

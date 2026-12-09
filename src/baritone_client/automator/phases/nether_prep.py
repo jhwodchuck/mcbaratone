@@ -24,6 +24,7 @@ from ...common.combat import (
 )
 from ...common.landmark_scanner import import_shared_landmarks
 from ...common.health_recovery import recover_health
+from ...common.piglin_ward import put_on_ward
 from ...common.storage_catalog import catalog_for
 from .iron_age_food import recover_food_from_known_sources
 from ...common.nether import (
@@ -647,8 +648,13 @@ class NetherAndBlazeHandler(PhaseHandler):
         return True
 
     def _enter_nether(self, client, state: StateManager) -> bool:
+        # Gold keeps piglins calm; they killed A1 four times in one night when
+        # it wore none (see piglin_ward). Storage is only reachable from here.
         if "nether" in self._current_dimension(client):
+            put_on_ward(client, state, provision=False)
             return True
+        if not put_on_ward(client, state):
+            print("  No golden helmet for the Nether; piglins will be hostile.")
         # Try every persisted portal, not just the first. Fleet-observed
         # sightings are recorded with an "active" tag without ever being
         # verified, so one dead coordinate at the head of the list used to

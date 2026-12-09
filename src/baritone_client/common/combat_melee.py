@@ -231,6 +231,7 @@ def _supervise_approach(
 ) -> bool:
     """Keep target approaches survival-aware and sensitive to new threats."""
     state = client.transport.dispatch("get_state", {})
+    api.note_gold(client, {"player": state})  # a calm piglin must not abort the approach
     api.ensure_alive(client, state)
     health = float(state.get("health", 20.0) or 0)
     if not no_retreat and health < retreat_health:

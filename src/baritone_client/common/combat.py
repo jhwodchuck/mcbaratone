@@ -54,6 +54,7 @@ from .inventory import (
     has_durable_full_armor,
     select_item,
 )
+from .piglin_ward import note_gold
 from .tasks import PlayerDeathDetected, TaskResult
 from .navigation import allow_recovery_navigation, goto, goto_xz
 
@@ -1159,7 +1160,7 @@ def _get_combat_snapshot(client, radius: int = 16) -> Optional[Dict]:
         return None
     if not isinstance(snapshot.get("entities"), list):
         return None
-    return snapshot
+    return note_gold(client, snapshot)
 
 
 def _snapshot_skipped_count(snapshot: Optional[Dict]) -> int:
@@ -1463,8 +1464,7 @@ def defend_or_flee(
                 player_state=state,
             )
     except TypeError:
-        # Preserve compatibility with existing callers/tests that replace the
-        # old one-argument scanner.
+        # Keep callers/tests that inject the old one-argument scanner working.
         threats = scan_for_threats(client)
     except EntityQueryError as exc:
         runtime.transition(DefenseMode.ALERT, f"entity query unavailable: {exc}")
