@@ -136,7 +136,9 @@ def test_same_level_calm_occluded_mob_approaching_player_stays_actionable():
         {"type": "minecraft:creeper", "target_id": 101},
         {"type": "minecraft:warden"},
         {"type": "minecraft:vex"},
-        {"type": "minecraft:arrow", "distance": 1},
+        # A moving arrow at contact range, even with no closing speed. A
+        # resting arrow (zero velocity) is spent: see test_resting_projectiles.
+        {"type": "minecraft:arrow", "distance": 1, "velocity": {"x": 0, "y": -0.3, "z": 0}},
     ],
 )
 def test_occlusion_exception_does_not_hide_actionable_or_uncertain_threats(change):
