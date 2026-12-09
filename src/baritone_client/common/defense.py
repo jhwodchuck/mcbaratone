@@ -10,6 +10,8 @@ import math
 import time
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .projectile_rest import at_rest
+
 
 class DefenseMode(str, Enum):
     """Persistent self-defense states."""
@@ -531,10 +533,9 @@ def assess_threats(
             player_id = state.get("entity_id", state.get("player_id"))
             if owner_id is not None and owner_id == player_id:
                 continue
-            # Ignore spent/outbound projectiles. A projectile already at
-            # contact range remains urgent even when one sample reports no
-            # closing velocity.
-            if closing <= 0.05 and distance > 2.0:
+            # Skip outbound projectiles and arrows resting in a block; a moving
+            # one at contact range stays urgent even with no closing velocity.
+            if (closing <= 0.05 and distance > 2.0) or at_rest(entity_type, entity):
                 continue
         proximity = max(0.0, 16.0 - distance) * 2.5
         closing_risk = min(20.0, closing * 16.0)
