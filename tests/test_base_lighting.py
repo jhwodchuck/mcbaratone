@@ -207,8 +207,35 @@ def test_ensure_torches_makes_charcoal_sticks_and_torches_from_logs(monkeypatch)
         return True
 
     monkeypatch.setattr("baritone_client.common.harness_ops.smelt_in_furnace", smelt)
+    groves = []
+    monkeypatch.setattr(
+        "baritone_client.automator.home_grove.plant_home_grove",
+        lambda _client, _state, anchor: groves.append(anchor) or 0,
+    )
 
     made = base_lighting.ensure_torches(SimpleNamespace(), SimpleNamespace(), 8, (0, 0, 0))
 
     assert made >= 8
     assert ("smelt", "minecraft:oak_log", "minecraft:oak_planks", "minecraft:charcoal", 2) in calls
+    assert groves == [(0, 0, 0)]  # short of fuel: plant so wood regrows near home
+
+
+def test_ensure_torches_with_fuel_carried_plants_nothing(monkeypatch):
+    items = {"minecraft:charcoal": 4, "minecraft:stick": 4}
+    monkeypatch.setattr(
+        "baritone_client.common.inventory.count_item", lambda _c, item: items.get(item, 0)
+    )
+
+    def craft(_client, item, qty):
+        if item == "minecraft:torch" and items["minecraft:charcoal"] and items["minecraft:stick"]:
+            items["minecraft:charcoal"] -= 1
+            items["minecraft:stick"] -= 1
+            items["minecraft:torch"] = items.get("minecraft:torch", 0) + 4
+        return True
+
+    monkeypatch.setattr("baritone_client.common.inventory.craft", craft)
+    monkeypatch.setattr(
+        "baritone_client.automator.home_grove.plant_home_grove",
+        lambda *_a: pytest.fail("fuel is carried; no grove trip"),
+    )
+    assert base_lighting.ensure_torches(SimpleNamespace(), SimpleNamespace(), 8, (0, 0, 0)) >= 8

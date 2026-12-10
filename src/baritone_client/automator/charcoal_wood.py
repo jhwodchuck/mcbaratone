@@ -1,4 +1,11 @@
-"""Small daylight charcoal batches without native unrestricted tree mining."""
+"""Small daylight charcoal batches without native unrestricted tree mining.
+
+Live A1 2026-12-10: no trunk stood within 43 m of home, the five at 43-48 m
+were all on a hill or in a hollow outside the height band, and the search
+stopped at its 100-log limit. 112 trees stood 48-64 m away, 12 of them in
+band. Every iron trip waited on torches. The reach is now 64 m, and
+``home_grove`` plants saplings so wood regrows near home.
+"""
 
 import math
 import time
@@ -9,6 +16,12 @@ from ..common.home_surface import protect_home_route
 GROUND = {"minecraft:dirt", "minecraft:grass_block", "minecraft:podzol", "minecraft:coarse_dirt"}
 AIR = {"minecraft:air", "minecraft:cave_air"}
 FOOT_SPACE = AIR | {"minecraft:leaf_litter", "minecraft:short_grass", "minecraft:fern"}
+#: How far from home a trunk may stand, and how many logs one search reads.
+REACH = 64
+LOG_LIMIT = 1000
+#: A trunk's base must sit this close to home's height: a hillside or a
+#: hollow is a climb or a drop the harvest trip should not take.
+BAND_BELOW, BAND_ABOVE = 2, 4
 
 
 def _safe(client, anchor):
@@ -26,7 +39,7 @@ def _safe(client, anchor):
         and int(live.get("food_level", live.get("food", 0))) >= 14
         and int(live.get("world_time", 11000)) % 24000 < 11000
         and all(math.isfinite(v) for v in xyz)
-        and math.dist(xyz, anchor) <= 48
+        and math.dist(xyz, anchor) <= REACH
         and not scan_for_threats(client, radius=16, raise_on_error=True, player_state=live)
     )
 
@@ -90,14 +103,14 @@ def gather_charcoal_logs(client, state, wanted, anchor):
         if not _safe(client, anchor):
             return 0
         found = client.transport.dispatch("find_blocks", {
-            "blocks": list(LOG_TO_PLANKS), "radius": 48, "limit": 100,
+            "blocks": list(LOG_TO_PLANKS), "radius": REACH, "limit": LOG_LIMIT,
         }).get("found", [])
         candidates = sorted(found, key=lambda row: (row.get("distance", float("inf")), row["y"]))
-        for row in candidates[:100]:
+        for row in candidates:
             x, y, z = (int(row[a]) for a in ("x", "y", "z"))
             key = f"{x},{y},{z}"
-            if (key in blocked or not 10 < math.hypot(x - anchor[0], z - anchor[2]) <= 48
-                    or not anchor[1] - 2 <= y <= anchor[1] + 4):
+            if (key in blocked or not 10 < math.hypot(x - anchor[0], z - anchor[2]) <= REACH
+                    or not anchor[1] - BAND_BELOW <= y <= anchor[1] + BAND_ABOVE):
                 continue
             log = _block(client, (x, y, z))
             if log not in LOG_TO_PLANKS or _block(client, (x, y - 1, z)) not in GROUND:
@@ -130,13 +143,17 @@ def gather_charcoal_logs(client, state, wanted, anchor):
             if _block(client, (x, y, z)) in AIR and _safe(client, anchor):
                 _travel(client, x, y, z)  # collect drops on the verified former trunk floor
                 time.sleep(0.75)
-                sapling = log.replace("_log", "_sapling")
-                if count_item(client, sapling) > 0:
+                # Replant with the same kind, else any carried sapling.
+                from .home_grove import SAPLINGS
+
+                kinds = (log.replace("_log", "_sapling"),) + SAPLINGS
+                sapling = next((kind for kind in kinds if count_item(client, kind) > 0), None)
+                if sapling is not None:
                     place_block_exact(client, x, y, z, sapling, allow_break=False)
             gained = max(0, count_item(client, log) - before)
             rec["logs_harvested"] = int(rec.get("logs_harvested", 0)) + gained
             return gained
-        print(f"CHARCOAL WOOD: no natural trunk 10-48 blocks from home near its height ({len(candidates)} log(s) seen)")
+        print(f"CHARCOAL WOOD: no natural trunk 10-{REACH} blocks from home near its height ({len(candidates)} log(s) seen)")
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:

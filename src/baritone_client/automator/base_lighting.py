@@ -288,6 +288,9 @@ def ensure_torches(client: Any, state: Any, wanted: int, anchor) -> int:
         carried_logs = sum(_count(client, log) for log in _log_items())
         if carried_logs < logs_needed:
             gather_charcoal_logs(client, state, logs_needed - carried_logs, anchor)
+        from .home_grove import plant_home_grove
+
+        plant_home_grove(client, state, anchor)  # hourly at most; wood near home regrows
         pair = _carried_log(client)
         planks, plank_item = _planks(client)
         if pair is not None and planks < 4:

@@ -20,7 +20,7 @@ def tree(monkeypatch):
         if route == "get_state":
             return live
         if route == "find_blocks":
-            assert payload["radius"] == 48
+            assert payload["radius"] == wood.REACH == 64 and payload["limit"] == wood.LOG_LIMIT == 1000
             return {"found": [{"x": 20, "y": 70, "z": 0}]}
         if route == "get_block":
             return {"id": blocks.get(tuple(payload[a] for a in ("x", "y", "z")), "minecraft:air")}
@@ -178,3 +178,53 @@ def test_no_usable_trunk_says_so(tree, capsys):
     client._protected_home_anchor = (0, 73, 0)
     assert wood.gather_charcoal_logs(client, state, 5, (0, 73, 0)) == 0
     assert "no natural trunk" in capsys.readouterr().out
+
+
+def _far_tree(tree, monkeypatch, x):
+    """One in-band trunk ``x`` blocks east of home and nothing nearer."""
+    client, state, blocks, _live, inventory, digs, trips = tree
+    blocks.clear()
+    blocks.update({(x, 70 + dy, 0): "minecraft:oak_log" for dy in range(5)})
+    blocks[(x, 69, 0)] = blocks[(x + 1, 69, 0)] = "minecraft:grass_block"
+    blocks[(x + 1, 74, 0)] = "minecraft:oak_leaves"
+    original = client.transport.dispatch
+
+    def dispatch(route, payload):
+        if route == "find_blocks":
+            return {"found": [{"x": x, "y": 70 + dy, "z": 0, "distance": float(x)} for dy in range(5)]}
+        return original(route, payload)
+
+    client.transport.dispatch = dispatch
+    placed = []
+    monkeypatch.setattr(
+        "baritone_client.common.harness_ops.place_block_exact",
+        lambda _c, *cell, allow_break=True: placed.append(cell) or True,
+    )
+    return client, state, inventory, digs, trips, placed
+
+
+def test_a1_replay_in_band_trunk_beyond_48_blocks_is_harvested(tree, monkeypatch):
+    """A1 2026-12-10: no in-band trunk within 48 m; 12 stood 48-64 m away."""
+    client, state, inventory, digs, trips, _placed = _far_tree(tree, monkeypatch, 55)
+    assert wood.gather_charcoal_logs(client, state, 5, (0, 70, 0)) == 5
+    assert len(digs) == 5 and trips[0] == (56, 70, 0) and trips[-1] == (0, 70, 0)
+
+
+def test_trunk_beyond_reach_is_left(tree, monkeypatch):
+    client, state, _inventory, digs, trips, _placed = _far_tree(tree, monkeypatch, wood.REACH + 2)
+    assert wood.gather_charcoal_logs(client, state, 5, (0, 70, 0)) == 0
+    assert not digs and not trips
+
+
+def test_felled_trunk_is_replanted_with_any_carried_sapling(tree, monkeypatch):
+    client, state, inventory, _digs, _trips, placed = _far_tree(tree, monkeypatch, 20)
+    inventory["minecraft:birch_sapling"] = 2  # no oak sapling carried
+    wood.gather_charcoal_logs(client, state, 5, (0, 70, 0))
+    assert placed == [(20, 70, 0, "minecraft:birch_sapling")]
+
+
+def test_same_kind_sapling_is_preferred_for_the_replant(tree, monkeypatch):
+    client, state, inventory, _digs, _trips, placed = _far_tree(tree, monkeypatch, 20)
+    inventory.update({"minecraft:birch_sapling": 2, "minecraft:oak_sapling": 1})
+    wood.gather_charcoal_logs(client, state, 5, (0, 70, 0))
+    assert placed == [(20, 70, 0, "minecraft:oak_sapling")]
