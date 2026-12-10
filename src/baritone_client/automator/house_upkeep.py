@@ -85,6 +85,8 @@ def select_house_upkeep_opportunity(
 
     from .base_lighting import lighting_allowed, lighting_due
 
+    from .stone_house import SCORE as STONE_SCORE, reclad_due
+
     if not cooldown_ready:
         return None
     origin = _house_origin(state)
@@ -97,6 +99,12 @@ def select_house_upkeep_opportunity(
                 150,
                 "the base has dark spots where monsters can spawn",
                 location=origin,
+            )
+        # A standing, lit house is upgraded to stone once stone is to spare.
+        if _house_repaired(state) and house_upkeep_allowed(signals) and reclad_due(state, signals, origin):
+            return LocalOpportunity(
+                OpportunityKind.HOUSE_UPKEEP, STONE_SCORE,
+                "the starter house can be re-clad in stone", location=origin,
             )
         return None
     return LocalOpportunity(
@@ -121,8 +129,12 @@ def run_house_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
 
     origin = _house_origin(state)
     if origin is None or _house_repaired(state):
-        from .base_lighting import LIGHTING_KEY, light_base, lighting_zone
+        from .base_lighting import LIGHTING_KEY, light_base, lighting_due, lighting_zone
+        from .stone_house import reclad_wanted, run_stone_reclad
 
+        # Selection offered the re-clad only when no lighting pass was due.
+        if origin is not None and not lighting_due(state) and reclad_wanted(state):
+            return run_stone_reclad(client, state, origin)
         if lighting_zone(state) is None:
             return False, "no persisted house origin", 0, 0
 

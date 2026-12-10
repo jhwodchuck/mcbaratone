@@ -14,7 +14,7 @@ from .build_safety import (
 )
 from .inventory import count_item, select_item, craft
 from .house_clearing import (
-    HOUSE_AIR, HOUSE_REPLACEABLE_WATER, break_house_block, house_interior_clutter,
+    HOUSE_AIR, HOUSE_REPLACEABLE_WATER, STONE_SHELL_BLOCKS, break_house_block, house_interior_clutter,
 )
 from .site_selection import (
     find_flat_ground,
@@ -1460,10 +1460,9 @@ def _good_house_plan(x: int, y: int, z: int, size: int = 7, height: int = 4):
 def _matches_house_role(block_id: str, role: str) -> bool:
     if role == "floor":
         return block_id == "minecraft:cobblestone"
-    if role == "shell" and block_id == "minecraft:cobblestone":
-        # A solid cobblestone patch is a valid defensive wall.  Replacing it
-        # only for appearance can consume the eight planks reserved for the
-        # supply chest and deadlock an otherwise complete base.
+    if block_id in STONE_SHELL_BLOCKS:  # walls and roof (see automator.stone_house)
+        # Stone is the upgrade: swapping planks back in would undo it and spend
+        # the eight planks reserved for the supply chest, deadlocking the base.
         return True
     return block_id in _ALL_PLANKS
 

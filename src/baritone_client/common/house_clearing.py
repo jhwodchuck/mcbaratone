@@ -24,6 +24,15 @@ from typing import Optional
 #: repairs for days with "exact wrong target ... remained minecraft:water".
 HOUSE_REPLACEABLE_WATER = frozenset({"minecraft:water", "minecraft:flowing_water"})
 HOUSE_AIR = frozenset({"", "minecraft:air", "minecraft:cave_air", "minecraft:void_air"})
+#: Stone that counts as a sound wall or roof block (see automator.stone_house):
+#: the re-clad places it and house repair must never swap planks back in.
+STONE_SHELL_BLOCKS = frozenset({
+    "minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:mossy_cobblestone",
+    "minecraft:stone", "minecraft:smooth_stone", "minecraft:stone_bricks",
+    "minecraft:deepslate", "minecraft:deepslate_bricks", "minecraft:tuff",
+    "minecraft:andesite", "minecraft:diorite", "minecraft:granite",
+    "minecraft:polished_andesite", "minecraft:polished_diorite", "minecraft:polished_granite",
+})
 
 #: Throwaway and natural blocks that never belong inside the starter house.
 #: Furnishings are deliberately absent: clearing may remove scaffolding, never
@@ -184,6 +193,7 @@ def clear_house_interior(client, x: int, y: int, z: int,
 __all__ = [
     "HOUSE_AIR",
     "HOUSE_REPLACEABLE_WATER",
+    "STONE_SHELL_BLOCKS",
     "break_house_block",
     "clear_house_interior",
     "house_interior_clutter",

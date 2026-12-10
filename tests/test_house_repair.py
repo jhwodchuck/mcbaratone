@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from baritone_client.common import base
 from baritone_client.common import door_recovery
 from tests.functional.shared import block_ops
@@ -256,9 +258,18 @@ def test_house_plan_has_expected_floor_wall_and_roof_counts():
     assert roles.count("roof") == 49
 
 
-def test_cobblestone_is_valid_for_wall_patch_but_not_roof():
-    assert base._matches_house_role("minecraft:cobblestone", "shell")
-    assert not base._matches_house_role("minecraft:cobblestone", "roof")
+@pytest.mark.parametrize("stone", ["minecraft:cobblestone", "minecraft:andesite", "minecraft:stone_bricks"])
+@pytest.mark.parametrize("role", ["shell", "roof"])
+def test_stone_is_a_sound_wall_and_roof_block(stone, role):
+    # The stone re-clad depends on this: repair must never swap planks back in.
+    assert base._matches_house_role(stone, role)
+
+
+def test_the_floor_stays_cobblestone_and_dirt_is_never_a_wall():
+    assert base._matches_house_role("minecraft:cobblestone", "floor")
+    assert not base._matches_house_role("minecraft:andesite", "floor")
+    assert not base._matches_house_role("minecraft:dirt", "shell")
+    assert base._matches_house_role("minecraft:oak_planks", "roof")
 
 
 def test_starter_house_rejects_east_west_door_alignment():
