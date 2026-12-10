@@ -29,6 +29,9 @@ def setup(monkeypatch):
     observed.purges = []
     monkeypatch.setattr("baritone_client.automator.spoil_purge.purge_home_spoil",
                         lambda _c, _s, anchor, max_stacks: observed.purges.append(max_stacks) or [])
+    observed.spent = []
+    monkeypatch.setattr("baritone_client.automator.spent_gear.bank_spent_gear_at_home",
+                        lambda _c, _s, anchor: observed.spent.append(anchor) or 0)
     return observed
 
 
@@ -335,3 +338,33 @@ def test_spoil_is_never_purged_when_the_trip_will_not_leave(setup):
     setup.tool, setup.free = False, 6  # no durable pickaxe
     assert "pickaxe" in prep.prepare_iron_inventory(object(), object())
     assert setup.purges == []
+
+
+def test_spent_gear_is_banked_at_home_before_anything_is_shed_or_thrown(setup, monkeypatch):
+    """Live A1 2026-12-09: ten retired armour pieces rode along because only
+    the full house-wall chests were offered them."""
+    setup.tool, setup.free = True, 7
+
+    def bank_spent(_c, _s, anchor):
+        setup.spent.append(anchor)
+        setup.free = 17
+        return 10
+
+    monkeypatch.setattr("baritone_client.automator.spent_gear.bank_spent_gear_at_home", bank_spent)
+    assert prep.prepare_iron_inventory(object(), object()) == ""
+    assert setup.spent == [(0, 70, 0)]
+    assert setup.shed == [] and setup.deposits == [] and setup.purges == []
+    assert setup.thrown == [] and setup.drops == []
+
+
+def test_spent_gear_banking_that_moves_nothing_leaves_the_other_steps(setup):
+    setup.tool, setup.free = True, 7
+    prep.prepare_iron_inventory(object(), object())
+    assert setup.spent == [(0, 70, 0)]
+    assert setup.shed == [32] and setup.deposits and setup.purges
+
+
+def test_no_spent_gear_trip_with_room_to_spare(setup):
+    setup.tool, setup.free = True, 10
+    assert prep.prepare_iron_inventory(object(), object()) == ""
+    assert setup.spent == []

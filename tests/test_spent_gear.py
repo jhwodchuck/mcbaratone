@@ -124,10 +124,16 @@ def test_the_a1_spent_stacks_go_into_home_chests_and_working_tools_stay(opened):
     assert opened.observed == [(-408, 79, -14), (-408, 79, -13)]
 
 
-def test_a_full_chest_takes_nothing_and_is_never_clicked(opened):
+def test_a_full_chest_takes_nothing_and_is_never_clicked(opened, monkeypatch):
+    labels = []
+    monkeypatch.setattr("baritone_client.common.storage_catalog.observe_open_container",
+                        lambda _c, position, _screen, **k: opened.observed.append(position) or labels.append(k))
     world = ChestWorld(a1_pack(), free_chest_slots=0)
     assert sg.bank_spent_gear(world, (1, 2, 3)) == 0
-    assert world.clicks == [] and opened.observed == [] and opened.closed == 1
+    assert world.clicks == [] and opened.closed == 1
+    # The catalog learns the chest is full, so it stops looking roomy; its
+    # label is left alone.
+    assert opened.observed == [(1, 2, 3)] and labels == [{"state": None}]
 
 
 @pytest.mark.parametrize("response", ["nothing_spent", "stale", "error", "mapping"])
@@ -275,3 +281,149 @@ def test_nether_spoil_is_banked_before_iron_trips():
 
     assert {"minecraft:nether_bricks", "minecraft:nether_brick_fence", "minecraft:soul_soil"} <= CLUTTER
     assert not {"minecraft:blackstone", "minecraft:obsidian", "minecraft:gold_ingot"} & CLUTTER
+
+
+def row(x, y, z, capacity, occupied, container="minecraft:chest", dimension="minecraft:overworld"):
+    return {"x": x, "y": y, "z": z, "container_type": container, "dimension": dimension,
+            "capacity_slots": capacity, "occupied_slots": occupied}
+
+
+class Catalog:
+    def __init__(self, rows):
+        self.rows = rows
+
+    def list_containers(self):
+        return [dict(r) for r in self.rows]
+
+
+HOME = (0, 64, 0)
+
+
+def test_home_chests_with_room_come_roomiest_first_and_stay_at_home():
+    catalog = Catalog([
+        row(2, 64, -3, 27, 27),  # a full house-wall chest
+        row(-2, 64, -2, 27, 25),
+        row(1, 64, -2, 27, 17),
+        row(0, 68, -4, 27, 5),  # upstairs, 22 free
+        row(3, 64, 3, 27, 22, container="minecraft:barrel"),
+        row(40, 64, 0, 27, 0),  # beyond the home radius
+        row(0, 50, 0, 27, 0),  # too far below
+        row(0, 64, 1, 27, 0, dimension="minecraft:the_nether"),
+        row(1, 64, 1, 3, 0, container="minecraft:furnace"),
+        row(-1, 64, -1, 27, 0, container="minecraft:ender_chest"),
+        row(-1, 64, 1, None, 0),  # never scanned
+        dict(row(1, 64, 2, 27, 0), x="?"),
+    ])
+    assert sg.home_chests_with_room(catalog, HOME) == [(0, 68, -4), (1, 64, -2), (3, 64, 3), (-2, 64, -2)]
+
+
+def test_equal_room_goes_to_the_nearer_chest():
+    catalog = Catalog([row(20, 64, 0, 27, 17), row(2, 64, 0, 27, 17)])
+    assert sg.home_chests_with_room(catalog, HOME) == [(2, 64, 0), (20, 64, 0)]
+
+
+class HomeWorld(ChestWorld):
+    """Several chests; the fixture switches the open one."""
+
+    def __init__(self, pack, chests, worn=None):
+        super().__init__(pack, 0, worn=worn)
+        self.chests = {pos: {n: {"id": "minecraft:dirt", "count": 64} for n in range(27 - free)}
+                       for pos, free in chests.items()}
+
+
+@pytest.fixture
+def home(monkeypatch, opened):
+    def open_container(world, position, **_k):
+        opened.opened.append(position)
+        world.chest = world.chests[position]
+        return True
+
+    monkeypatch.setattr("baritone_client.common.harness_ops.open_container", open_container)
+    state = SimpleNamespace(catalog=Catalog([]), lookups=0)
+
+    def catalog_for(_client, _state=None):
+        state.lookups += 1
+        return state.catalog
+
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", catalog_for)
+    state.calls = opened
+    return state
+
+
+def test_the_a1_retired_armour_goes_to_the_roomy_home_chest_not_the_full_wall(home):
+    """Live A1 2026-12-09: the wall chests were full while an upstairs chest
+    had 22 free slots and another had 10."""
+    chests = {(2, 64, -3): 0, (0, 68, -4): 22, (1, 64, -2): 10}
+    world = HomeWorld(a1_armour_pack(), chests, worn=a1_worn())
+    home.catalog = Catalog([row(2, 64, -3, 27, 27), row(0, 68, -4, 27, 5), row(1, 64, -2, 27, 17)])
+
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 10
+    assert home.calls.opened == [(0, 68, -4)], "one roomy chest takes all ten"
+    assert 36 - len(world.pack) == 17  # from 7 free slots; iron trips want 10
+    assert not {(item["id"], item["damage"]) for item in world.pack.values()} & RETIRED
+
+
+def test_a_stale_row_costs_one_visit_and_the_next_chest_takes_the_gear(home):
+    chests = {(0, 68, -4): 0, (1, 64, -2): 2, (-2, 64, -2): 10}
+    world = HomeWorld(a1_armour_pack(), chests, worn=a1_worn())
+    home.catalog = Catalog([row(0, 68, -4, 27, 5), row(1, 64, -2, 27, 25), row(-2, 64, -2, 27, 17)])
+
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 10
+    assert home.calls.opened == [(0, 68, -4), (-2, 64, -2)]
+    assert (0, 68, -4) in home.calls.observed, "the full chest is recorded as full"
+
+
+def test_gear_splits_across_chests_and_visits_stop_once_none_is_left(home):
+    chests = {(1, 64, -2): 3, (-2, 64, -2): 2, (3, 64, 3): 9, (0, 68, -4): 20}
+    world = HomeWorld(a1_armour_pack(), chests, worn=a1_worn())
+    # Stale counts: the catalog thinks every chest is roomier than it is.
+    home.catalog = Catalog([row(1, 64, -2, 27, 0), row(-2, 64, -2, 27, 1),
+                            row(3, 64, 3, 27, 2), row(0, 68, -4, 27, 3)])
+
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 3 + 2 + 5
+    assert home.calls.opened == [(1, 64, -2), (-2, 64, -2), (3, 64, 3)]
+
+
+def test_at_most_three_chests_are_visited(home):
+    chests = {(n, 64, 0): 0 for n in range(1, 6)}
+    world = HomeWorld(a1_armour_pack(), chests, worn=a1_worn())
+    home.catalog = Catalog([row(n, 64, 0, 27, 0) for n in range(1, 6)])
+
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 0
+    assert len(home.calls.opened) == sg.MAX_HOME_CHESTS == 3
+
+
+def test_nothing_spent_reads_no_catalog_and_opens_no_chest(home):
+    world = HomeWorld(a1_armour_pack(), {(0, 68, -4): 22}, worn=None)
+    home.catalog = Catalog([row(0, 68, -4, 27, 5)])
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 0
+    assert sg.bank_spent_gear_at_home(world, None, None) == 0
+    assert home.lookups == 0 and home.calls.opened == []
+
+
+def test_a_catalog_failure_defers_without_stopping_prep(home, monkeypatch):
+    def broken(_client, _state=None):
+        raise OSError("catalog locked")
+
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", broken)
+    world = HomeWorld(a1_armour_pack(), {(0, 68, -4): 22}, worn=a1_worn())
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 0
+    assert home.calls.opened == []
+
+
+def test_a_rejected_chest_interaction_moves_on_to_the_next(home, monkeypatch):
+    from baritone_client.core.exceptions import CommandError
+
+    world = HomeWorld(a1_armour_pack(), {(0, 68, -4): 22, (1, 64, -2): 10}, worn=a1_worn())
+    home.catalog = Catalog([row(0, 68, -4, 27, 5), row(1, 64, -2, 27, 17)])
+
+    def open_container(target, position, **_k):
+        home.calls.opened.append(position)
+        if position == (0, 68, -4):
+            raise CommandError("Target is not visible on a real block ray")
+        target.chest = target.chests[position]
+        return True
+
+    monkeypatch.setattr("baritone_client.common.harness_ops.open_container", open_container)
+    assert sg.bank_spent_gear_at_home(world, None, HOME) == 10
+    assert home.calls.opened == [(0, 68, -4), (1, 64, -2)]
