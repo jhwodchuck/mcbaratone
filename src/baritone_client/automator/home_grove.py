@@ -183,11 +183,13 @@ def _carried(client: Any) -> List[str]:
     return [item for item in SAPLINGS for _ in range(count_item(client, item))]
 
 
-def _fetch_saplings(client: Any, state: Any, anchor, wanted: int) -> None:
+def fetch_saplings(client: Any, state: Any, anchor, wanted: int,
+                   kinds: Sequence[str] = SAPLINGS) -> None:
+    """Withdraw saplings from home storage until ``wanted`` are carried, ``kinds`` in order."""
     from ..common.home_respawn import withdraw_from_home_containers
     from ..common.inventory import count_item
 
-    for item in SAPLINGS:
+    for item in kinds:
         short = wanted - len(_carried(client))
         if short <= 0:
             return
@@ -240,7 +242,7 @@ def plant_home_grove(client: Any, state: Any, anchor, *, now: Optional[float] = 
             return 0
         if len(_carried(client)) < len(cells):
             moved = True  # storage visits walk inside the house
-            _fetch_saplings(client, state, anchor, len(cells))
+            fetch_saplings(client, state, anchor, len(cells))
         carried = _carried(client)
         if not carried:
             print("HOME GROVE: no saplings carried or stored near home")
@@ -279,6 +281,7 @@ def plant_home_grove(client: Any, state: Any, anchor, *, now: Optional[float] = 
 
 __all__ = [
     "BATCH", "NEAR", "RING_MAX", "RING_MIN", "SAPLINGS", "TARGET",
-    "choose_cells", "keep_clear", "plant_home_grove", "planting_cell", "ring_columns",
+    "choose_cells", "fetch_saplings", "keep_clear", "plant_home_grove", "planting_cell",
+    "ring_columns",
     "standing_wood",
 ]
