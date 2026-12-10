@@ -36,6 +36,8 @@ def tree(monkeypatch):
     monkeypatch.setattr("baritone_client.common.combat.scan_for_threats", lambda *_a, **_kw: [])
     monkeypatch.setattr(wood, "_travel", lambda _c, *xyz: trips.append(xyz) or True)
     monkeypatch.setattr(wood.time, "sleep", lambda _s: None)
+    # Home storage is empty unless a test stocks it.
+    monkeypatch.setattr("baritone_client.automator.home_grove.fetch_saplings", lambda *_a, **_kw: None)
     return client, SimpleNamespace(custom_data={}), blocks, live, inventory, digs, trips
 
 
@@ -228,3 +230,92 @@ def test_same_kind_sapling_is_preferred_for_the_replant(tree, monkeypatch):
     inventory.update({"minecraft:birch_sapling": 2, "minecraft:oak_sapling": 1})
     wood.gather_charcoal_logs(client, state, 5, (0, 70, 0))
     assert placed == [(20, 70, 0, "minecraft:oak_sapling")]
+
+
+@pytest.fixture
+def storage(tree, monkeypatch):
+    """Home chests holding saplings; placement turns the cell into the sapling."""
+    blocks = tree[2]
+    client, state, inventory, digs, trips, _placed = _far_tree(tree, monkeypatch, 55)
+    stored = {"minecraft:oak_sapling": 8}
+    fetches, placed = [], []
+
+    def fetch(_client, _state, anchor, wanted, kinds):
+        fetches.append((tuple(anchor), wanted, tuple(kinds), len(trips)))
+        for kind in kinds:
+            if stored.get(kind):
+                inventory[kind] = inventory.get(kind, 0) + stored.pop(kind)  # a whole stack comes out
+                return
+
+    def place(_client, x, y, z, item, allow_break=True):
+        placed.append(((x, y, z), item, allow_break))
+        blocks[(x, y, z)] = item
+        inventory[item] -= 1
+        return True
+
+    monkeypatch.setattr("baritone_client.automator.home_grove.fetch_saplings", fetch)
+    monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", place)
+    return SimpleNamespace(client=client, state=state, inventory=inventory, digs=digs, trips=trips,
+                           stored=stored, fetches=fetches, placed=placed)
+
+
+def test_a1_replay_harvest_fetches_a_sapling_from_home_and_replants(storage, capsys):
+    """A1 2026-12-10: the 63 m oak fell at 09:50 with no sapling carried; prep
+    had banked the grove's spare seven a minute before."""
+    assert wood.gather_charcoal_logs(storage.client, storage.state, 5, (0, 70, 0)) == 5
+    assert len(storage.fetches) == 1
+    anchor, wanted, kinds, trips_before = storage.fetches[0]
+    assert anchor == (0, 70, 0) and wanted == 1 and kinds[0] == "minecraft:oak_sapling"
+    assert trips_before == 0  # fetched at home, before walking out to the tree
+    assert storage.placed == [((55, 70, 0), "minecraft:oak_sapling", False)]
+    assert storage.inventory["minecraft:oak_sapling"] == 7
+    assert storage.state.custom_data["charcoal_wood"]["replanted"] == 1
+    assert "replanted minecraft:oak_sapling at (55, 70, 0)" in capsys.readouterr().out
+    assert storage.trips[-1] == (0, 70, 0)
+
+
+def test_a_carried_sapling_needs_no_storage_visit(storage):
+    storage.inventory["minecraft:birch_sapling"] = 1
+    wood.gather_charcoal_logs(storage.client, storage.state, 5, (0, 70, 0))
+    assert not storage.fetches
+    assert storage.placed == [((55, 70, 0), "minecraft:birch_sapling", False)]
+
+
+def test_no_sapling_at_home_still_harvests_and_says_so(storage, capsys):
+    storage.stored.clear()
+    assert wood.gather_charcoal_logs(storage.client, storage.state, 5, (0, 70, 0)) == 5
+    assert len(storage.fetches) == 1 and not storage.placed
+    assert "no sapling to replant" in capsys.readouterr().out
+    assert "replanted" not in storage.state.custom_data["charcoal_wood"]
+
+
+def test_no_trunk_means_no_storage_visit(tree, monkeypatch):
+    client, state, _blocks, _live, _inventory, _digs, _trips = tree
+    fetches = []
+    monkeypatch.setattr("baritone_client.automator.home_grove.fetch_saplings",
+                        lambda *a, **_kw: fetches.append(a))
+    client._protected_home_anchor = (0, 73, 0)  # the only trunk is out of band
+    assert wood.gather_charcoal_logs(client, state, 5, (0, 73, 0)) == 0
+    assert not fetches
+
+
+def test_an_unverified_replant_is_not_counted(storage, monkeypatch, capsys):
+    monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact",
+                        lambda *_a, **_kw: True)  # acknowledged, but the cell stays air
+    wood.gather_charcoal_logs(storage.client, storage.state, 5, (0, 70, 0))
+    assert "replanted" not in storage.state.custom_data["charcoal_wood"]
+    assert "replanted" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("log, first", [
+    ("minecraft:birch_log", "minecraft:birch_sapling"),
+    ("minecraft:oak_log", "minecraft:oak_sapling"),
+    ("minecraft:dark_oak_log", "minecraft:oak_sapling"),
+    ("minecraft:pale_oak_log", "minecraft:oak_sapling"),
+    ("minecraft:mangrove_log", "minecraft:oak_sapling"),
+])
+def test_a_trunk_is_replanted_with_a_kind_that_grows_alone(log, first):
+    from baritone_client.automator.home_grove import SAPLINGS
+
+    kinds = wood._replant_kinds(log)
+    assert kinds[0] == first and sorted(kinds) == sorted(SAPLINGS)

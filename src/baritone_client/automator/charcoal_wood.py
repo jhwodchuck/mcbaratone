@@ -48,6 +48,18 @@ def _block(client, cell):
     return client.transport.dispatch("get_block", dict(zip(("x", "y", "z"), cell))).get("id", "")
 
 
+def _replant_kinds(log):
+    """Saplings that regrow ``log``'s trunk alone: its own kind first, then any.
+
+    Dark oak and pale oak need four saplings in a square, and mangroves grow
+    from propagules, so those trunks take any single-tree kind instead.
+    """
+    from .home_grove import SAPLINGS
+
+    own = log.replace("_log", "_sapling")
+    return ((own,) if own in SAPLINGS else ()) + tuple(kind for kind in SAPLINGS if kind != own)
+
+
 @protect_home_route(surface_work=True, safe_movement=True)
 def _travel(client, x, y, z):
     from ..common.navigation import goto
@@ -128,6 +140,14 @@ def gather_charcoal_logs(client, state, wanted, anchor):
                 continue
             blocked[key] = now + 1200
             moved = True
+            kinds = _replant_kinds(log)
+            if not any(count_item(client, kind) > 0 for kind in kinds):
+                # Iron prep banks saplings as clutter, so a harvest starts
+                # without one. Live A1 2026-12-10: seven were banked a minute
+                # before the first 63 m trunk fell, and it was not replanted.
+                from .home_grove import fetch_saplings
+
+                fetch_saplings(client, state, anchor, 1, kinds)
             if not _safe(client, anchor) or not _travel(client, *stands[0]):
                 return 0
             before = count_item(client, log)
@@ -143,13 +163,13 @@ def gather_charcoal_logs(client, state, wanted, anchor):
             if _block(client, (x, y, z)) in AIR and _safe(client, anchor):
                 _travel(client, x, y, z)  # collect drops on the verified former trunk floor
                 time.sleep(0.75)
-                # Replant with the same kind, else any carried sapling.
-                from .home_grove import SAPLINGS
-
-                kinds = (log.replace("_log", "_sapling"),) + SAPLINGS
                 sapling = next((kind for kind in kinds if count_item(client, kind) > 0), None)
-                if sapling is not None:
-                    place_block_exact(client, x, y, z, sapling, allow_break=False)
+                if sapling is None:
+                    print(f"CHARCOAL WOOD: no sapling to replant the felled trunk at {(x, y, z)}")
+                elif (place_block_exact(client, x, y, z, sapling, allow_break=False)
+                      and _block(client, (x, y, z)) == sapling):
+                    rec["replanted"] = int(rec.get("replanted", 0)) + 1
+                    print(f"CHARCOAL WOOD: replanted {sapling} at {(x, y, z)}")
             gained = max(0, count_item(client, log) - before)
             rec["logs_harvested"] = int(rec.get("logs_harvested", 0)) + gained
             return gained
