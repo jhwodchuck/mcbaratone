@@ -7,19 +7,27 @@ the roof above the door, and 29 slots were free at home. Everything at home
 clearing) is keyed to that 7x7 house, so it is not enlarged. A separate
 building is added instead.
 
-Layout, ``WIDTH`` along x by ``LENGTH`` along z by ``HEIGHT``: a floor at y
-(level natural ground counts; holes are filled with stone), stone walls at
-y+1..y+3 and a stone roof at y+4, with a door in the north wall at x+3.
+Layout, ``WIDTH`` along x by ``LENGTH`` along z by ``HEIGHT``: a floor at y,
+stone walls at y+1..y+3 and a stone roof at y+4, with a door in the north
+wall at x+3. Natural ground counts as floor.
 Inside, six double chests (324 slots) stand against the west and east walls,
 each half placed from the aisle cell beside it so both halves face the aisle
 and join. Two torches on the aisle keep the room too bright for spawns:
 chests must not share a dark room with a creeper.
 
-The site is a dry, level, clear footprint found in one ``get_view`` from the
-house. It keeps clear of the house, its door approach and the farm plots, and
-stays close enough that its chests count as home storage for every banking
-job. Work is resumable and bounded: each house-upkeep pass does one stage's
-batch: site, shell, door, light, then chests.
+The site is a dry, clear footprint found in one ``get_view`` from the house.
+It keeps clear of the house, its door approach and the farm plots, and stays
+close enough that its chests count as home storage for every banking job.
+
+A1's home is a hillside, and live on 2026-12-10 no 7x9 footprint near it was
+level within one block. So a site is levelled by cut and fill: the floor may
+sit up to ``MAX_CUT`` blocks below the highest ground in the footprint (the
+room is dug out of the slope) and up to ``MAX_FILL`` blocks above the lowest
+(a stone foundation is laid under it). The cheapest earthwork wins, then the
+site nearest the house. The north door stays level with the ground outside.
+
+Work is resumable and bounded: each house-upkeep pass does one stage's batch:
+site, earthwork and shell, door, light, then chests.
 """
 
 from __future__ import annotations
@@ -29,6 +37,8 @@ import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 Position = Tuple[int, int, int]
+#: (x, z, ground y) of each footprint column that needs a stone foundation.
+Footing = Tuple[Tuple[int, int, int], ...]
 WIDTH, LENGTH, HEIGHT = 7, 9, 4
 DOOR_DX = 3
 #: (first half, second half, aisle x offset) of each double chest, relative.
@@ -42,6 +52,13 @@ TORCHES = ((3, 1, 3), (3, 1, 6))
 FREE_SLOT_FLOOR = 54
 #: Spare stone (carried plus banked at home) needed to start the shell.
 START_STONE = 250
+#: Cut and fill: blocks dug below the highest ground, and filled above the lowest.
+MAX_CUT = 2
+MAX_FILL = 4
+#: Blocks dug plus blocks filled, at most, to level one site.
+MAX_EARTHWORK = 120
+#: Bumped when the site rule changes: a no-site back-off from an older rule is retried.
+SITE_RULE = 2
 #: Keep the storehouse within home storage reach of the base anchor.
 MAX_FROM_HOME = 22.0
 MAX_RISE = 4
@@ -94,10 +111,21 @@ def _at(origin: Position, offset) -> Position:
 
 # --- geometry -------------------------------------------------------------------
 
-def shell_plan(origin: Position) -> List[Tuple[Position, str]]:
-    """Floor, then wall courses bottom up, then roof; the doorway is left open."""
+def shell_plan(origin: Position, footing: Iterable[Sequence[int]] = ()) -> List[Tuple[Position, str]]:
+    """Foundation bottom up, floor, interior dug out top down, walls bottom up, roof.
+
+    ``footing`` lists the low columns as ``(x, z, ground y)``: each gets stone
+    from just above its ground up to the floor. The interior and the doorway
+    are dug out of the slope; the door itself is hung later.
+    """
     x, y, z = origin
-    cells = [((x + dx, y, z + dz), "floor") for dx in range(WIDTH) for dz in range(LENGTH)]
+    low = [(int(c[0]), int(c[1]), int(c[2])) for c in footing]
+    cells = [((fx, fy, fz), "fill") for fy in range(y - MAX_FILL, y) for fx, fz, ground in low if ground < fy]
+    cells += [((x + dx, y, z + dz), "floor") for dx in range(WIDTH) for dz in range(LENGTH)]
+    for dy in range(HEIGHT - 1, 0, -1):
+        cells += [((x + dx, y + dy, z + dz), "dig") for dx in range(1, WIDTH - 1) for dz in range(1, LENGTH - 1)]
+        if dy <= 2:
+            cells.append(((x + DOOR_DX, y + dy, z), "dig"))
     for dy in range(1, HEIGHT):
         for dx in range(WIDTH):
             for dz in range(LENGTH):
@@ -110,13 +138,24 @@ def shell_plan(origin: Position) -> List[Tuple[Position, str]]:
     return cells
 
 
+def _soft(block: str) -> bool:
+    """Air, a plant or a torch: nothing to dig out, and nothing a build must keep."""
+    from ..common.house_clearing import HOUSE_AIR
+    from ..common.site_selection import _NATURAL_GROUND
+
+    return (block in HOUSE_AIR or "air" in block
+            or (block not in _NATURAL_GROUND and any(token in block for token in _PLANTS + ("torch",))))
+
+
 def _matches(block: str, role: str) -> bool:
     from ..common import harness_ops
     from ..common.house_clearing import STONE_SHELL_BLOCKS
 
     if any(token in block for token in _KEEP):
         return True
-    if role == "floor":
+    if role == "dig":
+        return _soft(block) or "water" in block  # water cannot be dug; the walls hold it out
+    if role in ("floor", "fill"):
         return harness_ops._is_solid_support_block(block) and not any(
             token in block for token in ("leaves", "_log", "torch"))
     return block in STONE_SHELL_BLOCKS
@@ -130,15 +169,35 @@ def _rect_gap(rect, x0: int, z0: int, x1: int, z1: int) -> float:
     return math.hypot(dx, dz)
 
 
+def _best_level(columns, approach, ground, hard, anchor) -> Optional[Tuple[int, int]]:
+    """The cheapest floor level for one footprint: ``(earthwork, y)``, or None.
+
+    Earthwork counts blocks dug out above the floor and blocks filled under
+    it. Above the floor the hill's own ground may be dug, but a tree or a
+    placed block rules the level out.
+    """
+    heights = [ground[column] for column in columns]
+    best = None
+    for y0 in range(max(heights) - MAX_CUT, min(heights) + MAX_FILL + 1):
+        if abs(y0 + 1 - anchor[1]) > MAX_RISE or any(abs(ground[column] - y0) > 1 for column in approach):
+            continue
+        if any(y0 < y <= y0 + HEIGHT for column in columns for y in hard.get(column, ())):
+            continue
+        earthwork = sum(abs(height - y0) for height in heights)
+        if earthwork <= MAX_EARTHWORK and (best is None or earthwork < best[0]):
+            best = (earthwork, y0)
+    return best
+
+
 def find_site(voxels: Iterable[Mapping[str, Any]], center: Position, *, anchor: Position,
-              house: Position, keep_clear: Sequence[Position] = ()) -> Optional[Position]:
-    """The best storehouse origin in one view: level, dry, clear and out of the way.
+              house: Position, keep_clear: Sequence[Position] = ()) -> Optional[Tuple[Position, Footing]]:
+    """The best storehouse site in one view: ``(origin, footing)``, or None.
 
     Ground is natural ground only, so paths and placed blocks never pass as
-    level earth. Above the floor every cell up to the roof must be empty, a
-    plant or a torch (base lighting scatters them; the shell replaces any it
-    meets): no trees, no blocks. The fewest floor holes win, then the site
-    nearest the house.
+    earth. The site is levelled by cut and fill (see the module docstring):
+    the least earthwork wins, then the site nearest the house. Plants and
+    lighting torches never rule a site out; trees, placed blocks and surface
+    water do. The door's approach must be walkable ground with head room.
     """
     from ..common.site_selection import _NATURAL_GROUND
 
@@ -150,11 +209,14 @@ def find_site(voxels: Iterable[Mapping[str, Any]], center: Position, *, anchor: 
             continue
     ground: Dict[Tuple[int, int], int] = {}
     wet: Dict[Tuple[int, int], int] = {}
+    hard: Dict[Tuple[int, int], List[int]] = {}
     for (x, y, z), block in blocks.items():
         if block in _NATURAL_GROUND:
             ground[(x, z)] = max(y, ground.get((x, z), -64))
-        if "water" in block or "lava" in block:
+        elif "water" in block or "lava" in block:
             wet[(x, z)] = max(y, wet.get((x, z), -64))
+        elif not _soft(block):
+            hard.setdefault((x, z), []).append(y)
     hx, _hy, hz = house
     house_rect = (hx - HOUSE_CLEARANCE, hz - DOOR_APPROACH, hx + 6 + HOUSE_CLEARANCE, hz + 6 + HOUSE_CLEARANCE)
     # House fixtures (bed, furnace, the anchor) are covered by the house's own clearance.
@@ -170,31 +232,25 @@ def find_site(voxels: Iterable[Mapping[str, Any]], center: Position, *, anchor: 
                     or any(_rect_gap(rect, p[0], p[2], p[0], p[2]) < PLOT_CLEARANCE for p in keep_clear)):
                 continue
             columns = [(ox + dx, oz + dz) for dx in range(WIDTH) for dz in range(LENGTH)]
-            # The door's approach must be walkable ground too.
             approach = [(ox + DOOR_DX, oz - 1), (ox + DOOR_DX, oz - 2)]
-            if any(column not in ground for column in columns + approach):
+            if any(column not in ground or wet.get(column, -64) >= ground[column]
+                   for column in columns + approach):
                 continue
-            heights = [ground[column] for column in columns]
-            y0 = max(heights)
-            if (y0 - min(heights) > 1 or abs(y0 + 1 - anchor[1]) > MAX_RISE
-                    or any(abs(ground[column] - y0) > 1 for column in approach)
-                    or any(wet.get(column, -64) >= y0 - 1 for column in columns + approach)):
+            # Head room over the approach: a player walks in on its ground.
+            if any(y in (ground[column] + 1, ground[column] + 2)
+                   for column in approach for y in hard.get(column, ())):
                 continue
-            clear = all(
-                not (block := blocks.get((column[0], y, column[1]), "")) or "air" in block
-                or any(token in block for token in _PLANTS + ("torch",))
-                for column in columns + approach
-                for y in range(y0 + 1, y0 + HEIGHT + 1)
-            )
-            if not clear:
+            level = _best_level(columns, approach, ground, hard, anchor)
+            if level is None:
                 continue
-            holes = sum(height < y0 for height in heights)
             distance = math.hypot(mid[0] - (hx + 3), mid[1] - (hz + 3))
-            candidates.append((holes, distance, ox, y0, oz))
+            candidates.append((level[0], distance, ox, level[1], oz))
     if not candidates:
         return None
-    _holes, _distance, ox, y0, oz = min(candidates)
-    return (ox, y0, oz)
+    _earthwork, _distance, ox, y0, oz = min(candidates)
+    footing = tuple((ox + dx, oz + dz, ground[(ox + dx, oz + dz)])
+                    for dx in range(WIDTH) for dz in range(LENGTH) if ground[(ox + dx, oz + dz)] < y0 - 1)
+    return (ox, y0, oz), footing
 
 
 # --- choosing a pass ------------------------------------------------------------
@@ -230,6 +286,8 @@ def storehouse_wanted(state: Any, counts: Mapping[str, Any], *, now: Optional[fl
 
     record = _record(state)
     current = time.time() if now is None else float(now)
+    if origin_of(state) is None and record.get("site_rule") != SITE_RULE:
+        record.pop("next_attempt", None)  # that back-off was set under an older site rule
     if _number(record, "next_attempt") > current:
         return False
     if record.get("done"):
@@ -260,7 +318,7 @@ def _block(client: Any, position: Position) -> str:
     return _house_block_id(client, *position)
 
 
-def _choose_site(client: Any, state: Any, house: Position) -> Optional[Position]:
+def _choose_site(client: Any, state: Any, house: Position) -> Optional[Tuple[Position, Footing]]:
     """Pick a site from one view; farm plots, the bed and the food source stay clear."""
     from ..common.food_supply import _base_anchor
     from .base_lighting import base_points
@@ -279,25 +337,33 @@ def _choose_site(client: Any, state: Any, house: Position) -> Optional[Position]
 
 
 def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]]) -> Tuple[int, str]:
-    """Place up to ``SHELL_BATCH`` missing shell blocks; ``(placed, stop reason)``."""
+    """Lay or dig up to ``SHELL_BATCH`` missing shell cells; ``(done, stop reason)``."""
     from ..common import base
     from ..common.build_safety import has_build_survival_margin
-    from ..common.house_clearing import HOUSE_AIR, break_house_block
+    from ..common.house_clearing import break_house_block
     from ..common.inventory import get_inventory
     from .stone_house import fetch_stone, spare_stone
 
-    fetch_stone(client, state, min(SHELL_BATCH, len(missing)))
+    batch = missing[:SHELL_BATCH]
+    fetch_stone(client, state, sum(role != "dig" for _cell, role in batch))
     placed = 0
     client.transport.dispatch("chat", {"message": "#set allowBreak false"})
     try:
-        for cell, _role in missing[:SHELL_BATCH]:
-            material = next(iter(spare_stone(get_inventory(client))), None)
-            if material is None:
-                return placed, "out of spare stone"
+        for cell, role in batch:
             if not has_build_survival_margin(client):
                 return placed, "health or hunger fell below the construction margin"
             current = _block(client, cell)
-            if current not in HOUSE_AIR and not any(t in current for t in _PLANTS + ("water",)):
+            if role == "dig":
+                # One block at a time, top down: the slope is dug out of the room.
+                break_house_block(client, *cell, current)
+                if not _matches(_block(client, cell), "dig"):
+                    return placed, f"could not dig out {current.split(':')[-1]} at {cell}"
+                placed += 1
+                continue
+            material = next(iter(spare_stone(get_inventory(client))), None)
+            if material is None:
+                return placed, "out of spare stone"
+            if not _soft(current) and "water" not in current:
                 break_house_block(client, *cell, current)
             if not base.robust_place(client, *cell, material):
                 return placed, f"could not place {material.split(':')[-1]} at {cell}"
@@ -452,9 +518,9 @@ def _progress(record: Mapping[str, Any]) -> int:
 def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
     """One bounded storehouse pass; the scheduler's result contract.
 
-    ``before``/``after`` count shell blocks in place, torches and ten per
-    double chest. A pass that achieves nothing backs off for an hour; no site
-    in view backs off for a day.
+    ``before``/``after`` count shell cells done (laid, or dug out), the door,
+    torches and ten per double chest. A pass that achieves nothing backs off
+    for an hour; no site in view backs off for a day.
     """
     from ..common.navigation import goto
 
@@ -465,6 +531,7 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
 
     def finish(ok: bool, detail: str, retry: float = FAIL_RETRY_SECONDS):
         after = _progress(record)
+        record["site_rule"] = SITE_RULE
         if record.get("done"):
             retry = 0.0  # a finished storehouse waits on its own recheck clock
         if not ok and after <= before:
@@ -476,12 +543,15 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
         return finish(False, "could not reach the house to work on the storehouse")
     origin = origin_of(state)
     if origin is None:
-        origin = _choose_site(client, state, house)
-        if origin is None:
-            return finish(False, "no dry, level, clear 7x9 site near home", NO_SITE_RETRY_SECONDS)
-        record.update(origin=list(origin), started_at=current, done=False)
-        print(f"STOREHOUSE: site chosen at {origin}")
-    plan = shell_plan(origin)
+        site = _choose_site(client, state, house)
+        if site is None:
+            return finish(False, f"no dry, clear 7x9 site near home within {MAX_CUT} dug or "
+                                 f"{MAX_FILL} filled of level", NO_SITE_RETRY_SECONDS)
+        origin, footing = site
+        record.update(origin=list(origin), footing=[list(c) for c in footing], started_at=current, done=False)
+        fill = sum(origin[1] - c[2] for c in footing)
+        print(f"STOREHOUSE: site chosen at {origin} ({len(footing)} column(s) to found, {fill} block(s) of fill)")
+    plan = shell_plan(origin, record.get("footing") or ())
     missing = [(cell, role) for cell, role in plan if not _matches(_block(client, cell), role)]
     record["shell_done"] = len(plan) - len(missing)
     before = _progress(record)  # ground already level counts as found, not built
@@ -489,7 +559,7 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
         record["done"] = False
         placed, reason = _build_shell(client, state, missing)
         record["shell_done"] = len(plan) - len(missing) + placed
-        detail = f"shell {record['shell_done']}/{len(plan)} ({placed} placed this pass)"
+        detail = f"shell {record['shell_done']}/{len(plan)} ({placed} laid or dug this pass)"
         return finish(placed > 0, detail + (f"; {reason}" if reason else ""))
     door = _at(origin, (DOOR_DX, 1, 0))
     from ..common.base import _house_door_aligned
@@ -520,7 +590,7 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
 
 
 __all__ = [
-    "CHEST_PAIRS", "FREE_SLOT_FLOOR", "LENGTH", "START_STONE", "WIDTH", "find_site",
+    "CHEST_PAIRS", "FREE_SLOT_FLOOR", "LENGTH", "MAX_CUT", "MAX_FILL", "START_STONE", "WIDTH", "find_site",
     "home_free_slots", "origin_of", "run_storehouse", "shell_plan", "storehouse_due",
     "storehouse_wanted",
 ]
