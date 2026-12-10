@@ -104,19 +104,22 @@ def reclad_wanted(state: Any, *, now: Optional[float] = None) -> bool:
     return not (record.get("done") and current - _number(record, "checked_at") < DONE_RECHECK_SECONDS)
 
 
-def reclad_due(state: Any, signals: Any, origin, *, now: Optional[float] = None) -> bool:
-    """Offer a pass: overworld daylight near the house, with stone to spare."""
-    from ..common.food_supply import _base_anchor
-
-    if origin is None or not reclad_wanted(state, now=now):
-        return False
+def work_window(signals: Any, origin) -> bool:
+    """Overworld daylight within ``NEAR_HOUSE`` of the house: building time."""
     try:
         position = signals.position
         near = math.hypot(position[0] - origin[0], position[2] - origin[2]) <= NEAR_HOUSE
         daylight = int(signals.world_time) % 24000 < 11000
     except (AttributeError, IndexError, TypeError, ValueError):
         return False
-    if not (near and daylight and "overworld" in str(getattr(signals, "dimension", ""))):
+    return near and daylight and "overworld" in str(getattr(signals, "dimension", ""))
+
+
+def reclad_due(state: Any, signals: Any, origin, *, now: Optional[float] = None) -> bool:
+    """Offer a pass: overworld daylight near the house, with stone to spare."""
+    from ..common.food_supply import _base_anchor
+
+    if origin is None or not reclad_wanted(state, now=now) or not work_window(signals, origin):
         return False
     left = int(_number(_record(state), "planks_left", SHELL_BLOCKS))
     carried = sum(spare_stone(getattr(signals, "inventory", {}) or {}).values())
@@ -138,7 +141,7 @@ def plank_blocks(client: Any, origin) -> List[Tuple[int, int, int]]:
     return [cell for cell in shell_targets(*origin) if _house_block_id(client, *cell) in _ALL_PLANKS]
 
 
-def _fetch_stone(client: Any, state: Any, wanted: int) -> None:
+def fetch_stone(client: Any, state: Any, wanted: int) -> None:
     """Withdraw decorative stone (then cobblestone) from home storage."""
     from ..common.food_supply import _base_anchor
     from ..common.home_respawn import withdraw_from_home_containers
@@ -206,7 +209,7 @@ def run_stone_reclad(client: Any, state: Any, origin, *, now: Optional[float] = 
         record["done"] = True
         return False, "starter house walls and roof are already stone", before, before
     record["done"] = False
-    _fetch_stone(client, state, min(BATCH, len(planks)))
+    fetch_stone(client, state, min(BATCH, len(planks)))
     placed, hole, reason = 0, False, ""
     client.transport.dispatch("chat", {"message": "#set allowBreak false"})
     try:
@@ -241,6 +244,6 @@ def run_stone_reclad(client: Any, state: Any, origin, *, now: Optional[float] = 
 
 
 __all__ = [
-    "RECLAD_MATERIALS", "RESERVE", "SHELL_BLOCKS", "home_stone", "plank_blocks",
-    "reclad_due", "reclad_wanted", "run_stone_reclad", "spare_stone",
+    "RECLAD_MATERIALS", "RESERVE", "SHELL_BLOCKS", "fetch_stone", "home_stone", "plank_blocks",
+    "reclad_due", "reclad_wanted", "run_stone_reclad", "spare_stone", "work_window",
 ]
