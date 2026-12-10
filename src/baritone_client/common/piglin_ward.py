@@ -1,0 +1,160 @@
+"""Gold keeps piglins calm, so a golden helmet is worn for Nether trips.
+
+Live A1 2026-12-09: 8 of 12 deaths were in the Nether, and the game blamed
+piglins for four ("slain by Piglin"). A1 wore no gold, so every adult piglin
+was hostile. Defense, though, profiled piglins as calm until proven hostile,
+and the bridge reports no mob aggression, so a piglin only counted inside
+3.5 m. One death went from 20 health to 0 in 37 s with no defense decision at
+all while the blaze search kept walking.
+
+A golden helmet has the same 2 armour points as an iron one; only its
+durability is lower. ``put_on_ward`` swaps one in before the portal.
+``equip_best_armor`` leaves gold on in the Nether and puts iron back on in the
+Overworld. Defense reads ``wears_gold`` from the combat snapshot. With gold on,
+piglins are left alone, because hitting one angers the whole group. Without it
+they are hostile at any range.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any, Dict, FrozenSet, List
+
+logger = logging.getLogger(__name__)
+
+WARD = "minecraft:golden_helmet"
+GOLD = "minecraft:gold_ingot"
+GOLDEN_ARMOR: FrozenSet[str] = frozenset(
+    f"minecraft:golden_{piece}" for piece in ("helmet", "chestplate", "leggings", "boots")
+)
+#: Gold ingots in one golden helmet.
+WARD_GOLD = 5
+#: Uses left below which a ward is not put on and no longer counts as a
+#: helmet. A new golden helmet has 77, so iron's combat floor of 64 would
+#: retire it after 13.
+WARD_FLOOR = 16
+_GOLD_CACHE_SECONDS = 15.0
+_REACH = {"max_travel_distance": 96.0, "max_vertical_distance": 32.0}
+
+
+def in_nether(state: Any) -> bool:
+    """Whether a bridge state names the Nether dimension."""
+    return isinstance(state, dict) and "nether" in str(state.get("dimension") or "").lower()
+
+
+def worn_golden(client: Any) -> Dict[str, Dict]:
+    """Worn golden armour records, keyed by armour piece."""
+    from .inventory import get_equipped_armor_details
+
+    return {
+        piece: item
+        for piece, item in get_equipped_armor_details(client).items()
+        if item.get("id") in GOLDEN_ARMOR
+    }
+
+
+def _remember(client: Any, seen: Any) -> None:
+    try:
+        client._piglin_ward_seen = seen
+    except AttributeError:  # a client that takes no attributes just re-reads
+        pass
+
+
+def note_gold(client: Any, snapshot: Any) -> Any:
+    """Record on a Nether combat snapshot's player whether gold is worn.
+
+    Re-read at most every 15 s per client: armour changes only through this
+    bot's own equips, and each read costs a bridge round trip. Returns the
+    snapshot.
+    """
+    player = snapshot.get("player") if isinstance(snapshot, dict) else None
+    if not in_nether(player) or "wears_gold" in player:
+        return snapshot
+    now = time.monotonic()
+    seen = getattr(client, "_piglin_ward_seen", None)
+    if not isinstance(seen, tuple) or now - seen[0] > _GOLD_CACHE_SECONDS:
+        seen = (now, bool(worn_golden(client)))
+        _remember(client, seen)
+    player["wears_gold"] = seen[1]
+    return snapshot
+
+
+def kept_ward_pieces(client: Any) -> FrozenSet[str]:
+    """Armour slots ``equip_best_armor`` must leave alone: gold worn in the Nether."""
+    golden = worn_golden(client)
+    if not golden:
+        return frozenset()
+    try:
+        state = client.transport.dispatch("get_state", {})
+    except Exception:
+        return frozenset()
+    return frozenset(golden) if in_nether(state) else frozenset()
+
+
+def _durable(item: Dict) -> bool:
+    from .combat_loadout import remaining_durability
+
+    left = remaining_durability(item)
+    return left is None or left >= WARD_FLOOR
+
+
+def _fresh_carried(client: Any) -> List[Dict]:
+    """Carried (not worn) golden helmets above the floor, most uses left first."""
+    from .combat_loadout import remaining_durability
+
+    try:
+        response = client.transport.dispatch("get_inventory", {})
+    except Exception:
+        return []
+    data = response.get("data", response) if isinstance(response, dict) else {}
+    carried = [
+        item
+        for item in data.get("inventory", []) or []
+        if item.get("id") == WARD and int(item.get("count", 0) or 0) > 0 and _durable(item)
+    ]
+    return sorted(carried, key=lambda item: -(remaining_durability(item) or 999))
+
+
+def _provision(client: Any, state: Any) -> None:
+    """Withdraw a banked ward, else craft one from carried or banked gold.
+
+    Never mines gold: a missing ward must not turn a Nether trip into a
+    gold-mining trip.
+    """
+    from .inventory import count_item, withdraw_required_from_catalog
+    from .resources import ensure_supplies
+
+    withdraw_required_from_catalog(client, {WARD: count_item(client, WARD) + 1}, state=state, **_REACH)
+    if _fresh_carried(client):
+        return
+    if count_item(client, GOLD) < WARD_GOLD:
+        withdraw_required_from_catalog(client, {GOLD: WARD_GOLD}, state=state, **_REACH)
+    if count_item(client, GOLD) >= WARD_GOLD:
+        ensure_supplies(client, {WARD: count_item(client, WARD) + 1}, timeout=120)
+
+
+def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bool:
+    """Wear a golden helmet for a Nether trip; True once durable gold is worn.
+
+    Never blocks the trip: without gold, defense treats piglins as hostile.
+    ``provision=False`` only equips a ward that is already carried. Use it
+    in the Nether, where storage is out of reach.
+    """
+    from .armor_swap import swap_armor_in
+
+    if any(_durable(item) for item in worn_golden(client).values()):
+        return True
+    try:
+        if provision and not _fresh_carried(client):
+            _provision(client, state)
+        carried = _fresh_carried(client)
+        if not carried:
+            return False
+        swap_armor_in(client, "helmet", carried[0])
+    except Exception as exc:
+        logger.warning("Could not put on a golden helmet for piglins: %s", exc)
+        return False
+    finally:
+        _remember(client, None)
+    return True

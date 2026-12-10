@@ -126,6 +126,7 @@ def worn_out_pieces(client: Any) -> list[Tuple[str, int]]:
     only has to make sure crafting one is offered in the first place.
     """
     from ..common.inventory import armor_piece_is_durable, get_equipped_armor
+    from ..common.piglin_ward import GOLDEN_ARMOR
 
     try:
         equipped = get_equipped_armor(client)
@@ -135,6 +136,7 @@ def worn_out_pieces(client: Any) -> list[Tuple[str, int]]:
         (piece, cost)
         for piece, cost in ARMOR_PLAN
         if (item_id := equipped.get(piece.rsplit("_", 1)[-1]))
+        and item_id not in GOLDEN_ARMOR  # the piglin ward wears out by design
         and not armor_piece_is_durable(client, item_id)
     ]
 

@@ -197,7 +197,7 @@ _PROFILES = {
     "vindicator": ThreatProfile(85, AttackStyle.MELEE),
     "evoker": ThreatProfile(100, AttackStyle.RANGED, always_evade=True),
     "ravager": ThreatProfile(105, AttackStyle.MELEE, always_evade=True),
-    "hoglin": ThreatProfile(78, AttackStyle.MELEE),
+    "hoglin": ThreatProfile(78, AttackStyle.MELEE, always_evade=True),  # throws players off ledges
     "zoglin": ThreatProfile(88, AttackStyle.MELEE, always_evade=True),
     "piglin_brute": ThreatProfile(92, AttackStyle.MELEE, always_evade=True),
     "piglin": ThreatProfile(65, AttackStyle.RANGED, conditional=True),
@@ -267,10 +267,10 @@ def _conditional_is_active(
         return explicit is True or world_time >= 12000 or distance <= 5.0
     if explicit is not None:
         return explicit
-    if entity_type == "enderman":
-        # Without an anger signal, only treat immediate contact range as an
-        # active threat.  Merely seeing an Enderman must not start a fight.
-        return distance <= 3.5
+    if entity_type == "piglin":  # hostile unless gold is worn (piglin_ward)
+        return not player_state.get("wears_gold", False)
+    # Without an anger signal only contact range is active: merely seeing an
+    # Enderman (or another calm mob) must not start a fight.
     return distance <= 3.5
 
 
