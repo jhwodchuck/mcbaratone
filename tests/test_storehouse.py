@@ -43,10 +43,26 @@ def _voxels(center=(103, 65, 98), radius=24, ground=None, extra=None):
     return voxels
 
 
-def _site(**kwargs):
+def _site_and_footing(**kwargs):
     voxels = _voxels(ground=kwargs.pop("ground", None), extra=kwargs.pop("extra", None))
     return storehouse.find_site(voxels, (103, 65, 98), anchor=kwargs.pop("anchor", ANCHOR),
                                 house=HOUSE, **kwargs)
+
+
+def _site(**kwargs):
+    found = _site_and_footing(**kwargs)
+    return found and found[0]
+
+
+def _slope(x, _z):
+    """A hillside falling half a block per block east: no 7x9 footprint is level within one."""
+    return GROUND_Y + (103 - x) // 2
+
+
+def _heights(height, center=(103, 65, 98), radius=24):
+    cx, _cy, cz = center
+    return {(x, z): height(x, z) for x in range(cx - radius, cx + radius + 1)
+            for z in range(cz - radius, cz + radius + 1)}
 
 
 def _footprint(origin):
@@ -59,22 +75,41 @@ def _footprint(origin):
 def test_the_shell_is_a_7x9_floor_three_wall_courses_and_a_roof_with_a_doorway():
     plan = storehouse.shell_plan(WEST_SITE)
     roles = [role for _cell, role in plan]
-    assert (roles.count("floor"), roles.count("wall"), roles.count("roof")) == (63, 82, 63)
-    cells = {cell for cell, _role in plan}
+    counts = tuple(roles.count(role) for role in ("fill", "floor", "dig", "wall", "roof"))
+    assert counts == (0, 63, 5 * 7 * 3 + 2, 82, 63)
+    role_of = dict(plan)
     ox, y, oz = WEST_SITE
-    assert (ox + 3, y + 1, oz) not in cells and (ox + 3, y + 2, oz) not in cells
-    assert (ox + 3, y + 3, oz) in cells  # the lintel
+    assert role_of[(ox + 3, y + 1, oz)] == role_of[(ox + 3, y + 2, oz)] == "dig"  # the doorway
+    assert role_of[(ox + 3, y + 3, oz)] == "wall"  # the lintel
     interior = {(ox + dx, y + dy, oz + dz) for dx in range(1, 6) for dz in range(1, 8) for dy in (1, 2, 3)}
-    assert not cells & interior
+    assert {role_of[cell] for cell in interior} == {"dig"}
 
 
-def test_every_shell_block_has_a_placed_neighbour_to_build_against():
-    plan = storehouse.shell_plan(WEST_SITE)
-    placed = set()
+FOOTING = ((90, 99, 61), (91, 99, 62), (90, 100, 60))  # three low columns of the west site
+
+
+def test_low_columns_get_a_foundation_and_the_room_is_dug_top_down():
+    plan = storehouse.shell_plan(WEST_SITE, FOOTING)
+    fill = [cell for cell, role in plan if role == "fill"]
+    assert fill == [(90, 61, 100), (90, 62, 99), (90, 62, 100), (90, 63, 99), (91, 63, 99), (90, 63, 100)]
+    digs = [cell[1] for cell, role in plan if role == "dig"]
+    assert digs == sorted(digs, reverse=True)
+    order = [role for _cell, role in plan]
+    assert order.index("floor") > order.index("fill") and order.index("dig") > order.index("floor")
+    assert order.index("wall") > max(i for i, role in enumerate(order) if role == "dig")
+
+
+def test_every_laid_block_has_a_neighbour_to_build_against():
+    plan = storehouse.shell_plan(WEST_SITE, FOOTING)
+    ox, y0, oz = WEST_SITE
+    low = {(x, z): h for x, z, h in FOOTING}
+    placed = {(x, low.get((x, z), y0 - 1), z)  # the ground under every column
+              for x in range(ox, ox + 7) for z in range(oz, oz + 9)}
     for (x, y, z), role in plan:
-        if role != "floor":
-            neighbours = {(x, y - 1, z), (x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)}
-            assert neighbours & placed, (x, y, z)
+        if role == "dig":
+            continue
+        neighbours = {(x, y - 1, z), (x - 1, y, z), (x + 1, y, z), (x, y, z - 1), (x, y, z + 1)}
+        assert neighbours & placed, (x, y, z)
         placed.add((x, y, z))
 
 
@@ -116,9 +151,54 @@ def test_plants_and_lighting_torches_do_not():
                         (93, 65, 102): "minecraft:poppy"}) == WEST_SITE
 
 
-def test_a_hole_in_the_floor_costs_a_site_its_place_and_a_step_rules_it_out():
-    assert _site(ground={(92, 102): 63}) == EAST_SITE  # one floor hole loses to none
+def test_earthwork_costs_a_site_its_place():
+    assert _site(ground={(92, 102): 63}) == EAST_SITE  # one block of fill loses to none
     assert _site(ground={(92, 102): 62, (112, 102): 62}) not in (WEST_SITE, EAST_SITE)
+
+
+def test_a1_replay_a_hillside_with_no_level_footprint_is_cut_and_filled():
+    heights = _heights(_slope)
+    # The old rule (level within one block) had nothing here.
+    assert all(max(heights[(x + dx, z)] for dx in range(7)) - min(heights[(x + dx, z)] for dx in range(7)) > 1
+               for x in range(79, 121) for z in range(74, 75))
+    origin, footing = _site_and_footing(ground=heights)
+    ox, y0, oz = origin
+    columns = [heights[(ox + dx, oz + dz)] for dx in range(7) for dz in range(9)]
+    assert max(columns) - y0 <= storehouse.MAX_CUT and y0 - min(columns) <= storehouse.MAX_FILL
+    assert max(columns) > y0  # part of the room is dug out of the slope
+    assert sum(abs(h - y0) for h in columns) <= storehouse.MAX_EARTHWORK
+    assert set(footing) == {(ox + dx, oz + dz, heights[(ox + dx, oz + dz)])
+                            for dx in range(7) for dz in range(9) if heights[(ox + dx, oz + dz)] < y0 - 1}
+    assert abs(heights[(ox + 3, oz - 1)] - y0) <= 1  # the door opens onto walkable ground
+    assert abs(y0 + 1 - ANCHOR[1]) <= storehouse.MAX_RISE
+
+
+@pytest.mark.parametrize("odd_column, level", [
+    (66, (2, 64)),    # a mound 2 high is dug out
+    (67, (64, 65)),   # 3 high: the floor rises one block so the cut stays at MAX_CUT
+    (68, None),       # 4 high: the floor would leave the door's ground
+    (60, (4, 64)),    # a hole 4 deep gets a foundation
+    (59, (66, 63)),   # 5 deep: the floor drops one block so the fill stays at MAX_FILL
+    (58, None),       # 6 deep: the floor would leave the door's ground
+])
+def test_one_odd_column_is_cut_or_filled_only_within_the_limits(odd_column, level):
+    columns = [(x, z) for x in range(7) for z in range(9)]
+    ground = {column: GROUND_Y for column in columns + [(3, -1), (3, -2)]}
+    ground[(2, 4)] = odd_column
+    assert storehouse._best_level(columns, [(3, -1), (3, -2)], ground, {}, (3, 65, 4)) == level
+
+
+def test_too_steep_finds_nothing():
+    # Nine blocks deep along a one-in-one slope: more than a 2-block cut plus a 4-block fill.
+    assert _site(ground=_heights(lambda _x, z: GROUND_Y + (z - 98))) is None
+
+
+def test_a_tree_above_the_floor_rules_a_level_out_but_the_hills_own_ground_does_not():
+    heights = _heights(_slope)
+    origin, _footing = _site_and_footing(ground=heights)
+    ox, y0, oz = origin
+    log = {(ox + 1, y0 + 2, oz + 1): "minecraft:oak_log"}
+    assert _site(ground=heights, extra=log) != origin
 
 
 def test_a_farm_plot_keeps_the_storehouse_away_but_house_fixtures_do_not():
@@ -231,10 +311,24 @@ def test_a_started_storehouse_resumes_even_once_chests_have_room(catalog):
 
 def test_backed_off_and_finished_storehouses_wait(catalog):
     now = time.time()
-    assert not storehouse.storehouse_wanted(_state(storehouse={"next_attempt": now + 60}), {}, now=now)
+    backed_off = {"next_attempt": now + 60, "site_rule": storehouse.SITE_RULE}
+    assert not storehouse.storehouse_wanted(_state(storehouse=backed_off), {}, now=now)
     done = _state(storehouse={"origin": list(WEST_SITE), "done": True, "checked_at": now})
     assert not storehouse.storehouse_wanted(done, {}, now=now + 3600)
     assert storehouse.storehouse_wanted(done, {}, now=now + storehouse.DONE_RECHECK_SECONDS)
+
+
+def test_a1_replay_a_no_site_back_off_from_the_level_only_rule_is_retried_once(world, catalog):
+    # Live A1 2026-12-10 14:18: the level-only rule found no site and backed off for a day.
+    now = time.time()
+    state = _state(storehouse={"next_attempt": now + storehouse.NO_SITE_RETRY_SECONDS - 600})
+    assert storehouse.storehouse_wanted(state, {}, now=now)
+    w = world()
+    w.water = True
+    storehouse.run_storehouse(w.client, state, HOUSE, now=now)
+    record = state.custom_data["storehouse"]
+    assert record["site_rule"] == storehouse.SITE_RULE
+    assert not storehouse.storehouse_wanted(state, {}, now=now + 60)
 
 
 def test_no_catalog_no_storehouse(monkeypatch):
@@ -255,18 +349,21 @@ def test_the_upkeep_pass_runs_the_storehouse_when_it_is_wanted(catalog, monkeypa
 # --- building it ------------------------------------------------------------------
 
 class World:
-    """Flat grass, the pack, and Minecraft's rule for joining two chests."""
+    """Grass ground (flat unless ``height`` says otherwise), the pack, and
+    Minecraft's rule for joining two chests."""
 
-    def __init__(self, pack):
+    def __init__(self, pack, height=lambda _x, _z: GROUND_Y):
         self.pack = dict(pack)
+        self.height = height
         self.blocks = {}
         self.chests = {}
         self.stood = (103, 65, 98)
         self.opened = None
         self.water = False
+        self.dug = 0
 
     def block(self, cell):
-        return self.blocks.get(cell, GRASS if cell[1] <= GROUND_Y else AIR)
+        return self.blocks.get(cell, GRASS if cell[1] <= self.height(cell[0], cell[2]) else AIR)
 
     def dispatch(self, route, payload=None):
         payload = payload or {}
@@ -278,7 +375,7 @@ class World:
         if route == "get_view":
             extra = {(x, GROUND_Y, z): "minecraft:water" for x in range(79, 128) for z in range(74, 123)} \
                 if self.water else None
-            return {"voxels": _voxels(self.stood, extra=extra)}
+            return {"voxels": _voxels(self.stood, ground=_heights(self.height, self.stood), extra=extra)}
         if route == "get_screen":
             joined = self.chests[self.opened]["partner"] is not None
             return {"total_slots": 36 + (54 if joined else 27), "slots": []}
@@ -318,6 +415,12 @@ class World:
                 break
         return True
 
+    def break_block(self, _client, x, y, z, current=None):
+        if self.block((x, y, z)) != AIR:
+            self.dug += 1
+        self.blocks[(x, y, z)] = AIR
+        return True
+
     def craft(self, _client, item, count=1):
         cost = {CHEST: 8, "minecraft:oak_door": 6}[item]
         planks = sum(n for i, n in self.pack.items() if i.endswith("_planks"))
@@ -339,8 +442,8 @@ class World:
 
 @pytest.fixture
 def world(monkeypatch, catalog):
-    def build(pack=None):
-        w = World(pack or {ANDESITE: 300, COBBLE: 100, PLANK: 120, "minecraft:torch": 2})
+    def build(pack=None, height=lambda _x, _z: GROUND_Y):
+        w = World(pack or {ANDESITE: 300, COBBLE: 100, PLANK: 120, "minecraft:torch": 2}, height)
         w.client = SimpleNamespace(transport=SimpleNamespace(dispatch=w.dispatch))
         monkeypatch.setattr(navigation, "goto", w.goto)
         monkeypatch.setattr(base, "robust_place", w.place)
@@ -350,8 +453,7 @@ def world(monkeypatch, catalog):
                             lambda _c, items: next((i for i in items if w.pack.get(i, 0) > 0), None))
         monkeypatch.setattr(base, "_house_door_aligned", lambda _c, x, y, z: "door" in w.block((x, y, z)))
         monkeypatch.setattr(base, "_place_north_wall_door", w.hang_door)
-        monkeypatch.setattr(house_clearing, "break_house_block",
-                            lambda _c, x, y, z, current=None: w.blocks.update({(x, y, z): AIR}) or True)
+        monkeypatch.setattr(house_clearing, "break_house_block", w.break_block)
         monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(w.pack))
         monkeypatch.setattr(inventory, "count_item", lambda _c, item: w.pack.get(item, 0))
         monkeypatch.setattr(inventory, "craft", w.craft)
@@ -383,8 +485,10 @@ def test_a1_replay_the_storehouse_goes_up_in_bounded_passes(world, catalog):
     # 145 stone blocks over the grass floor, 24 a pass, then door, light, three chest passes.
     assert len(results) == 7 + 1 + 1 + 3
     assert all(after > before for _ok, _detail, before, after in results)
+    expected = {"floor": GRASS, "dig": AIR, "wall": ANDESITE, "roof": ANDESITE}
     for cell, role in storehouse.shell_plan(WEST_SITE):
-        assert w.block(cell) == (GRASS if role == "floor" else ANDESITE)
+        furnished = role == "dig" and any(t in w.block(cell) for t in ("door", "torch", "chest"))
+        assert w.block(cell) == expected[role] or furnished, (cell, role, w.block(cell))
     ox, y, oz = WEST_SITE
     assert "door" in w.block((ox + 3, y + 1, oz))
     assert all(w.block(storehouse._at(WEST_SITE, t)) == "minecraft:torch" for t in storehouse.TORCHES)
@@ -423,7 +527,8 @@ def test_no_planks_stops_at_the_chests_and_backs_off(world, catalog):
 def test_no_stone_places_nothing_and_level_ground_is_not_progress(world, catalog):
     w, state = world({COBBLE: 64}), _state()  # only the cobblestone reserve
     ok, detail, before, after = storehouse.run_storehouse(w.client, state, HOUSE)
-    assert not ok and "out of spare stone" in detail and before == after == 63
+    found = len(storehouse.shell_plan(WEST_SITE)) - 145  # grass floor and open interior
+    assert not ok and "out of spare stone" in detail and before == after == found
     assert state.custom_data["storehouse"]["next_attempt"] > time.time()
 
 
@@ -457,3 +562,33 @@ def test_a_furnishing_in_a_shell_cell_is_kept_as_part_of_the_wall(world, catalog
     _build(w, state)
     assert w.block((ox, y + 1, oz + 4)) == "minecraft:furnace"
     assert state.custom_data["storehouse"]["done"]
+
+
+def test_a1_replay_the_storehouse_is_cut_and_filled_into_a_hillside(world, catalog):
+    w = world({ANDESITE: 400, COBBLE: 100, PLANK: 120, "minecraft:torch": 2}, _slope)
+    state = _state()
+    _build(w, state, passes=30)
+    record = state.custom_data["storehouse"]
+    assert record["done"]
+    origin, footing = tuple(record["origin"]), record["footing"]
+    assert w.dug > 0  # the slope was dug out of the room
+    for cell, role in storehouse.shell_plan(origin, footing):
+        block = w.block(cell)
+        if role == "dig":
+            assert block == AIR or "torch" in block or "door" in block or block == CHEST, (cell, block)
+        elif role in ("wall", "roof", "fill"):
+            assert block == ANDESITE, (cell, role, block)
+        else:
+            assert block in (GRASS, ANDESITE), (cell, block)
+    halves = [storehouse._at(origin, half) for first, second, _a in storehouse.CHEST_PAIRS
+              for half in (first, second)]
+    assert all(w.chests[half]["partner"] is not None for half in halves)
+
+
+def test_a_block_that_will_not_dig_out_stops_the_pass(world, catalog, monkeypatch):
+    w = world({ANDESITE: 400, COBBLE: 100, PLANK: 120, "minecraft:torch": 2}, _slope)
+    monkeypatch.setattr(house_clearing, "break_house_block", lambda *_a, **_k: False)  # nothing gives
+    state = _state()
+    results = _build(w, state, passes=12)
+    assert any("could not dig out" in detail for _ok, detail, _b, _a in results)
+    assert not state.custom_data["storehouse"].get("done")
