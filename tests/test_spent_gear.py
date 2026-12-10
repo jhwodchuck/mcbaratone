@@ -1,4 +1,4 @@
-"""Spent tools are banked by wear, never by id, and never the last of a kind."""
+"""Spent tools and retired armour are banked by wear, never by id, and never the last of a kind."""
 
 from types import SimpleNamespace
 
@@ -61,8 +61,9 @@ def test_only_replaced_or_useless_tools_are_spent(pack, spent):
 class ChestWorld:
     """One open 27-slot chest; QUICK_MOVE fills its first empty slot."""
 
-    def __init__(self, pack, free_chest_slots):
+    def __init__(self, pack, free_chest_slots, worn=None):
         self.pack = {item["slot"]: dict(item) for item in pack}
+        self.worn = worn
         self.chest = {n: {"id": "minecraft:dirt", "count": 64} for n in range(27 - free_chest_slots)}
         self.clicks = []
         self.transport = SimpleNamespace(dispatch=self.dispatch)
@@ -73,7 +74,10 @@ class ChestWorld:
 
     def dispatch(self, route, payload=None):
         if route == "get_inventory":
-            return {"inventory": list(self.pack.values()), "snapshot_valid": True}
+            data = {"inventory": list(self.pack.values()), "snapshot_valid": True}
+            if self.worn is not None:
+                data["armor"] = [dict(item) for item in self.worn]
+            return data
         if route == "get_screen":
             slots = [dict(self.chest.get(n, {"id": "minecraft:air", "count": 0}), slot=n) for n in range(27)]
             for n in range(36):
@@ -162,3 +166,112 @@ def test_wear_is_judged_from_the_open_screen(opened):
     world.transport.dispatch = dispatch
     assert sg.bank_spent_gear(world, (1, 2, 3)) == 2
     assert sum(item["id"] == "minecraft:bow" for item in world.pack.values()) == 3
+
+
+def a1_armour_pack():
+    """The live A1 pack on 2026-12-09: 29 used slots, 10 of them retired armour."""
+    return [
+        tool(0, "wheat_seeds", 0, 0, count=49), tool(1, "iron_sword", 10, 250),
+        tool(2, "iron_chestplate", 190, 240), tool(3, "iron_boots", 133, 195),
+        tool(4, "torch", 0, 0, count=4), tool(5, "stone_sword", 88, 131),
+        tool(6, "water_bucket", 0, 0), tool(7, "carrot", 0, 0, count=5),
+        tool(8, "cobblestone", 0, 0, count=64), tool(9, "oak_log", 0, 0, count=2),
+        tool(10, "wheat", 0, 0, count=6), tool(11, "stone_pickaxe", 61, 131),
+        tool(13, "bread", 0, 0, count=25), tool(15, "wheat_seeds", 0, 0, count=64),
+        tool(17, "nether_brick_fence", 0, 0), tool(18, "nether_bricks", 0, 0, count=2),
+        tool(19, "flint_and_steel", 0, 64), tool(20, "soul_soil", 0, 0, count=2),
+        tool(23, "iron_boots", 136, 195), tool(25, "iron_chestplate", 201, 240),
+        tool(26, "iron_helmet", 113, 165), tool(28, "stick", 0, 0),
+        tool(29, "iron_shovel", 50, 250), tool(30, "iron_helmet", 124, 165),
+        tool(31, "iron_boots", 150, 195), tool(32, "iron_leggings", 179, 225),
+        tool(33, "iron_chestplate", 193, 240), tool(34, "iron_helmet", 108, 165),
+        tool(35, "arrow", 0, 0, count=10),
+    ]
+
+
+def a1_worn():
+    """What A1 wore at the same moment: 129, 163, 191 and 103 uses left."""
+    return [
+        tool(36, "iron_boots", 66, 195), tool(37, "iron_leggings", 62, 225),
+        tool(38, "iron_chestplate", 49, 240), tool(39, "iron_helmet", 62, 165),
+    ]
+
+
+RETIRED = {
+    ("minecraft:iron_chestplate", 190), ("minecraft:iron_boots", 133),
+    ("minecraft:iron_boots", 136), ("minecraft:iron_chestplate", 201),
+    ("minecraft:iron_helmet", 113), ("minecraft:iron_helmet", 124),
+    ("minecraft:iron_boots", 150), ("minecraft:iron_leggings", 179),
+    ("minecraft:iron_chestplate", 193), ("minecraft:iron_helmet", 108),
+}
+
+
+def test_the_a1_pack_retires_ten_armour_pieces_beside_a_durable_worn_set():
+    assert sg.spent_gear(a1_armour_pack(), a1_worn()) == RETIRED
+    # Without the worn set as evidence nothing is retired, and the old
+    # one-argument call is unchanged.
+    assert sg.spent_gear(a1_armour_pack()) == set()
+
+
+def piece(name, damage, maximum):
+    return tool(0, name, damage, maximum)
+
+
+@pytest.mark.parametrize("carried, worn, spent", [
+    # At or under the floor beside a durable worn piece: retired.
+    (piece("iron_helmet", 101, 165), [piece("iron_helmet", 0, 165)], {("minecraft:iron_helmet", 101)}),
+    # One use above the floor still protects; it stays.
+    (piece("iron_helmet", 100, 165), [piece("iron_helmet", 0, 165)], set()),
+    # The worn piece is itself at the floor: the spare is the next one up.
+    (piece("iron_helmet", 120, 165), [piece("iron_helmet", 101, 165)], set()),
+    # Nothing worn in that slot: the spare is the only helmet.
+    (piece("iron_helmet", 120, 165), [piece("iron_boots", 0, 195)], set()),
+    (piece("iron_helmet", 120, 165), [], set()),
+    # Unknown wear never counts, on either side.
+    (piece("iron_helmet", 120, 165), [{"id": "minecraft:iron_helmet", "count": 1}], set()),
+    ({"slot": 0, "id": "minecraft:iron_helmet", "count": 1, "max_damage": 165}, [piece("iron_helmet", 0, 165)], set()),
+    # A worse worn tier does not retire a better spare.
+    (piece("diamond_helmet", 330, 363), [piece("iron_helmet", 0, 165)], set()),
+    (piece("iron_helmet", 120, 165), [piece("golden_helmet", 0, 77)], set()),
+    (piece("iron_helmet", 120, 165), [piece("diamond_helmet", 0, 363)], {("minecraft:iron_helmet", 120)}),
+    # The piglin ward and freeze boots are kept by design, however worn.
+    (piece("golden_helmet", 40, 77), [piece("iron_helmet", 0, 165)], set()),
+    (piece("leather_boots", 30, 65), [piece("iron_boots", 0, 195)], set()),
+    # A worn piece with no count, or an unreadable one, is not worn.
+    (piece("iron_helmet", 120, 165), [dict(piece("iron_helmet", 0, 165), count=0)], set()),
+    (piece("iron_helmet", 120, 165), [dict(piece("iron_helmet", 0, 165), count="1")], set()),
+])
+def test_only_armour_a_durable_worn_piece_replaced_is_retired(carried, worn, spent):
+    assert sg.spent_gear([carried], worn) == spent
+
+
+def test_the_a1_retired_armour_goes_into_home_chests_and_the_kit_stays(opened):
+    world = ChestWorld(a1_armour_pack(), free_chest_slots=2, worn=a1_worn())
+
+    assert sg.bank_spent_gear(world, (1, 64, 1)) == 2
+    world.chest = {n: {"id": "minecraft:dirt", "count": 64} for n in range(17)}  # 10 free
+    assert sg.bank_spent_gear(world, (2, 64, 1)) == 8
+
+    assert 36 - len(world.pack) == 17  # from 7 free slots; iron trips want 10
+    left = {(item["id"], item["damage"]) for item in world.pack.values()}
+    assert not left & RETIRED
+    assert {("minecraft:iron_sword", 10), ("minecraft:stone_pickaxe", 61),
+            ("minecraft:iron_shovel", 50), ("minecraft:flint_and_steel", 0)} <= left
+    assert opened.observed == [(1, 64, 1), (2, 64, 1)]
+
+
+def test_a_malformed_worn_list_retires_no_armour(opened):
+    world = ChestWorld(a1_armour_pack(), free_chest_slots=27, worn=None)
+    original = world.dispatch
+    world.transport.dispatch = lambda route, payload=None: (
+        dict(original(route, payload), armor={"helmet": "minecraft:iron_helmet"})
+        if route == "get_inventory" else original(route, payload))
+    assert sg.bank_spent_gear(world, (1, 2, 3)) == 0
+    assert opened.opened == [] and world.clicks == []
+
+
+def test_nether_spoil_is_banked_before_iron_trips():
+    from baritone_client.automator.iron_stockpile import CLUTTER
+
+    assert {"minecraft:nether_bricks", "minecraft:nether_brick_fence", "minecraft:soul_soil"} <= CLUTTER
+    assert not {"minecraft:blackstone", "minecraft:obsidian", "minecraft:gold_ingot"} & CLUTTER

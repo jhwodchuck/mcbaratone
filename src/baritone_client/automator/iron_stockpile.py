@@ -56,6 +56,8 @@ CLUTTER = frozenset(
         "poisonous_potato", "cobbled_deepslate", "moss_block", "wildflowers",
         "oak_sapling", "birch_sapling", "acacia_sapling", "spruce_sapling",
         "amethyst_shard", "amethyst_block",  # no phase uses either; 2 of 27 A1 slots
+        # Nether spoil carried home; no phase builds with it (3 A1 slots 12-09).
+        "nether_bricks", "nether_brick_fence", "soul_soil", "soul_sand", "basalt",
     )
 )
 MIN_Y = 12
