@@ -28,13 +28,19 @@ site nearest the house. The north door stays level with the ground outside.
 
 Work is resumable and bounded: each house-upkeep pass does one stage's batch:
 site, earthwork and shell, door, light, then chests.
+
+Before each block is laid or dug the bot walks to a stand chosen from one
+small view: beside the cell, never in its column, and well inside reach.
+Live on A1 2026-12-10 the bot stood in a floor hole it then had to fill; the
+placement helper walked it off on its own, 4.6 blocks away, and the server
+refused the placement as out of reach.
 """
 
 from __future__ import annotations
 
 import math
 import time
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 Position = Tuple[int, int, int]
 #: (x, z, ground y) of each footprint column that needs a stone foundation.
@@ -59,6 +65,17 @@ MAX_FILL = 4
 MAX_EARTHWORK = 120
 #: Bumped when the site rule changes: a no-site back-off from an older rule is retried.
 SITE_RULE = 2
+#: The server allows 4.5 from the eyes to the face placed against, and a face
+#: is half a block from the cell's centre; stand within 3.5 of the centre.
+EYE_HEIGHT = 1.62
+REACH = 3.5
+#: The placement helper walks off on its own past 4.5 from the feet; stay inside 4.
+HELPER_RANGE = 4.0
+#: Walk near a far cell before looking for a stand, then try this many stands.
+NEAR = 8.0
+STAND_TRIES = 3
+#: A stand that also reaches the next cells in the batch saves walking.
+LOOKAHEAD = 8
 #: Keep the storehouse within home storage reach of the base anchor.
 MAX_FROM_HOME = 22.0
 MAX_RISE = 4
@@ -127,15 +144,18 @@ def shell_plan(origin: Position, footing: Iterable[Sequence[int]] = ()) -> List[
         if dy <= 2:
             cells.append(((x + DOOR_DX, y + dy, z), "dig"))
     for dy in range(1, HEIGHT):
-        for dx in range(WIDTH):
-            for dz in range(LENGTH):
-                if not (dx in (0, WIDTH - 1) or dz in (0, LENGTH - 1)):
-                    continue
-                if dz == 0 and dx == DOOR_DX and dy in (1, 2):
-                    continue
-                cells.append(((x + dx, y + dy, z + dz), "wall"))
+        cells += [((x + dx, y + dy, z + dz), "wall") for dx, dz in _ring()
+                  if not (dz == 0 and dx == DOOR_DX and dy in (1, 2))]
     cells += [((x + dx, y + HEIGHT, z + dz), "roof") for dx in range(WIDTH) for dz in range(LENGTH)]
     return cells
+
+
+def _ring() -> List[Tuple[int, int]]:
+    """The wall's (dx, dz) cells in order around the footprint, so each next
+    cell is beside the last and one stand reaches a run of them."""
+    w, l = WIDTH - 1, LENGTH - 1
+    return ([(dx, 0) for dx in range(w)] + [(w, dz) for dz in range(l)]
+            + [(dx, l) for dx in range(w, 0, -1)] + [(0, dz) for dz in range(l, 0, -1)])
 
 
 def _soft(block: str) -> bool:
@@ -167,6 +187,65 @@ def _rect_gap(rect, x0: int, z0: int, x1: int, z1: int) -> float:
     dx = max(ax0 - x1, x0 - ax1, 0)
     dz = max(az0 - z1, z0 - az1, 0)
     return math.hypot(dx, dz)
+
+
+def _voxel_map(voxels: Iterable[Mapping[str, Any]]) -> Dict[Position, str]:
+    blocks: Dict[Position, str] = {}
+    for voxel in voxels:
+        try:
+            blocks[(int(voxel["x"]), int(voxel["y"]), int(voxel["z"]))] = str(voxel.get("id", ""))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return blocks
+
+
+def _eye_reach(stand: Position, cell: Position) -> float:
+    """From the eyes of a player standing at ``stand`` to the centre of ``cell``."""
+    return math.dist((stand[0] + 0.5, stand[1] + EYE_HEIGHT, stand[2] + 0.5),
+                     (cell[0] + 0.5, cell[1] + 0.5, cell[2] + 0.5))
+
+
+def works_from(stand: Position, cell: Position) -> bool:
+    """Whether ``cell`` can be placed or dug from ``stand`` without moving.
+
+    Never from the cell's own column: the bot cannot place where it stands,
+    and the placement helper then walks off on its own, up to four blocks.
+    """
+    if (stand[0], stand[2]) == (cell[0], cell[2]):
+        return False
+    feet = math.dist((stand[0] + 0.5, stand[1], stand[2] + 0.5), cell)
+    return _eye_reach(stand, cell) <= REACH and feet <= HELPER_RANGE
+
+
+def stand_spots(blocks: Mapping[Position, str], seen: Tuple[Position, int], cell: Position,
+                keep_off: Collection[Position] = ()) -> List[Position]:
+    """Stands from which ``cell`` can be worked, in one view.
+
+    ``blocks`` holds the view's non-air blocks; ``seen`` is its centre and
+    radius, outside which nothing is known. A stand has room for feet and
+    head (air, a plant or a torch) and solid support below, not leaves, and
+    not one of ``keep_off``: the storehouse's own walls and roof, which a
+    player cannot climb onto. The roof is reached from the floor inside,
+    three blocks below it.
+    """
+    from ..common.harness_ops import _is_solid_support_block
+
+    (vx, vy, vz), radius = seen
+    x, y, z = cell
+    spots = []
+    for dx in range(-3, 4):
+        for dz in range(-3, 4):
+            for fy in range(y - 4, y + 3):
+                spot = (x + dx, fy, z + dz)
+                below, head = (spot[0], fy - 1, spot[2]), (spot[0], fy + 1, spot[2])
+                if below in keep_off or not works_from(spot, cell) or any(
+                        max(abs(p[0] - vx), abs(p[1] - vy), abs(p[2] - vz)) > radius for p in (below, head)):
+                    continue
+                support = blocks.get(below, "minecraft:air")
+                if (_soft(blocks.get(spot, "minecraft:air")) and _soft(blocks.get(head, "minecraft:air"))
+                        and _is_solid_support_block(support)):  # never leaves, snow or plants
+                    spots.append(spot)
+    return spots
 
 
 def _best_level(columns, approach, ground, hard, anchor) -> Optional[Tuple[int, int]]:
@@ -201,12 +280,7 @@ def find_site(voxels: Iterable[Mapping[str, Any]], center: Position, *, anchor: 
     """
     from ..common.site_selection import _NATURAL_GROUND
 
-    blocks: Dict[Position, str] = {}
-    for voxel in voxels:
-        try:
-            blocks[(int(voxel["x"]), int(voxel["y"]), int(voxel["z"]))] = str(voxel.get("id", ""))
-        except (KeyError, TypeError, ValueError):
-            continue
+    blocks = _voxel_map(voxels)
     ground: Dict[Tuple[int, int], int] = {}
     wet: Dict[Tuple[int, int], int] = {}
     hard: Dict[Tuple[int, int], List[int]] = {}
@@ -324,19 +398,71 @@ def _choose_site(client: Any, state: Any, house: Position) -> Optional[Tuple[Pos
     from .base_lighting import base_points
 
     anchor = _base_anchor(state) or house
-    here = client.transport.dispatch("get_state", {})
-    position = here.get("block_position", here.get("position", {}))
-    try:
-        center = (int(position["x"]), int(position["y"]), int(position["z"]))
-    except (KeyError, TypeError, ValueError):
+    center = _standing(client)
+    if center is None:
         return None
-    view = client.transport.dispatch("get_view", {"radius": VIEW_RADIUS})
-    view = view.get("data", view) if isinstance(view, Mapping) else {}
-    return find_site(view.get("voxels", []), center, anchor=anchor, house=house,
+    return find_site(_view(client, VIEW_RADIUS), center, anchor=anchor, house=house,
                      keep_clear=base_points(state))
 
 
-def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]]) -> Tuple[int, str]:
+def _standing(client: Any) -> Optional[Position]:
+    here = client.transport.dispatch("get_state", {})
+    here = here.get("data", here) if isinstance(here, Mapping) else {}
+    position = here.get("block_position", here.get("position", {}))
+    try:
+        return (math.floor(float(position["x"])), math.floor(float(position["y"])), math.floor(float(position["z"])))
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _view(client: Any, radius: int) -> List[Mapping[str, Any]]:
+    view = client.transport.dispatch("get_view", {"radius": radius})
+    view = view.get("data", view) if isinstance(view, Mapping) else {}
+    return view.get("voxels", []) or []
+
+
+def _get_in_reach(client: Any, cell: Position, upcoming: Sequence[Position] = (),
+                  keep_off: Collection[Position] = ()) -> bool:
+    """Stand where ``cell`` can be placed or dug, walking there if need be.
+
+    A far cell is approached first; then one small view picks the stands.
+    Stands that also reach more of the ``upcoming`` cells come first, then
+    the nearest; up to ``STAND_TRIES`` are walked to.
+    """
+    from ..common.navigation import goto
+
+    here = _standing(client)
+    if here is None:
+        return False
+    standing_on = (here[0], here[1] - 1, here[2])
+    if works_from(here, cell) and standing_on not in keep_off:
+        return True
+    if math.dist(here, cell) > NEAR:
+        goto(client, *cell, timeout=60, tolerance=4.0, radius=3)
+        here = _standing(client)
+        if here is None:
+            return False
+        if works_from(here, cell) and (here[0], here[1] - 1, here[2]) not in keep_off:
+            return True
+    radius = min(12, max(abs(a - b) for a, b in zip(here, cell)) + 4)
+    spots = stand_spots(_voxel_map(_view(client, radius)), (here, radius), cell, keep_off)
+    ahead = list(upcoming)[:LOOKAHEAD]
+    spots.sort(key=lambda spot: (-sum(works_from(spot, c) for c in ahead), math.dist(spot, here), spot))
+    for spot in spots[:STAND_TRIES]:
+        if goto(client, *spot, timeout=30, tolerance=0.5):
+            here = _standing(client)
+            if here is not None and works_from(here, cell):
+                return True
+    return False
+
+
+def shell_tops(origin: Position) -> set:
+    """The walls and roof: never stood on while building."""
+    return {cell for cell, role in shell_plan(origin) if role in ("wall", "roof")}
+
+
+def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]],
+                 keep_off: Collection[Position] = ()) -> Tuple[int, str]:
     """Lay or dig up to ``SHELL_BATCH`` missing shell cells; ``(done, stop reason)``."""
     from ..common import base
     from ..common.build_safety import has_build_survival_margin
@@ -349,9 +475,16 @@ def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]]) -
     placed = 0
     client.transport.dispatch("chat", {"message": "#set allowBreak false"})
     try:
-        for cell, role in batch:
+        for index, (cell, role) in enumerate(batch):
             if not has_build_survival_margin(client):
                 return placed, "health or hunger fell below the construction margin"
+            material = None
+            if role != "dig":
+                material = next(iter(spare_stone(get_inventory(client))), None)
+                if material is None:
+                    return placed, "out of spare stone"
+            if not _get_in_reach(client, cell, [c for c, _role in batch[index + 1:]], keep_off):
+                return placed, f"no stand within reach of {cell}"
             current = _block(client, cell)
             if role == "dig":
                 # One block at a time, top down: the slope is dug out of the room.
@@ -360,9 +493,6 @@ def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]]) -
                     return placed, f"could not dig out {current.split(':')[-1]} at {cell}"
                 placed += 1
                 continue
-            material = next(iter(spare_stone(get_inventory(client))), None)
-            if material is None:
-                return placed, "out of spare stone"
             if not _soft(current) and "water" not in current:
                 break_house_block(client, *cell, current)
             if not base.robust_place(client, *cell, material):
@@ -421,6 +551,8 @@ def _light(client: Any, origin: Position) -> Tuple[int, str]:
         cell = _at(origin, offset)
         if "torch" in _block(client, cell):
             continue
+        if not _get_in_reach(client, cell, [_at(origin, t) for t in TORCHES], shell_tops(origin)):
+            return placed, f"no stand within reach of {cell}"
         if not base.place_torch(client, *cell):
             return placed, f"could not place a torch at {cell} (no torch, coal or sticks?)"
         placed += 1
@@ -557,7 +689,7 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
     before = _progress(record)  # ground already level counts as found, not built
     if missing:
         record["done"] = False
-        placed, reason = _build_shell(client, state, missing)
+        placed, reason = _build_shell(client, state, missing, shell_tops(origin))
         record["shell_done"] = len(plan) - len(missing) + placed
         detail = f"shell {record['shell_done']}/{len(plan)} ({placed} laid or dug this pass)"
         return finish(placed > 0, detail + (f"; {reason}" if reason else ""))

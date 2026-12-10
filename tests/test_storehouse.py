@@ -1,5 +1,6 @@
 """A stone storehouse beside the starter house, lined with double chests."""
 
+import math
 from types import SimpleNamespace
 import time
 
@@ -348,9 +349,15 @@ def test_the_upkeep_pass_runs_the_storehouse_when_it_is_wanted(catalog, monkeypa
 
 # --- building it ------------------------------------------------------------------
 
+#: The bridge's place_block support order: down, north, south, west, east, up.
+SUPPORT_ORDER = ((0, -1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, 1, 0))
+
+
 class World:
-    """Grass ground (flat unless ``height`` says otherwise), the pack, and
-    Minecraft's rule for joining two chests."""
+    """Grass ground (flat unless ``height`` says otherwise), the pack,
+    Minecraft's rule for joining two chests, and the bridge's reach rule:
+    a block is placed only from 4.5 or less between the eyes and the centre
+    of the face it goes against, and never where the player stands."""
 
     def __init__(self, pack, height=lambda _x, _z: GROUND_Y):
         self.pack = dict(pack)
@@ -361,6 +368,9 @@ class World:
         self.opened = None
         self.water = False
         self.dug = 0
+        self.walks = []
+        self.stands = []
+        self.refused = []
 
     def block(self, cell):
         return self.blocks.get(cell, GRASS if cell[1] <= self.height(cell[0], cell[2]) else AIR)
@@ -372,10 +382,19 @@ class World:
         if route == "get_state":
             x, y, z = self.stood
             return {"block_position": {"x": x, "y": y, "z": z}}
-        if route == "get_view":
-            extra = {(x, GROUND_Y, z): "minecraft:water" for x in range(79, 128) for z in range(74, 123)} \
-                if self.water else None
-            return {"voxels": _voxels(self.stood, ground=_heights(self.height, self.stood), extra=extra)}
+        if route == "get_view":  # a cube of non-air blocks around the player
+            r = int(payload.get("radius", 5))
+            cx, cy, cz = self.stood
+            voxels = []
+            for x in range(cx - r, cx + r + 1):
+                for z in range(cz - r, cz + r + 1):
+                    for y in range(cy - r, cy + r + 1):
+                        block = self.block((x, y, z))
+                        if self.water and y == GROUND_Y and (x, y, z) not in self.blocks:
+                            block = "minecraft:water"
+                        if block != AIR:
+                            voxels.append({"x": x, "y": y, "z": z, "id": block})
+            return {"voxels": voxels}
         if route == "get_screen":
             joined = self.chests[self.opened]["partner"] is not None
             return {"total_slots": 36 + (54 if joined else 27), "slots": []}
@@ -387,11 +406,35 @@ class World:
         self.pack[item] -= count
         return True
 
-    def goto(self, _client, x, y, z, **_kwargs):
+    def solid(self, cell):
+        block = self.block(cell)
+        return block != AIR and not any(t in block for t in ("water", "torch", "door"))
+
+    def goto(self, _client, x, y, z, tolerance=3.0, **_kwargs):
+        if tolerance < 1:  # an exact stand: a player must fit there
+            assert not self.solid((x, y, z)) and not self.solid((x, y + 1, z)), (x, y, z)
+            assert self.solid((x, y - 1, z)), (x, y, z)
+            self.stands.append((x, y, z))
         self.stood = (x, y, z)
+        self.walks.append((x, y, z))
         return True
 
+    def reachable(self, cell):
+        sx, sy, sz = self.stood
+        if (sx, sz) == (cell[0], cell[2]) and cell[1] in (sy, sy + 1):
+            return False  # the player is in the way
+        for d in SUPPORT_ORDER:
+            if self.solid(tuple(c + o for c, o in zip(cell, d))):
+                break
+        else:
+            return False
+        face = tuple(c + 0.5 + 0.5 * o for c, o in zip(cell, d))
+        return math.dist((sx + 0.5, sy + 1.62, sz + 0.5), face) <= 4.5
+
     def place(self, _client, x, y, z, item):
+        if not self.reachable((x, y, z)):
+            self.refused.append((x, y, z))
+            return False
         if not self.take(item):
             return False
         self.blocks[(x, y, z)] = item
@@ -592,3 +635,68 @@ def test_a_block_that_will_not_dig_out_stops_the_pass(world, catalog, monkeypatc
     results = _build(w, state, passes=12)
     assert any("could not dig out" in detail for _ok, detail, _b, _a in results)
     assert not state.custom_data["storehouse"].get("done")
+
+
+# --- standing within reach -----------------------------------------------------------
+
+def test_never_from_the_cells_own_column_and_never_beyond_reach():
+    cell = (100, 64, 100)
+    assert not storehouse.works_from(cell, cell)  # standing in the hole it must fill
+    assert not storehouse.works_from((100, 66, 100), cell)  # or above it
+    assert storehouse.works_from((101, 65, 100), cell)  # on the floor beside it
+    # Eyes within reach, but feet over 4 blocks off: the placement helper would walk away.
+    assert storehouse._eye_reach((101, 60, 100), cell) <= storehouse.REACH
+    assert not storehouse.works_from((101, 60, 100), cell)
+    # Live A1 2026-12-10: walked off to (-390,73,-17) for (-394,74,-19).
+    assert not storehouse.works_from((-390, 73, -17), (-394, 74, -19))
+    for stand in [(100 + dx, 64 + dy, 100 + dz) for dx in range(-5, 6) for dy in range(-3, 4)
+                  for dz in range(-5, 6)]:
+        if storehouse.works_from(stand, cell):
+            eye = (stand[0] + 0.5, stand[1] + 1.62, stand[2] + 0.5)
+            faces = [(100.5 + 0.5 * a, 64.5 + 0.5 * b, 100.5 + 0.5 * c) for a, b, c in SUPPORT_ORDER]
+            assert max(math.dist(eye, face) for face in faces) <= 4.5  # every face the bridge may use
+
+
+def test_stands_have_room_and_solid_support_and_lie_inside_the_view():
+    cell = (100, 64, 100)  # a floor hole: grass below it at 63
+    blocks = {(x, 63, z): GRASS for x in range(94, 107) for z in range(94, 107)}
+    blocks[(102, 64, 100)] = COBBLE  # a block where a player's feet would go
+    blocks[(99, 63, 101)] = "minecraft:water"
+    blocks[(101, 63, 101)] = "minecraft:oak_leaves"
+    spots = storehouse.stand_spots(blocks, ((100, 64, 100), 6), cell)
+    assert spots and all(storehouse.works_from(spot, cell) for spot in spots)
+    assert all(blocks.get((x, y - 1, z)) in (GRASS, COBBLE) for x, y, z in spots)
+    assert (102, 65, 100) in spots  # standing on the cobblestone is fine
+    assert (102, 64, 100) not in spots and (99, 64, 101) not in spots and (101, 64, 101) not in spots
+    assert not storehouse.stand_spots(blocks, ((150, 64, 150), 6), cell)  # nothing seen there
+
+
+def test_a1_replay_standing_in_the_floor_hole_it_must_fill(world, catalog):
+    # Live A1 2026-12-10 15:01: the bot stood in (-394,74,-19), a floor cell over
+    # lower ground, and the placement there was refused as out of reach.
+    w = world(height=lambda x, z: GROUND_Y - 1 if (x, z) == (92, 102) else GROUND_Y)
+    hole = (92, GROUND_Y, 102)
+    w.stood = hole
+    placed, reason = storehouse._build_shell(w.client, _state(), [(hole, "floor")])
+    assert (placed, reason) == (1, "") and w.block(hole) == ANDESITE
+    assert w.stood != hole and storehouse.works_from(w.stood, hole)
+
+
+def test_a1_replay_the_hillside_build_is_never_refused_for_reach(world, catalog):
+    w = world({ANDESITE: 400, COBBLE: 100, PLANK: 120, "minecraft:torch": 2}, _slope)
+    state = _state()
+    _build(w, state, passes=30)
+    assert state.custom_data["storehouse"]["done"] and not w.refused
+    tops = storehouse.shell_tops(tuple(state.custom_data["storehouse"]["origin"]))
+    assert not [stand for stand in w.stands if (stand[0], stand[1] - 1, stand[2]) in tops]  # never on its own roof
+    # One stand serves a run of cells: walls go round the ring, stands reach ahead.
+    assert len(w.walks) < len(storehouse.shell_plan(tuple(state.custom_data["storehouse"]["origin"]))) / 3
+
+
+def test_no_stand_in_reach_stops_the_pass_with_the_reason(world, catalog, monkeypatch):
+    w = world()
+    monkeypatch.setattr(storehouse, "stand_spots", lambda *_a: [])
+    w.stood = (92, GROUND_Y + 1, 120)  # 18 blocks off: the approach does not help either
+    monkeypatch.setattr(navigation, "goto", lambda *_a, **_k: False)
+    placed, reason = storehouse._build_shell(w.client, _state(), [((92, GROUND_Y + 1, 102), "wall")])
+    assert placed == 0 and reason == "no stand within reach of (92, 65, 102)"
