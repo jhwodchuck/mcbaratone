@@ -17,16 +17,27 @@ a worn piece falls to the combat floor, and the old piece lands in the pack.
 Live A1 2026-12-09: ten iron pieces at 39-62 uses, beside a worn set at
 103-191, held 10 of 29 used slots. Every iron trip was refused for space
 while seven home chests had about 44 free slots.
+
+Only the house-wall chests were offered spent gear at first, and those were
+full; the 10 and 22 free slots were in two other home chests. So
+``bank_spent_gear_at_home`` offers it to the home chests the storage catalog
+last saw with room, the roomiest first.
 """
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Set, Tuple
+import math
+from typing import Any, Iterable, List, Set, Tuple
 
 ARROWS = frozenset({"minecraft:arrow", "minecraft:spectral_arrow", "minecraft:tipped_arrow"})
 #: Armour retired by wear. Leather boots stop freezing and gold is the piglin
 #: ward, so a carried leather or golden piece is never retired, however worn.
 RETIRED_ARMOR = frozenset({"chainmail", "iron", "diamond", "netherite"})
+#: Home bounds, the same as the spoil purge and the prep's storage gate.
+HOME_RADIUS = 32.0
+HOME_VERTICAL = 8.0
+#: Chests visited per call; a stale catalog row costs one wasted visit.
+MAX_HOME_CHESTS = 3
 
 
 def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[str, int]]:
@@ -82,20 +93,74 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
     return spent
 
 
-def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
-    """Quick-move spent stacks into one verified chest; return the stacks moved."""
-    from ..common import harness_ops
-    from ..common.container_transfer import verified_quick_move
+def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
+    """``(worn, spent)`` from one fresh inventory read; nothing is spent when unread."""
     from ..inventory_evidence import unwrap_inventory, valid_inventory
 
     raw = client.transport.dispatch("get_inventory", {})
     data = unwrap_inventory(raw)
-    if not valid_inventory(raw) or not isinstance(data, dict):
-        return 0
-    carried = [e for e in data.get("inventory") or [] if isinstance(e, dict)
+    if not valid_inventory(raw) or not isinstance(data, dict) or not isinstance(data.get("inventory"), list):
+        return [], set()
+    carried = [e for e in data["inventory"] if isinstance(e, dict)
                and type(e.get("slot")) is int and 0 <= e["slot"] < 36]
     worn = data.get("armor") if isinstance(data.get("armor"), list) else []
-    if not isinstance(data.get("inventory"), list) or not spent_gear(carried, worn):
+    return worn, spent_gear(carried, worn)
+
+
+def home_chests_with_room(catalog: Any, anchor) -> List[Tuple[int, int, int]]:
+    """Home chests the catalog last saw with a free slot: roomiest, then nearest, first."""
+    found = []
+    for row in catalog.list_containers():
+        try:
+            position = (int(row["x"]), int(row["y"]), int(row["z"]))
+            room = int(row.get("capacity_slots") or 0) - int(row.get("occupied_slots") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        kind = str(row.get("container_type", ""))
+        if ("overworld" not in str(row.get("dimension", ""))
+                or not kind.endswith(("chest", "barrel")) or kind.endswith("ender_chest")
+                or math.hypot(position[0] - anchor[0], position[2] - anchor[2]) > HOME_RADIUS
+                or abs(position[1] - anchor[1]) > HOME_VERTICAL or room <= 0):
+            continue
+        found.append((-room, math.dist(position, anchor), position))
+    return [position for _room, _distance, position in sorted(found)]
+
+
+def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
+    """Bank spent gear in home chests with room; return the stacks moved.
+
+    The catalog only picks where to look: each chest is opened and every
+    move is verified, so a stale row costs one visit and moves nothing.
+    """
+    from ..core.exceptions import CommandError
+
+    if anchor is None or not _carried_spent(client)[1]:
+        return 0  # the common case: no catalog read, no chest opened
+    try:
+        from ..common.storage_catalog import catalog_for
+
+        chests = home_chests_with_room(catalog_for(client, state), anchor)
+    except Exception as exc:  # the catalog is a hint; prep goes on without it
+        print(f"IRON PREPARATION: spent-gear chest lookup deferred ({exc})")
+        return 0
+    moved = 0
+    for chest in chests[:MAX_HOME_CHESTS]:
+        try:
+            moved += bank_spent_gear(client, chest, state=state)
+        except CommandError as exc:
+            print(f"IRON PREPARATION: spent-gear interaction rejected at {chest} ({exc})")
+        if not _carried_spent(client)[1]:
+            break
+    return moved
+
+
+def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
+    """Quick-move spent stacks into one verified chest; return the stacks moved."""
+    from ..common import harness_ops
+    from ..common.container_transfer import verified_quick_move
+
+    worn, spent = _carried_spent(client)
+    if not spent:
         return 0  # nothing spent, or no evidence: never open a chest for it
     position = tuple(int(axis) for axis in chest)
     moved = 0
@@ -117,14 +182,16 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
                     and verified_quick_move(client, slot=stack["slot"], item_id=stack["id"],
                                             before_count=count, sync_id=None) == count):
                 moved += 1
-        if moved:
-            from ..common.storage_catalog import observe_open_container
+        from ..common.storage_catalog import observe_open_container
 
-            try:
-                observe_open_container(client, position, client.transport.dispatch("get_screen", {}),
-                                       state=state, label="home_storage", purpose="general_storage")
-            except Exception as exc:
-                print(f"IRON PREPARATION: spent-gear catalog update deferred ({exc})")
+        # Record the chest even when it took nothing: a full chest whose
+        # catalog row still shows room would be revisited on every prep.
+        labels = {"label": "home_storage", "purpose": "general_storage"} if moved else {}
+        try:
+            observe_open_container(client, position, client.transport.dispatch("get_screen", {}),
+                                   state=state, **labels)
+        except Exception as exc:
+            print(f"IRON PREPARATION: spent-gear catalog update deferred ({exc})")
     finally:
         harness_ops.close_container(client)
     if moved:
@@ -132,4 +199,7 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
     return moved
 
 
-__all__ = ["ARROWS", "RETIRED_ARMOR", "bank_spent_gear", "spent_gear"]
+__all__ = [
+    "ARROWS", "HOME_RADIUS", "HOME_VERTICAL", "MAX_HOME_CHESTS", "RETIRED_ARMOR",
+    "bank_spent_gear", "bank_spent_gear_at_home", "home_chests_with_room", "spent_gear",
+]

@@ -34,6 +34,13 @@ def prepare_iron_inventory(client, state):
     anchor = _home(state)
     if anchor is None:
         return "no home anchor for inventory preparation"
+    if free_slots(client) < ROOM_WANTED:
+        from .spent_gear import bank_spent_gear_at_home
+
+        # Retired armour and spent tools are dead weight. Bank them first, in
+        # any home chest with room: the house-wall chests the overflow step
+        # offers were full on A1 2026-12-09, with ten retired pieces carried.
+        bank_spent_gear_at_home(client, state, anchor)
     # Surplus seeds are thrown, not banked: they filled every home chest.
     # The trip leaves right after, so the thrown stacks despawn unvisited.
     if free_slots(client) < ROOM_WANTED:
