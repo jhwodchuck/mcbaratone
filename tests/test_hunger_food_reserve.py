@@ -40,9 +40,15 @@ def test_wounded_urgent_or_uncertain_health_keeps_normal_food_priority(kwargs):
     assert eat(stock(), **kwargs) == ["minecraft:bread"]
 
 
-@pytest.mark.parametrize("bread,carrots", [(32,48), (3,15), (3,0)])
-def test_sufficient_prepared_stock_or_scarce_carrots_keeps_normal_priority(bread, carrots):
+@pytest.mark.parametrize("bread,carrots", [(3,15), (3,0)])
+def test_scarce_carrots_keep_normal_priority(bread, carrots):
     assert eat(stock(bread, carrots)) == ["minecraft:bread"]
+
+
+@pytest.mark.parametrize("bread", [32, 64])
+def test_a1_replay_full_bread_reserve_still_eats_plentiful_carrots(bread):
+    """A1 2026-12-10: 162 carrots carried and 1,792 banked beside 28 bread."""
+    assert eat(stock(bread, 162)) == ["minecraft:carrot"]
 
 
 @pytest.mark.parametrize("change", [
@@ -88,10 +94,11 @@ def test_background_tick_passes_fresh_health_to_routine_meal_choice():
     assert eaten == ["minecraft:carrot"]
 
 
-def test_reserve_counts_all_prepared_food_types():
+def test_any_prepared_food_is_kept_while_carrots_are_plentiful():
     snapshot = stock()
     snapshot["inventory"].append({"id": "minecraft:cooked_beef", "count": 29, "slot": 2})
-    assert eat(snapshot) == ["minecraft:cooked_beef"]
+    assert eat(snapshot) == ["minecraft:carrot"]
+    assert eat(snapshot, health=17) == ["minecraft:cooked_beef"]  # wounds still get the best
 
 
 def test_nested_inventory_uses_same_reserve_policy_and_rejects_inner_errors():

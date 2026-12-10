@@ -22,7 +22,7 @@ from .end_readiness import (
     role_focused_candidates,
 )
 from .fleet_coverage import borrowed_specialty_roles, configured_specialty_roles
-from . import aid_response, armor_upkeep, camp_breaker, food_opportunity, house_upkeep, mutual_aid
+from . import aid_response, armor_upkeep, camp_breaker, food_opportunity, house_upkeep, mutual_aid, pack_upkeep
 from .common.role_opportunities import run_role_opportunity
 from .common.crop_opportunity import run_crop_opportunity
 from .iron_scheduler import run_scheduled_iron_cycle
@@ -446,6 +446,7 @@ class AdaptiveScheduler:
         # A full survey is 168 get_block round-trips; unlike armour this is
         # not urgent survival work, so it can wait far longer between checks.
         OpportunityKind.HOUSE_UPKEEP: 600.0,
+        OpportunityKind.PACK_UPKEEP: 300.0,
     }
     _BORROWED_SPECIALTY_COOLDOWN = 300.0
 
@@ -591,14 +592,14 @@ class AdaptiveScheduler:
         # Armour is survival work, offered in every role and phase.
         if (armor := armor_upkeep.select_armor_opportunity(self.client, signals, self._cooldown_ready(OpportunityKind.ARMOR_UPKEEP, current_time), self.state)) is not None:
             specialty_candidates.append(armor)
-        # Same reasoning as armour: the starter house is a one-time build
-        # with no other owner, so it is offered in every role and phase too.
-        if (
-            house := house_upkeep.select_house_upkeep_opportunity(
-                self.state, signals, self._cooldown_ready(OpportunityKind.HOUSE_UPKEEP, current_time)
-            )
-        ) is not None:
-            specialty_candidates.append(house)
+        # Same reasoning as armour: the starter house and the pack have no
+        # other owner, so their upkeep is offered in every role and phase too.
+        for upkeep in (
+            house_upkeep.select_house_upkeep_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.HOUSE_UPKEEP, current_time)),
+            pack_upkeep.select_pack_opportunity(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.PACK_UPKEEP, current_time)),
+        ):
+            if upkeep is not None:
+                specialty_candidates.append(upkeep)
         if specialty_candidates and role is not FleetRole.BALANCED:
             return max(specialty_candidates, key=lambda candidate: candidate.score)
         if role is not FleetRole.BALANCED:
@@ -623,7 +624,9 @@ class AdaptiveScheduler:
         crop_location = food_opportunity.reachable_farm_location(signals)
         crop_reserve = sum(signals.count(item) for item in CROP_ITEMS)
         plantable = sum(signals.count(item) for item in PLANTABLE_ITEMS)
-        crop_useful = crop_reserve < 32 or signals.count("minecraft:wheat") < 18
+        # Low wheat sends the job only to wheat: on a home whose wheat had failed it farmed the carrots (see pack_upkeep).
+        crop_useful = crop_reserve < 32 or (signals.count("minecraft:wheat") < 18 and signals.crop_block == "minecraft:wheat")
+        crop_useful = crop_useful and not pack_upkeep.at_limit(signals.inventory, CROP_ITEMS)
         if (
             crop_location is not None
             and crop_useful
@@ -688,19 +691,11 @@ class AdaptiveScheduler:
                     )
                 )
             elif opportunity.kind is OpportunityKind.WOOD_FARM:
-                before_total = int(
-                    self._runtime().get("wood_logs_banked", 0) or 0
-                )
+                before_total = int(self._runtime().get("wood_logs_banked", 0) or 0)
                 cycle = run_wood_cycle(self.client, self.state)
                 after_total = max(before_total, int(cycle.total_logs_banked or 0))
                 self._runtime()["wood_logs_banked"] = after_total
-                result = OpportunityResult(
-                    opportunity,
-                    cycle.success,
-                    cycle.detail,
-                    before_total,
-                    after_total,
-                )
+                result = OpportunityResult(opportunity, cycle.success, cycle.detail, before_total, after_total)
             elif opportunity.kind is OpportunityKind.FOOD_RECOVERY:
                 result = OpportunityResult(opportunity, *food_opportunity.run_scheduled_food_recovery(self.client, self.state))
             elif opportunity.kind is OpportunityKind.FOOD_PRODUCTION:
@@ -730,6 +725,8 @@ class AdaptiveScheduler:
                 result = OpportunityResult(opportunity, *armor_upkeep.run_armor_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.HOUSE_UPKEEP:
                 result = OpportunityResult(opportunity, *house_upkeep.run_house_upkeep(self.client, self.state))
+            elif opportunity.kind is OpportunityKind.PACK_UPKEEP:
+                result = OpportunityResult(opportunity, *pack_upkeep.run_pack_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.SELF_DEFENSE:
                 result = OpportunityResult(opportunity, *run_self_defense(self.client, self.observe))
             elif opportunity.kind is OpportunityKind.CLEAR_HOSTILES_AID:
