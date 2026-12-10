@@ -43,13 +43,24 @@ def select_specialty_opportunity(
         if recovery is not None:
             return recovery
     if role is FleetRole.BALANCED:
+        from ..common.food_supply import _base_anchor
         from .local_opportunity import survival_work_allowed
 
         if signals.safe_for_local_work or survival_work_allowed(signals):
-            return food_opportunity.select_balanced_food_production_opportunity(
+            food = food_opportunity.select_balanced_food_production_opportunity(
                 signals, state, completed,
                 cooldown_ready(OpportunityKind.FOOD_PRODUCTION, current_time),
             )
+            if food is not None:
+                return food
+        if (signals.safe_for_local_work and Phase.BOOT_SEQUENCE in completed_set
+                and cooldown_ready(OpportunityKind.STORAGE_MAINTENANCE, current_time)):
+            home = _base_anchor(state)
+            if home is not None and quartermaster_work_available(client, state, home=home):
+                return LocalOpportunity(
+                    OpportunityKind.STORAGE_MAINTENANCE, 190,
+                    "home chests need capacity or category sorting", location=home,
+                )
         return None
     if role in {
         FleetRole.END_RUNNER,

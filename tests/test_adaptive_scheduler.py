@@ -1087,6 +1087,30 @@ def test_next_step_runs_local_work_before_selecting_a_long_phase(monkeypatch):
     assert "animal_farm verified" in decision.summary
 
 
+def test_balanced_storage_keeps_home_scope_through_dispatch_and_yields_to_food(monkeypatch):
+    home = (4, 64, 2)
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state({"base_location": home}))
+    ready = []
+    monkeypatch.setattr(specialty, "quartermaster_work_available",
+                        lambda *a, home: ready.append(home) or True)
+    phases = _post_food_planner().completed_phases()
+    def choose(signals):
+        return scheduler.select_local_opportunity(signals, phases, role=FleetRole.BALANCED, now=1000)
+    assert choose(_signals()).kind is OpportunityKind.FOOD_PRODUCTION
+    assert not ready
+    supplies = {"minecraft:bread": 64}
+    night_job = choose(_signals(inventory=supplies, world_time=13000))
+    assert night_job is None or night_job.kind is not OpportunityKind.STORAGE_MAINTENANCE
+    assert not ready
+    job = choose(_signals(inventory=supplies))
+    assert job.kind is OpportunityKind.STORAGE_MAINTENANCE and ready == [home]
+    ran = []
+    monkeypatch.setattr(adaptive, "run_quartermaster_cycle",
+                        lambda *a, home: ran.append(home) or QuartermasterCycleResult(True, "sorted"))
+    scheduler.run_local_opportunity(job)
+    assert ran == [home]
+
+
 def test_quartermaster_role_selects_leased_storage_work(monkeypatch):
     scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
     monkeypatch.setattr(specialty, "quartermaster_work_available", lambda *_args: True)
@@ -1133,7 +1157,7 @@ def test_quartermaster_result_records_verified_item_delta(monkeypatch):
     monkeypatch.setattr(
         adaptive,
         "run_quartermaster_cycle",
-        lambda *_args: QuartermasterCycleResult(
+        lambda *_args, **_kwargs: QuartermasterCycleResult(
             True,
             "moved ten ores",
             items_moved=10,
@@ -1170,7 +1194,7 @@ def test_profile_secondary_work_does_not_consume_borrowed_duty_cooldown(
     monkeypatch.setattr(
         adaptive,
         "run_quartermaster_cycle",
-        lambda *_args: QuartermasterCycleResult(
+        lambda *_args, **_kwargs: QuartermasterCycleResult(
             True, "verified storage", total_items_moved=1
         ),
     )

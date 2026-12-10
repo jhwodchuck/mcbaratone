@@ -716,7 +716,9 @@ class AdaptiveScheduler:
                 before_total = int(
                     self._runtime().get("quartermaster_items_moved", 0) or 0
                 )
-                cycle = run_quartermaster_cycle(self.client, self.state)
+                cycle = run_quartermaster_cycle(
+                    self.client, self.state, home=opportunity.location,
+                )
                 after_total = max(before_total, int(cycle.total_items_moved or 0))
                 self._runtime()["quartermaster_items_moved"] = after_total
                 result = OpportunityResult(

@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from . import harness_ops
+from .container_transfer import deposit_stack_respecting_reserve, withdraw_bounded_items
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from .inventory import count_item, craft, get_inventory
 from .storage_catalog import StorageCatalog, catalog_for
 from .storage_safety import storage_travel_safe
 from .warehouse_planner import (
+    _active_warehouse,
     ensure_warehouse_layout,
     mark_slot_blocked,
     planned_slot_is_obstructed,
@@ -226,16 +230,26 @@ def _free_slots(record: Mapping[str, Any]) -> int:
     return max(0, capacity - occupied)
 
 
+def _near_home(position: Sequence[float], home: Position) -> bool:
+    return (
+        math.hypot(position[0] - home[0], position[2] - home[2]) <= 32
+        and abs(position[1] - home[1]) <= 8
+    )
+
+
 def plan_storage_job(
     catalog: StorageCatalog,
     *,
     dimension: Optional[str] = None,
+    home: Optional[Position] = None,
 ) -> Optional[StorageJob]:
     """Choose the highest-value safe job from last-known catalog state."""
     records = [
         record
         for record in catalog.list_containers()
         if _fleet_managed(record)
+        and (home is None or _near_home(_position(record), home))
+        and tuple(_metadata(record).get("canonical_coordinate") or _position(record)) == _position(record)
         and (dimension is None or str(record["dimension"]) == str(dimension))
     ]
     warehouses = catalog.list_warehouses()
@@ -244,13 +258,23 @@ def plan_storage_job(
         matching_warehouses = [
             warehouse
             for warehouse in warehouses
-            if str(warehouse["dimension"]) == dimension
+            if str(warehouse["dimension"]) == dimension and _active_warehouse(warehouse)
         ]
+        if home is not None and matching_warehouses and not _near_home(matching_warehouses[0]["anchor"], home):
+            return None
         if not matching_warehouses:
+            pressure_source = None
+            if home is not None:
+                scanned = [r for r in records if r.get("capacity_slots") in (27, 54)]
+                capacity = sum(r["capacity_slots"] for r in scanned)
+                if not capacity or sum(_free_slots(r) for r in scanned) * 5 > capacity:
+                    return None
+                pressure_source = _position(min(scanned, key=lambda r: _free_slots(r) / r["capacity_slots"]))
             return StorageJob(
                 dimension,
                 "intake",
                 "fleet-managed storage exists but the warehouse intake is not established",
+                source=pressure_source,
                 capacity_only=True,
             )
         warehouse = matching_warehouses[0]
@@ -292,8 +316,10 @@ def plan_storage_job(
                 continue
             movable[category] = movable.get(category, 0) + int(count)
         if not movable:
-            if source_category and _free_slots(record) <= max(
-                1, int((record.get("capacity_slots", 0) or 0) * 0.2)
+            # An empty expansion pair already provides the category's reserve.
+            room = destinations.get((dimension, source_category), [])
+            if source_category and source_category != "intake" and not any(
+                _free_slots(other) * 5 > other["capacity_slots"] for other in room
             ):
                 candidates.append(
                     (
@@ -340,15 +366,33 @@ def plan_storage_job(
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-def quartermaster_work_available(client: Any, state: Any) -> bool:
+def _home_job(client: Any, catalog: StorageCatalog, home: Position) -> Optional[StorageJob]:
+    from .food_workstation import _fresh_safe_position, _near_home as at_base
+
+    here = _fresh_safe_position(client, require_grounded=True)
+    if here is None or not _near_home(here, home) or here[1] < home[1] - 2:
+        return None
+    job = plan_storage_job(catalog, dimension="minecraft:overworld", home=home)
+    if job and job.category == "intake" and job.capacity_only:
+        # A new warehouse is anchored near the player. Start it at the base.
+        if not at_base(here, home):
+            return None
+    return job
+
+
+def quartermaster_work_available(client: Any, state: Any, *, home: Optional[Position] = None) -> bool:
     """Return whether the shared catalog currently advertises useful work."""
     try:
+        if home is not None:
+            return _home_job(client, catalog_for(client, state), home) is not None
         live = client.transport.dispatch("get_state", {})
         dimension = str(live.get("dimension") or "minecraft:overworld")
         return plan_storage_job(
             catalog_for(client, state),
             dimension=dimension,
         ) is not None
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         return False
 
@@ -386,6 +430,23 @@ def _open_snapshot(client: Any, position: Position) -> tuple[dict[str, Any], int
     return data, container_slots
 
 
+def _checked_slots(data: Mapping[str, Any], size: int, sync_id: int) -> list:
+    slots = data.get("slots")
+    if (type(sync_id) is not int or sync_id <= 0 or data.get("sync_id") != sync_id
+            or size not in (27, 54) or data.get("total_slots") != size + 36
+            or not isinstance(slots, list) or len(slots) != size + 36):
+        raise RuntimeError("incomplete or changed storage screen")
+    for entry in slots:
+        if (not isinstance(entry, Mapping) or type(entry.get("slot")) is not int
+                or not isinstance(entry.get("id"), str) or not entry["id"]
+                or type(entry.get("count")) is not int or entry["count"] < 0
+                or (entry["id"] == "minecraft:air") != (entry["count"] == 0)):
+            raise RuntimeError("invalid storage slot evidence")
+    if {entry["slot"] for entry in slots} != set(range(size + 36)):
+        raise RuntimeError("missing or duplicated storage slot")
+    return slots
+
+
 def _observe(
     catalog: StorageCatalog,
     position: Position,
@@ -395,7 +456,7 @@ def _observe(
     *,
     category: str = "",
 ) -> Dict[str, int]:
-    slots = list(data.get("slots", []))
+    slots = _checked_slots(data, container_slots, data.get("sync_id"))
     catalog.observe_inventory(
         position,
         [item for item in slots if int(item.get("slot", -1)) < container_slots],
@@ -407,16 +468,49 @@ def _observe(
     return _totals(slots, container_slots)
 
 
+def _fetch_chest_planks(client: Any, catalog: StorageCatalog, home: Position, needed: int) -> None:
+    """Visit one managed home chest for the outstanding building materials."""
+    from .resources import PLANK_ITEMS
+
+    carried = get_inventory(client)
+    if sum(carried.get(item, 0) for item in PLANK_ITEMS) >= needed:
+        return
+    sources = []
+    for row in catalog.list_containers():
+        pos = _position(row)
+        if row["dimension"] != "minecraft:overworld" or not _fleet_managed(row) or not _near_home(pos, home):
+            continue
+        inventory = catalog.container_inventory(pos, dimension=row["dimension"])
+        planks = sum(inventory.get(item, 0) for item in PLANK_ITEMS)
+        if planks:
+            sources.append((planks, -math.dist(home, pos), pos))
+    if not sources:
+        return
+    _, _, pos = max(sources)
+    if not harness_ops.move_near(client, *pos, timeout=30.0):
+        return
+    withdraw_bounded_items(client, pos, PLANK_ITEMS, target_total=needed)
+    # Refresh the source even if it no longer contained the listed planks.
+    snapshot, slots = _open_snapshot(client, pos)
+    try:
+        _observe(catalog, pos, "minecraft:overworld", snapshot, slots)
+    finally:
+        harness_ops.close_container(client)
+
+
 def _create_category_storage(
     client: Any,
     state: Any,
     catalog: StorageCatalog,
     category: str,
     dimension: str,
+    *, home: Optional[Position] = None,
 ) -> Position:
     warehouse, layout = ensure_warehouse_layout(client, catalog, dimension)
     reservation = reserve_category_slot(catalog, warehouse, layout, category)
     first, second = tuple(reservation["paired_coordinates"])
+    if home is not None and not all(_near_home(pos, home) for pos in (first, second)):
+        raise RuntimeError("planned storage lies outside the home area")
     reservation_metadata = dict(reservation["metadata"])
     confirmed = {
         tuple(position)
@@ -474,10 +568,11 @@ def _create_category_storage(
         for position in (first, second)
     )
     carried = count_item(client, "minecraft:chest")
-    if carried < required_chests and not craft(
-        client, "minecraft:chest", required_chests - carried
-    ):
-        raise RuntimeError("could not craft the chests needed for warehouse expansion")
+    if home is not None and carried < required_chests:
+        _fetch_chest_planks(client, catalog, home, 8 * (required_chests - carried))
+    for _ in range(required_chests - carried):
+        if not craft(client, "minecraft:chest", 1):
+            raise RuntimeError("could not craft the chests needed for warehouse expansion")
     created = create_double_chest_at(
         client,
         first,
@@ -577,16 +672,18 @@ def _transfer_category_batch(
     source_before = _observe(
         catalog, job.source, job.dimension, source_data, source_slots
     )
+    player_slots = {s["slot"] - source_slots: s for s in source_data["slots"] if s["slot"] >= source_slots}
+    room = sum(s["count"] == 0 for s in player_slots.values())
     candidates = [
         item
         for item in source_data.get("slots", [])
         if 0 <= int(item.get("slot", -1)) < source_slots
         and int(item.get("count", 0) or 0) > 0
         and category_for_item(str(item.get("id") or "")) == job.category
-    ][: min(MAX_BATCH_STACKS, destination_free)]
+    ][: min(MAX_BATCH_STACKS, destination_free, room)]
     if not candidates:
         harness_ops.close_container(client)
-        raise RuntimeError("source no longer contains the planned category")
+        raise RuntimeError("no free carrying slot or matching source stack")
     sync_id = source_data.get("sync_id")
     selected_ids = {str(item.get("id")) for item in candidates}
     for item in candidates:
@@ -597,6 +694,7 @@ def _transfer_category_batch(
         time.sleep(0.05)
     source_final = client.transport.dispatch("get_screen", {})
     source_final_data = source_final.get("data", source_final)
+    _checked_slots(source_final_data, source_slots, sync_id)
     source_after = _observe(
         catalog, job.source, job.dimension, source_final_data, source_slots
     )
@@ -604,19 +702,30 @@ def _transfer_category_batch(
 
     destination_data, destination_slots = _open_snapshot(client, destination)
     sync_id = destination_data.get("sync_id")
-    for item in destination_data.get("slots", []):
-        slot = int(item.get("slot", -1))
-        if slot < destination_slots or str(item.get("id")) not in selected_ids:
+    # Both handlers expose the same 36 player slots after their container slots.
+    # Move only the increase in each slot, including stacks merged into the kit.
+    picked_up = {}
+    for item in source_final_data["slots"]:
+        index = item["slot"] - source_slots
+        if index >= 0 and item["id"] in selected_ids:
+            previous = player_slots[index]
+            previous_count = previous["count"] if previous["id"] == item["id"] else 0
+            if item["count"] > previous_count:
+                picked_up[index] = (item["id"], item["count"], previous_count)
+    for item in _checked_slots(destination_data, destination_slots, sync_id):
+        pickup = picked_up.get(item["slot"] - destination_slots)
+        if not pickup:
             continue
-        if int(item.get("count", 0) or 0) <= 0:
-            continue
-        payload = {"slot": slot, "type": "QUICK_MOVE", "button": 0}
-        if sync_id is not None:
-            payload["sync_id"] = sync_id
-        client.transport.dispatch("inventory_click", payload)
-        time.sleep(0.05)
+        item_id, count, retained = pickup
+        if item["id"] != item_id or item["count"] != count:
+            raise RuntimeError("carried migration batch changed between chests")
+        deposit_stack_respecting_reserve(
+            client, slot=item["slot"], item_id=item_id, count=count,
+            totals={item_id: count}, retains={item_id: retained}, sync_id=sync_id,
+        )
     destination_final = client.transport.dispatch("get_screen", {})
     destination_final_data = destination_final.get("data", destination_final)
+    _checked_slots(destination_final_data, destination_slots, sync_id)
     destination_after = _observe(
         catalog,
         destination,
@@ -641,8 +750,12 @@ def _transfer_category_batch(
         )
         if before_total != after_total:
             raise RuntimeError(f"item conservation failed for {item_id}")
-        if player_after.get(item_id, 0) > player_before.get(item_id, 0):
+        if player_after.get(item_id, 0) != player_before.get(item_id, 0):
             raise RuntimeError(f"destination could not accept the full {item_id} batch")
+    remaining_by_slot = {s["slot"]: s["count"] for s in source_final_data["slots"] if s["slot"] < source_slots}
+    transferred_stacks = sum(
+        remaining_by_slot[item["slot"]] < item["count"] for item in candidates
+    )
     source_loss = sum(
         max(0, source_before.get(item_id, 0) - source_after.get(item_id, 0))
         for item_id in selected_ids
@@ -662,10 +775,10 @@ def _transfer_category_batch(
             "destination": list(destination),
             "category": job.category,
             "items_moved": source_loss,
-            "stacks_moved": len(candidates),
+            "stacks_moved": transferred_stacks,
         },
     )
-    return source_loss, len(candidates), emptied
+    return source_loss, transferred_stacks, emptied
 
 
 def _metrics(state: Any) -> Dict[str, int]:
@@ -688,19 +801,31 @@ def _container_lease_key(dimension: str, position: Position) -> str:
     return f"container:{dimension}:{position[0]}:{position[1]}:{position[2]}"
 
 
-def run_quartermaster_cycle(client: Any, state: Any) -> QuartermasterCycleResult:
+def run_quartermaster_cycle(client: Any, state: Any, *, home: Optional[Position] = None) -> QuartermasterCycleResult:
     """Run one leased capacity or verified item-migration transaction."""
     from ..automator.end_readiness import bot_name
 
     catalog = catalog_for(client, state)
-    owner = bot_name(state) or "quartermaster-controller"
+    owner = bot_name(state) or str(getattr(state, "checkpoint_dir", "quartermaster-controller"))
     if not catalog.acquire_lease("quartermaster:cycle", owner, ttl_seconds=180.0):
         return QuartermasterCycleResult(False, "another controller owns the Quartermaster lease")
     metrics = _metrics(state)
     try:
         live = client.transport.dispatch("get_state", {})
         dimension = str(live.get("dimension") or "minecraft:overworld")
-        job = plan_storage_job(catalog, dimension=dimension)
+        job = (plan_storage_job(catalog, dimension=dimension) if home is None
+               else _home_job(client, catalog, home))
+        if home is not None and job and job.source and job.destination is None:
+            # Reopen the pressure source before spending materials on expansion.
+            data, slots = _open_snapshot(client, job.source)
+            try:
+                _observe(catalog, job.source, job.dimension, data, slots)
+            finally:
+                harness_ops.close_container(client)
+            refreshed = _home_job(client, catalog, home)
+            if refreshed != job:
+                return QuartermasterCycleResult(False, "storage pressure changed after inspection")
+
         if job is None:
             return QuartermasterCycleResult(False, "shared catalog has no actionable storage job")
         _add(metrics, "containers_audited")
@@ -709,7 +834,7 @@ def run_quartermaster_cycle(client: Any, state: Any) -> QuartermasterCycleResult
         free_slots = 0
         if destination is None or job.capacity_only:
             destination = _create_category_storage(
-                client, state, catalog, job.category, job.dimension
+                client, state, catalog, job.category, job.dimension, home=home
             )
             created = 1
             free_slots = 54
@@ -777,7 +902,10 @@ def run_quartermaster_cycle(client: Any, state: Any) -> QuartermasterCycleResult
             free_slots_added=free_slots,
             total_items_moved=int(metrics.get("items_moved", 0) or 0),
         )
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
+        harness_ops.close_container(client)
         _add(metrics, "migration_failures")
         return QuartermasterCycleResult(False, f"{type(exc).__name__}: {exc}")
     finally:
