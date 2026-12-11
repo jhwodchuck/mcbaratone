@@ -121,7 +121,8 @@ def test_six_double_chests_line_the_side_walls_and_leave_the_aisle_open():
     assert len(set(halves)) == 12
     for first, second, aisle in pairs:
         assert first[0] == second[0] in (1, 5) and second[2] == first[2] + 1
-        assert abs(aisle - first[0]) == 1 and 1 <= aisle <= 5
+        # From the centre aisle, two off: never from the column beside the chest.
+        assert aisle == storehouse.DOOR_DX and abs(aisle - first[0]) == 2
         assert 1 <= first[2] and second[2] <= 7
     blocked = set(storehouse.TORCHES) | {(3, 1, 1)}  # torches and the entrance cell
     assert not blocked & set(halves)
@@ -421,8 +422,10 @@ class World:
 
     def reachable(self, cell):
         sx, sy, sz = self.stood
-        if (sx, sz) == (cell[0], cell[2]) and cell[1] in (sy, sy + 1):
-            return False  # the player is in the way
+        if max(abs(sx - cell[0]), abs(sz - cell[2])) <= 1 and cell[1] in (sy, sy + 1):
+            # The player is in the way: a body 0.6 wide, not always centred,
+            # reaches into the columns beside its own (Minecraft: "Fail").
+            return False
         for d in SUPPORT_ORDER:
             if self.solid(tuple(c + o for c, o in zip(cell, d))):
                 break
@@ -649,6 +652,10 @@ def test_never_from_the_cells_own_column_and_never_beyond_reach():
     assert not storehouse.works_from((101, 60, 100), cell)
     # Live A1 2026-12-10: walked off to (-390,73,-17) for (-394,74,-19).
     assert not storehouse.works_from((-390, 73, -17), (-394, 74, -19))
+    # Live A1 2026-12-10 19:12: "Placement rejected by Minecraft: Fail" for
+    # (-389,74,-20) from (-389,74,-19): the player's body reached into it.
+    assert not storehouse.works_from((-389, 74, -19), (-389, 74, -20))
+    assert storehouse.works_from((-389, 74, -18), (-389, 74, -20))  # two off is fine
     for stand in [(100 + dx, 64 + dy, 100 + dz) for dx in range(-5, 6) for dy in range(-3, 4)
                   for dz in range(-5, 6)]:
         if storehouse.works_from(stand, cell):
@@ -700,3 +707,12 @@ def test_no_stand_in_reach_stops_the_pass_with_the_reason(world, catalog, monkey
     monkeypatch.setattr(navigation, "goto", lambda *_a, **_k: False)
     placed, reason = storehouse._build_shell(w.client, _state(), [((92, GROUND_Y + 1, 102), "wall")])
     assert placed == 0 and reason == "no stand within reach of (92, 65, 102)"
+
+
+@pytest.mark.parametrize("dx, dz", [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1)])
+@pytest.mark.parametrize("dy, ok", [(0, False), (-1, False), (1, True), (-2, True)])
+def test_never_beside_the_cell_at_body_height(dx, dz, dy, ok):
+    """Feet or head level beside the cell (diagonals too) puts the body in it."""
+    cell = (100, 64, 100)
+    stand = (100 + dx, 64 + dy, 100 + dz)  # dy=1: standing on the cell's level; -2: two below
+    assert storehouse.works_from(stand, cell) is ok

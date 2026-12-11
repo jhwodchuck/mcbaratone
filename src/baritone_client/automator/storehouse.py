@@ -47,10 +47,12 @@ Position = Tuple[int, int, int]
 Footing = Tuple[Tuple[int, int, int], ...]
 WIDTH, LENGTH, HEIGHT = 7, 9, 4
 DOOR_DX = 3
-#: (first half, second half, aisle x offset) of each double chest, relative.
+#: (first half, second half, stand x offset) of each double chest, relative.
+#: Chests are placed from the centre aisle, two blocks off: from the column
+#: beside them the player's body can overlap the chest and the game refuses it.
 CHEST_PAIRS = tuple(
-    ((wall, 1, dz), (wall, 1, dz + 1), aisle)
-    for wall, aisle in ((1, 2), (5, 4))
+    ((wall, 1, dz), (wall, 1, dz + 1), DOOR_DX)
+    for wall in (1, 5)
     for dz in (2, 4, 6)
 )
 TORCHES = ((3, 1, 3), (3, 1, 6))
@@ -210,8 +212,15 @@ def works_from(stand: Position, cell: Position) -> bool:
 
     Never from the cell's own column: the bot cannot place where it stands,
     and the placement helper then walks off on its own, up to four blocks.
+    Never right beside it at body height either, diagonals included: the
+    player is 0.6 wide and need not stand centred, so its body can reach
+    into the cell and the game refuses the block (live A1 2026-12-10, a bare
+    "Placement rejected by Minecraft: Fail" from the next column over).
     """
     if (stand[0], stand[2]) == (cell[0], cell[2]):
+        return False
+    beside = max(abs(stand[0] - cell[0]), abs(stand[2] - cell[2])) == 1
+    if beside and cell[1] in (stand[1], stand[1] + 1):
         return False
     feet = math.dist((stand[0] + 0.5, stand[1], stand[2] + 0.5), cell)
     return _eye_reach(stand, cell) <= REACH and feet <= HELPER_RANGE
