@@ -12,6 +12,13 @@ from baritone_client.common.storage_organizer import (
 )
 
 
+def _screen(size, contents=(), sync_id=1):
+    slots = [{"slot": i, "id": "minecraft:air", "count": 0} for i in range(size + 36)]
+    for index, item, count in contents:
+        slots[index].update(id=item, count=count)
+    return {"total_slots": len(slots), "sync_id": sync_id, "slots": slots}
+
+
 def test_item_categories_are_broad_and_stable():
     assert category_for_item("minecraft:raw_iron") == "ores"
     assert category_for_item("minecraft:spruce_log") == "wood"
@@ -41,6 +48,127 @@ def _register_verified_intake(catalog):
         state="verified",
         metadata={"row": 0},
     )
+
+
+def test_home_expansion_uses_local_pressure_then_sorts_and_stops_expanding(tmp_path):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    home, source, far = (0, 64, 0), (2, 64, 2), (0, 30, 0)
+    dimension = "minecraft:overworld"
+    def observe(pos, count, purpose):
+        catalog.observe_inventory(
+            pos, _screen(27, [(i, "minecraft:bread", 1) for i in range(count)])["slots"][:27],
+            dimension=dimension, capacity_slots=27, purpose=purpose,
+        )
+    def job():
+        return plan_storage_job(catalog, dimension=dimension, home=home)
+
+    observe(source, 21, "general_storage")
+    observe(far, 27, "general_storage")
+    assert job() is None
+    observe(source, 22, "general_storage")
+    assert job().capacity_only and job().source == source
+    _register_verified_intake(catalog)
+    assert job().category == "food" and job().source == source
+    category = (4, 64, 0)
+    observe(category, 0, "quartermaster:food")
+    assert job().destination == category
+    observe(source, 0, "general_storage")
+    observe(category, 24, "quartermaster:food")
+    assert job().capacity_only
+    observe((5, 64, 1), 0, "quartermaster:food")
+    assert job() is None
+
+
+def test_fetch_missing_planks_uses_only_local_managed_stock(tmp_path, monkeypatch):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    item = "minecraft:oak_planks"
+    home, source = (0, 64, 0), (2, 64, 2)
+    player_owned = (4, 64, 3)
+    for pos, count in [(source, 31), (player_owned, 64), ((2, 25, 2), 64)]:
+        catalog.observe_inventory(pos, [{"slot": 0, "id": item, "count": count}],
+                                  dimension="minecraft:overworld", capacity_slots=27, purpose="general_storage")
+    catalog.register_container(player_owned, dimension="minecraft:overworld", metadata={"player_owned": True})
+    monkeypatch.setattr(organizer, "get_inventory", lambda *_: {item: 2})
+    monkeypatch.setattr(organizer.harness_ops, "move_near", lambda *a, **k: True)
+    monkeypatch.setattr(organizer.harness_ops, "close_container", lambda *_: None)
+    calls = []
+    monkeypatch.setattr(organizer, "withdraw_bounded_items",
+                        lambda c, pos, items, target_total: calls.append((pos, target_total)))
+    monkeypatch.setattr(organizer, "_open_snapshot", lambda *_: (_screen(27, [(0, item, 17)]), 27))
+    organizer._fetch_chest_planks(None, catalog, home, 16)
+    assert calls == [(source, 16)]
+    assert catalog.container_inventory(source, dimension="minecraft:overworld") == {item: 17}
+
+
+@pytest.mark.parametrize("here", [None, (50, 64, 0), (0, 60, 0), (18, 64, 0)])
+def test_bootstrap_needs_a_fresh_position_at_the_base(tmp_path, monkeypatch, here):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    home = (0, 64, 0)
+    catalog.observe_inventory(home, _screen(27, [(i, "minecraft:bread", 1) for i in range(25)])["slots"][:27],
+                              dimension="minecraft:overworld", capacity_slots=27, purpose="general_storage")
+    monkeypatch.setattr("baritone_client.common.food_workstation._fresh_safe_position", lambda *a, **k: here)
+    assert organizer._home_job(None, catalog, home) is None
+
+
+@pytest.mark.parametrize("invalid", ["missing", "duplicate", "unknown_count", "switched"])
+def test_incomplete_or_switched_screen_cannot_verify_a_transfer(invalid):
+    data = _screen(27)
+    if invalid == "missing":
+        data["slots"].pop()
+    elif invalid == "duplicate":
+        data["slots"][0]["slot"] = 1
+    elif invalid == "unknown_count":
+        data["slots"][0].pop("count")
+    else:
+        data["sync_id"] += 1
+    with pytest.raises(RuntimeError):
+        organizer._checked_slots(data, 27, 1)
+
+
+def test_home_cycle_rechecks_stale_pressure_before_building(tmp_path, monkeypatch):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    home = (2, 64, 2)
+    full = [(i, "minecraft:bread", 10) for i in range(27)]
+    catalog.observe_inventory(home, _screen(27, full)["slots"][:27],
+                              dimension="minecraft:overworld", capacity_slots=27, purpose="general_storage")
+    monkeypatch.setattr(organizer, "catalog_for", lambda *_: catalog)
+    monkeypatch.setattr("baritone_client.common.food_workstation._fresh_safe_position", lambda *a, **k: home)
+    monkeypatch.setattr(organizer, "_open_snapshot", lambda *_: (_screen(27), 27))
+    monkeypatch.setattr(organizer.harness_ops, "close_container", lambda *_: None)
+    monkeypatch.setattr(organizer, "_create_category_storage", lambda *a, **k: pytest.fail("stale expansion"))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *a: {"dimension": "minecraft:overworld"}))
+    result = organizer.run_quartermaster_cycle(client, SimpleNamespace(custom_data={}), home=home)
+    assert not result.success and result.free_slots_added == 0
+    assert catalog.container_inventory(home, dimension="minecraft:overworld") == {}
+
+
+def test_sorting_keeps_player_stacks_and_only_returns_the_picked_up_surplus(tmp_path, monkeypatch):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    source, destination = (2, 64, 2), (8, 64, 5)
+    item = "minecraft:bread"
+    initial = [(0, item, 12), (27, item, 20), (28, item, 64)]
+    picked_up = [(27, item, 32), (28, item, 64)]
+    source_final = _screen(27, picked_up)
+    dest_final = _screen(54, [(0, item, 12), (54, item, 20), (55, item, 64)])
+    screens = iter([(_screen(54), 54), (_screen(27, initial), 27),
+                    (_screen(54, [(54, item, 32), (55, item, 64)]), 54)])
+    monkeypatch.setattr(organizer, "_open_snapshot", lambda *_: next(screens))
+    monkeypatch.setattr(organizer, "get_inventory", lambda *_: {item: 84})
+    monkeypatch.setattr(organizer.harness_ops, "close_container", lambda *_: None)
+    clicks, deposits = [], []
+    post_click = iter([source_final, dest_final])
+    def dispatch(route, payload):
+        if route == "inventory_click":
+            clicks.append(payload["slot"])
+        else:
+            assert route == "get_screen"
+            return next(post_click)
+    monkeypatch.setattr(organizer, "deposit_stack_respecting_reserve", lambda _, **kw: deposits.append(kw))
+    job = StorageJob("minecraft:overworld", "food", "sort", source=source)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert organizer._transfer_category_batch(client, catalog, job, destination) == (12, 1, True)
+    assert clicks == [0]
+    assert [(d["slot"], d["count"], d["retains"]) for d in deposits] == [(54, 32, {item: 20})]
 
 
 def test_planner_migrates_largest_category_to_managed_destination(tmp_path):
@@ -118,7 +246,7 @@ def test_category_storage_uses_and_verifies_deterministic_warehouse_slot(
     monkeypatch.setattr(
         organizer,
         "_open_snapshot",
-        lambda *_args: ({"slots": [], "total_slots": 90}, 54),
+        lambda *_args: (_screen(54), 54),
     )
     monkeypatch.setattr(organizer.harness_ops, "close_container", lambda *_args: None)
 
@@ -301,7 +429,7 @@ def test_cycle_leases_creates_capacity_and_records_verified_transfer(monkeypatch
     monkeypatch.setattr(
         organizer,
         "_create_category_storage",
-        lambda *_args: (5, 64, 1),
+        lambda *_args, **_kwargs: (5, 64, 1),
     )
     monkeypatch.setattr(
         organizer,
@@ -408,7 +536,7 @@ def test_partial_warehouse_placement_resumes_only_from_confirmed_evidence(
         organizer,
         "_open_snapshot",
         lambda *_args: (
-            {"slots": [], "total_slots": 63 if len(present) == 1 else 90},
+            _screen(27 if len(present) == 1 else 54),
             27 if len(present) == 1 else 54,
         ),
     )
