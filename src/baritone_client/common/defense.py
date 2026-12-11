@@ -157,9 +157,7 @@ class EscapeCandidate:
 
 
 _PROFILES = {
-    # Loaded hostile projectiles are immediate movement hazards. Their bridge
-    # metadata includes owner and velocity, so ignoring them made the policy
-    # react only after the damage landed.
+    # Unlisted types are ignored. Loaded projectiles are listed to dodge before the hit.
     "arrow": ThreatProfile(96, AttackStyle.RANGED, always_evade=True),
     "spectral_arrow": ThreatProfile(96, AttackStyle.RANGED, always_evade=True),
     "trident": ThreatProfile(100, AttackStyle.RANGED, always_evade=True),
@@ -200,6 +198,8 @@ _PROFILES = {
     "hoglin": ThreatProfile(78, AttackStyle.MELEE, always_evade=True),  # throws players off ledges
     "zoglin": ThreatProfile(88, AttackStyle.MELEE, always_evade=True),
     "piglin_brute": ThreatProfile(92, AttackStyle.MELEE, always_evade=True),
+    "wither_skeleton": ThreatProfile(90, AttackStyle.MELEE, always_evade=True),
+    "creaking": ThreatProfile(80, AttackStyle.MELEE, always_evade=True),  # unhurt while its heart lives
     "piglin": ThreatProfile(65, AttackStyle.RANGED, conditional=True),
     "zombified_piglin": ThreatProfile(72, AttackStyle.MELEE, conditional=True),
     "polar_bear": ThreatProfile(72, AttackStyle.MELEE, conditional=True),

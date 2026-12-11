@@ -213,6 +213,27 @@ def harvest_shelf_dirt(
     return count
 
 
+#: Never dig the floor out over, or beside, these. Live A1 2026-12-10: a
+#: Nether descent stopped beside the lava sea and the bot "tried to swim in lava".
+_FLUIDS = ("lava", "water")
+
+
+def _fluid(block_id: Any) -> bool:
+    name = str(block_id or "")
+    return any(fluid in name for fluid in _FLUIDS)
+
+
+def _fluid_around_drop(client: Any, x: int, floor_y: int, z: int) -> bool:
+    """Lava or water beside the cell the player drops into would flow in."""
+    for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        block = client.transport.dispatch(
+            "get_block", {"x": x + dx, "y": floor_y, "z": z + dz}
+        ).get("id", "")
+        if _fluid(block):
+            return True
+    return False
+
+
 def supported_column_descent(
     client: Any,
     initial_state: Dict,
@@ -269,6 +290,9 @@ def supported_column_descent(
         support = client.transport.dispatch(
             "get_block", {"x": px, "y": support_y, "z": pz}
         ).get("id", "")
+        if _fluid(support) or _fluid_around_drop(client, px, floor_y, pz):
+            print(f"DEBUG: Supported descent stopped at {(px, py, pz)}: fluid below or beside")
+            return (px, py, pz) if py < start_y else None
         if not support or "air" in str(support):
             item_id = _first_placeable_item(client)
             if item_id is None:

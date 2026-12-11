@@ -44,6 +44,30 @@ _NETHER_SURFACE_BLOCKS = [
 ]
 
 
+#: The Nether's lava sea fills every open cell up to y=31. Egress never puts
+#: the bot's feet lower than one above it. Live A1 2026-12-10: two deaths
+#: ("tried to swim in lava") followed egress to feet y=31 and y=23.
+NETHER_LOWEST_FEET_Y = 32
+
+
+def _in_nether(state: Dict[str, Any]) -> bool:
+    return "nether" in str(state.get("dimension", "")).lower()
+
+
+def _feet_in_fluid(client: Any, x: int, y: int, z: int) -> bool:
+    """Lava or water where the bot's feet or head would be."""
+    try:
+        for cell_y in (y, y + 1):
+            block = str(client.transport.dispatch(
+                "get_block", {"x": x, "y": cell_y, "z": z}
+            ).get("id", ""))
+            if "lava" in block or "water" in block:
+                return True
+    except Exception:
+        return True  # unknown is not safe to walk into
+    return False
+
+
 def _surface_blocks_for(state: Dict[str, Any]) -> list:
     """Pick landing blocks that actually occur in the bot's dimension."""
     if "nether" in str(state.get("dimension", "")).lower():
@@ -292,6 +316,7 @@ def try_lower_surface_egress(
     origin = block_position(initial_state)
     if origin[1] < minimum_altitude:
         return None
+    lowest_feet = NETHER_LOWEST_FEET_Y if _in_nether(initial_state) else None
     try:
         below_floor = client.transport.dispatch(
             "get_block",
@@ -316,11 +341,13 @@ def try_lower_surface_egress(
                 "minimum_altitude": minimum_altitude,
                 # Descend as far as one pass can carry us rather than aiming
                 # at an Overworld shelf height that means nothing here.
-                "target_y": max(minimum_altitude, origin[1] - 24),
+                "target_y": max(minimum_altitude, origin[1] - 24, lowest_feet or 0),
             }
-        descended = supported_column_descent(
-            client, initial_state, **descent_kwargs
-        )
+        descended = None
+        if lowest_feet is None or origin[1] > lowest_feet:
+            descended = supported_column_descent(
+                client, initial_state, **descent_kwargs
+            )
         if descended is not None:
             print(f"DEBUG: Supported shelf descent reached {descended}")
             return descended
@@ -342,17 +369,22 @@ def try_lower_surface_egress(
         return None
 
     watchdog = MovementWatchdog(last_position=origin)
-    candidates = list(
-        nearest_lower_surface_candidates(
+    candidates = [
+        candidate
+        for candidate in nearest_lower_surface_candidates(
             {"found": found},
             origin,
             maximum_distance=float(search_radius),
             limit=attempt_limit,
         )
-    )
+        if lowest_feet is None or candidate[1] >= lowest_feet
+    ]
 
     def attempt(candidate_limit: int, timeout: float):
         for x, y, z in candidates[:candidate_limit]:
+            if _feet_in_fluid(client, x, y, z):
+                print(f"DEBUG: Skipping lower-surface egress via ({x}, {y}, {z}): fluid")
+                continue
             print(f"DEBUG: Trying local lower-surface egress via ({x}, {y}, {z})")
             if not goto(
                 client,

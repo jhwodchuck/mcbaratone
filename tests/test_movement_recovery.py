@@ -488,3 +488,128 @@ def test_the_bot_never_digs_where_it_did_not_arrive(monkeypatch):
     monkeypatch.setattr(surface_egress, "goto", lambda *_a, **_k: True)
     assert surface_egress.descend_own_pillar(client, world.state()) is None
     assert world.digs == []
+
+
+# -- never descend into lava (A1 2026-12-10) -----------------------------------
+# Two Nether deaths ("tried to swim in lava") followed travel recovery: a
+# column descent stopped with feet at y=31, the lava sea surface, and egress
+# chose netherrack on the lava-sea floor (feet y=23).
+NETHER = "minecraft:the_nether"
+LAVA = "minecraft:lava"
+
+
+class _Column:
+    """A netherrack world; ``blocks`` overrides cells. Digging drops the bot."""
+
+    def __init__(self, feet, blocks=None):
+        self.pos = dict(zip("xyz", feet))
+        self.blocks = dict(blocks or {})
+        self.dug = []
+        self.walked = []
+
+    def dispatch(self, route, payload):
+        if route == "get_block":
+            return {"id": self.blocks.get((payload["x"], payload["y"], payload["z"]),
+                                          "minecraft:netherrack")}
+        if route == "get_state":
+            centre = {"x": self.pos["x"] + 0.5, "y": self.pos["y"], "z": self.pos["z"] + 0.5}
+            return {"block_position": dict(self.pos), "position": centre, "health": 20,
+                    "dimension": NETHER}
+        if route == "get_inventory":
+            return {"inventory": [{"id": "minecraft:cobblestone", "count": 64}]}
+        if route == "dig_block":
+            self.dug.append((payload["x"], payload["y"], payload["z"]))
+            self.blocks[(payload["x"], payload["y"], payload["z"])] = "minecraft:air"
+            self.pos["y"] -= 1
+        if route == "find_blocks":
+            return {"found": self.found}
+        return {}
+
+    found = ()
+
+
+def _descend(world, **kwargs):
+    return shelf_escape.supported_column_descent(
+        SimpleNamespace(transport=world),
+        {"block_position": dict(world.pos)},
+        minimum_altitude=0, **kwargs)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(shelf_escape.time, "sleep", lambda _s: None)
+
+
+def test_descent_never_digs_into_lava_below(no_sleep):
+    world = _Column((5, 40, 5), {(5, 38, 5): LAVA})
+    assert _descend(world, target_y=20) is None
+    assert world.dug == []
+
+
+def test_descent_stops_where_lava_would_flow_in_from_the_side(no_sleep):
+    world = _Column((5, 40, 5), {(6, 38, 5): LAVA})  # beside the cell the 2nd step drops into
+    assert _descend(world, target_y=20) == (5, 39, 5)
+    assert world.dug == [(5, 39, 5)]
+
+
+def test_nether_egress_descent_keeps_feet_above_the_lava_sea(monkeypatch):
+    calls = []
+    monkeypatch.setattr(surface_egress, "supported_column_descent",
+                        lambda *_a, **kwargs: calls.append(kwargs) or (0, 32, 0))
+    world = _Column((0, 49, 0), {(0, 47, 0): "minecraft:air"})
+    surface_egress.try_lower_surface_egress(
+        SimpleNamespace(transport=world),
+        {"block_position": dict(world.pos), "dimension": NETHER}, minimum_altitude=0)
+    assert calls == [{"minimum_altitude": 0, "target_y": 32}]
+
+
+def test_nether_egress_never_descends_from_the_lava_sea_shore(monkeypatch):
+    monkeypatch.setattr(surface_egress, "goto", lambda *_a, **_k: False)
+    monkeypatch.setattr(surface_egress, "harvest_shelf_dirt", lambda *_a, **_k: 0)
+    monkeypatch.setattr(surface_egress, "descend_own_pillar", lambda *_a, **_k: None)
+    monkeypatch.setattr(surface_egress, "try_survivable_drop", lambda *_a, **_k: None)
+    world = _Column((0, 32, 0))
+    original = surface_egress.supported_column_descent
+    monkeypatch.setattr(surface_egress, "supported_column_descent",
+                        lambda client, state, **kw: original(client, state, **kw)
+                        if not kw else pytest.fail("no descent at the lava sea"))
+    surface_egress.try_lower_surface_egress(
+        SimpleNamespace(transport=world),
+        {"block_position": dict(world.pos), "dimension": NETHER}, minimum_altitude=0)
+    assert world.dug == []
+
+
+def test_nether_egress_skips_the_lava_sea_floor_and_fluid_cells(monkeypatch):
+    walked = []
+    monkeypatch.setattr(surface_egress, "goto",
+                        lambda _c, x, y, z, **_k: walked.append((x, y, z)) or False)
+    monkeypatch.setattr(surface_egress, "supported_column_descent", lambda *_a, **_k: None)
+    monkeypatch.setattr(surface_egress, "harvest_shelf_dirt", lambda *_a, **_k: 0)
+    monkeypatch.setattr(surface_egress, "descend_own_pillar", lambda *_a, **_k: None)
+    monkeypatch.setattr(surface_egress, "try_survivable_drop", lambda *_a, **_k: None)
+    world = _Column((93, 45, -34), {(97, 37, -34): LAVA})
+    world.found = [
+        {"x": 93, "y": 22, "z": -56},   # the live lava-sea floor: feet y=23
+        {"x": 97, "y": 36, "z": -34},   # lava where the feet would be
+        {"x": 99, "y": 40, "z": -34},   # a real shelf
+    ]
+    surface_egress.try_lower_surface_egress(
+        SimpleNamespace(transport=world),
+        {"block_position": dict(world.pos), "dimension": NETHER}, minimum_altitude=0)
+    assert walked == [(99, 41, -34)]
+
+
+def test_overworld_egress_still_reaches_low_ground(monkeypatch):
+    monkeypatch.setattr(surface_egress, "supported_column_descent", lambda *_a, **_k: None)
+    walked = []
+    monkeypatch.setattr(surface_egress, "goto",
+                        lambda _c, x, y, z, **_k: walked.append((x, y, z)) or False)
+    monkeypatch.setattr(surface_egress, "harvest_shelf_dirt", lambda *_a, **_k: 0)
+    monkeypatch.setattr(surface_egress, "descend_own_pillar", lambda *_a, **_k: None)
+    monkeypatch.setattr(surface_egress, "try_survivable_drop", lambda *_a, **_k: None)
+    world = _Column((0, 30, 0), {(0, 28, 0): "minecraft:stone"})
+    world.found = [{"x": 6, "y": 22, "z": 0}]
+    surface_egress.try_lower_surface_egress(
+        SimpleNamespace(transport=world), {"block_position": dict(world.pos)},
+        minimum_altitude=0)
+    assert walked == [(6, 23, 0)]
