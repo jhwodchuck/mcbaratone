@@ -174,18 +174,40 @@ class _NbtReader:
         raise ValueError(f"unsupported NBT tag {tag}")
 
 
-def read_level_dat_seed(path: str | Path) -> Optional[int]:
-    """Read the authoritative Java-world seed from a gzipped ``level.dat``."""
-    try:
-        with gzip.open(Path(path), "rb") as handle:
-            reader = _NbtReader(handle.read())
-        if reader.unpack(">B") != 10:
-            return None
-        reader.string()  # Root compound name, normally empty.
-        root = reader.value(10)
-        data = root.get("Data", {}) if isinstance(root, Mapping) else {}
-        settings = data.get("WorldGenSettings", {}) if isinstance(data, Mapping) else {}
-        seed = settings.get("seed") if isinstance(settings, Mapping) else None
-        return int(seed) if seed is not None else None
-    except (OSError, EOFError, UnicodeDecodeError, ValueError, struct.error):
+def _read_nbt_root(path: Path) -> Optional[Mapping[str, Any]]:
+    """Return the root compound of a gzipped NBT file, or ``None``."""
+    with gzip.open(path, "rb") as handle:
+        reader = _NbtReader(handle.read())
+    if reader.unpack(">B") != 10:
         return None
+    reader.string()  # Root compound name, normally empty.
+    return reader.value(10)
+
+
+def _seed_from(compound: Any, *keys: str) -> Optional[int]:
+    for key in keys:
+        compound = compound.get(key) if isinstance(compound, Mapping) else None
+    seed = compound.get("seed") if isinstance(compound, Mapping) else None
+    return int(seed) if seed is not None else None
+
+
+def read_level_dat_seed(path: str | Path) -> Optional[int]:
+    """Read the authoritative Java-world seed for the world owning ``level.dat``.
+
+    Before Minecraft 26.1 the seed is ``Data.WorldGenSettings.seed`` inside
+    ``level.dat``.  From 26.1 ``WorldGenSettings`` lives in
+    ``data/minecraft/world_gen_settings.dat`` beside it, as ``data.seed``.
+    """
+    level_dat = Path(path)
+    sources = (
+        (level_dat, ("Data", "WorldGenSettings")),
+        (level_dat.parent / "data" / "minecraft" / "world_gen_settings.dat", ("data",)),
+    )
+    for source, keys in sources:
+        try:
+            seed = _seed_from(_read_nbt_root(source), *keys)
+        except (OSError, EOFError, UnicodeDecodeError, ValueError, struct.error):
+            seed = None
+        if seed is not None:
+            return seed
+    return None
