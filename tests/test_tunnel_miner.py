@@ -38,6 +38,7 @@ class FakeWorld:
         self.hostile_after_digs = None
         self.used_slots = 1
         self.pick_damage = 0
+        self.pick_id = "minecraft:stone_pickaxe"
         self.allow_break = "true"
         self.pending_allow_break = None
         self.allow_break_apply_after_reads = 0
@@ -96,10 +97,10 @@ class FakeWorld:
             return {"entities": list(self.entities)}
         if route == "get_inventory":
             rows = [
-                {"slot": n, "id": "minecraft:stone_pickaxe" if n == 0 else "minecraft:dirt", "count": 1}
+                {"slot": n, "id": self.pick_id if n == 0 else "minecraft:dirt", "count": 1}
                 for n in range(self.used_slots)
             ]
-            rows[0].update(max_damage=131, damage=self.pick_damage)
+            rows[0].update(max_damage=250 if "iron" in self.pick_id else 131, damage=self.pick_damage)
             return {"inventory": rows, "snapshot_valid": True, "selected_slot": 0}
         if route == "find_blocks":
             return {"found": [
@@ -893,12 +894,27 @@ def test_gold_ore_beside_the_tunnel_is_dug_only_while_the_ward_wants_gold(world,
     # Live A1 2026-12-10: no gold anywhere, so every Nether trip went without
     # a golden helmet and piglins stayed hostile. Iron trips now take the gold
     # they pass while the piglin ward is short.
+    world.pick_id = "minecraft:iron_pickaxe"
     ore = (1, 70, 0)
     world.blocks[ore] = GOLD
     miner = make_miner(world, extra_ores=frozenset({GOLD}) if wanted else frozenset())
     assert miner.mine_adjacent(miner.view(), ENTRANCE, lambda: world.raw_iron) is wanted
     assert ((ore, GOLD) in world.dug) is wanted
     assert miner.stats.extra_ores == int(wanted)
+
+
+def test_gold_is_never_dug_with_a_stone_pickaxe(world, monkeypatch):
+    """Live A1 2026-12-11: five gold ore dug with stone dropped nothing."""
+    equipped = []
+    monkeypatch.setattr("baritone_client.common.resources.equip_best_pickaxe",
+                        lambda _c, pickaxe_ids=(), **_k: equipped.append(set(pickaxe_ids))
+                        or world.pick_id in pickaxe_ids)
+    ore = (1, 70, 0)
+    world.blocks[ore] = GOLD
+    miner = make_miner(world, extra_ores=frozenset({GOLD}))
+    assert not miner.mine_adjacent(miner.view(), ENTRANCE, lambda: world.raw_iron)
+    assert world.dug == [] and ore in miner.skip
+    assert equipped == [set(tm.IRON_TIER_PICKAXES)]
 
 
 def test_gold_in_view_is_a_goal_only_while_wanted(world):
