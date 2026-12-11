@@ -134,7 +134,10 @@ class View:
         )
 
     def iron_ores(self) -> Set[Cell]:
-        return {cell for cell, block in self.voxels.items() if block in IRON_ORES}
+        return self.ores(IRON_ORES)
+
+    def ores(self, ids) -> Set[Cell]:
+        return {cell for cell, block in self.voxels.items() if block in ids}
 
 
 def approach_cells(ore: Cell) -> List[Cell]:

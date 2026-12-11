@@ -407,3 +407,82 @@ def test_blaze_approach_aborts_for_a_piglin_only_without_gold(monkeypatch, helme
     )
     assert stopped is aborts
     assert intervention["reason"] == ("secondary_hostile" if aborts else None)
+
+
+# --- gold for the ward (live A1 2026-12-10) ------------------------------------------
+# Every Nether trip logged "No golden helmet for the Nether; piglins will be
+# hostile": A1 had no gold carried, worn or banked within reach, and nothing
+# mined it. Piglins then caused 2 of 7 Nether deaths in one afternoon.
+
+RAW_GOLD = piglin_ward.RAW_GOLD
+
+
+def test_gold_is_wanted_with_no_ward_and_no_gold():
+    bot = Bot(dimension=OVERWORLD)
+    assert piglin_ward.gold_wanted(client_for(bot), state=None) is True
+
+
+@pytest.mark.parametrize("setup", ["worn", "carried", "boots", "ingots", "raw"])
+def test_gold_is_not_wanted_once_a_ward_or_enough_gold_is_at_hand(setup):
+    bot = Bot(dimension=OVERWORLD, helmet=WARD if setup == "worn" else "minecraft:iron_helmet")
+    if setup == "carried":
+        bot.put(20, WARD)
+    if setup == "boots":
+        bot.put(20, "minecraft:golden_boots")
+    if setup == "ingots":
+        bot.put(20, GOLD, count=5)
+    if setup == "raw":
+        bot.put(20, GOLD, count=2)
+        bot.put(21, RAW_GOLD, count=3)
+    assert piglin_ward.gold_wanted(client_for(bot), state=None) is False
+
+
+@pytest.mark.parametrize("banked, wanted", [({GOLD: 3}, False), ({GOLD: 2}, True),
+                                            ({"minecraft:golden_boots": 1}, False)])
+def test_gold_banked_near_home_counts(monkeypatch, banked, wanted):
+    bot = Bot(dimension=OVERWORLD)
+    bot.put(20, GOLD, count=2)
+    monkeypatch.setattr(piglin_ward, "_banked_near_home",
+                        lambda _state, items: sum(banked.get(i, 0) for i in items))
+    assert piglin_ward.gold_wanted(client_for(bot), state="STATE") is wanted
+
+
+def test_after_a_trip_raw_gold_is_smelted_and_a_helmet_crafted(monkeypatch):
+    from baritone_client.common import livestock_food
+
+    bot = Bot(dimension=OVERWORLD)
+    bot.put(20, RAW_GOLD, count=5)
+    smelted, crafted = [], []
+
+    def smelt(client, output, target, furnace):
+        smelted.append((output, target, furnace))
+        bot.put(20, GOLD, count=5)
+
+    def ensure(client, requirements, timeout):
+        crafted.append(dict(requirements))
+        bot.put(20, WARD)
+
+    monkeypatch.setattr(livestock_food, "_home_furnace", lambda _c, _s: (1, 2, 3))
+    monkeypatch.setattr(resources, "_smelt_with_furnace", smelt)
+    monkeypatch.setattr(resources, "ensure_supplies", ensure)
+    detail = piglin_ward.stock_ward(client_for(bot), "STATE")
+    assert smelted == [(GOLD, 5, (1, 2, 3))] and crafted == [{WARD: 1}]
+    assert detail == "smelted 5 gold; crafted a golden helmet for piglins"
+
+
+def test_no_second_helmet_and_no_work_without_gold(monkeypatch):
+    monkeypatch.setattr(resources, "ensure_supplies", lambda *_a, **_k: pytest.fail("no craft"))
+    monkeypatch.setattr(resources, "_smelt_with_furnace", lambda *_a, **_k: pytest.fail("no smelt"))
+    assert piglin_ward.stock_ward(client_for(Bot(dimension=OVERWORLD)), "STATE") == ""
+    bot = Bot(dimension=OVERWORLD)
+    bot.put(20, WARD)
+    bot.put(21, GOLD, count=9)
+    assert piglin_ward.stock_ward(client_for(bot), "STATE") == ""
+
+
+def test_carried_golden_boots_calm_piglins_too():
+    bot = Bot(dimension=OVERWORLD)
+    bot.put(22, "minecraft:golden_boots")
+    assert piglin_ward.put_on_ward(client_for(bot), provision=False) is True
+    assert bot.worn["boots"]["id"] == "minecraft:golden_boots"
+    assert bot.worn["helmet"]["id"] == "minecraft:iron_helmet"

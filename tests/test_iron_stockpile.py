@@ -612,3 +612,30 @@ def test_a_route_that_lost_its_first_steps_is_entered_at_the_first_intact_step(b
 def test_amethyst_is_banked_as_clutter_before_a_trip():
     """No phase uses amethyst; on A1 2026-12-07 it held 2 of 27 used slots."""
     assert {"minecraft:amethyst_shard", "minecraft:amethyst_block"} <= iron_stockpile.CLUTTER
+
+
+@pytest.mark.parametrize("wanted", [True, False])
+def test_a_trip_digs_gold_for_the_piglin_ward_only_while_it_is_short(bot, monkeypatch, wanted):
+    from baritone_client.common import piglin_ward
+
+    spine = [[16 + n, 70, 0] for n in range(3)]
+    st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
+    seen = []
+
+    def mine(miner, _goal, _count):
+        seen.append(miner.ores)
+        if wanted:
+            miner.stats.extra_ores = 2
+        bot.raw_iron += 2
+        return "quota"
+
+    monkeypatch.setattr(tm.TunnelMiner, "descend", lambda _miner, _spine: None)
+    monkeypatch.setattr(tm.TunnelMiner, "mine", mine)
+    monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
+    monkeypatch.setattr(piglin_ward, "gold_wanted", lambda _c, _s: wanted)
+    monkeypatch.setattr(piglin_ward, "stock_ward",
+                        lambda _c, _s: "smelted 2 gold" if wanted else "")
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
+    assert ok
+    assert (piglin_ward.GOLD_ORES <= seen[0]) is wanted
+    assert ("dug 2 gold ore; smelted 2 gold" in detail) is wanted
