@@ -1,10 +1,13 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from baritone_client.actions.combat import CombatAction
 from baritone_client.automator.systems import SafetySystem
-from baritone_client.common import combat, escape_recovery
+from baritone_client.common import combat, cornered_defense, escape_recovery
 from baritone_client.common.defense import (
+    _PROFILES,
     DefenseMode,
     DefenseRuntime,
     EscapeCandidate,
@@ -732,3 +735,43 @@ def test_combat_action_healing_delegates_to_canonical_module(monkeypatch):
 
     assert CombatAction().heal_if_needed(context, threshold=13)
     assert calls == [(client, 13)]
+
+
+# Live A1 2026-12-10: four deaths at one Nether fortress corner were "slain by
+# Wither Skeleton". At 15:16 defense evaded an ordinary skeleton while the
+# wither skeleton killed the bot; at 17:14 it made no defense decision at all.
+# A type missing from the threat table is ignored unless the bridge reports
+# aggression, and the bridge reports none.
+VANILLA_HOSTILES = (
+    "blaze bogged breeze cave_spider creaking creeper drowned elder_guardian enderman "
+    "endermite evoker ghast guardian hoglin husk magma_cube phantom piglin piglin_brute "
+    "pillager ravager shulker silverfish skeleton slime spider stray vex vindicator warden "
+    "witch wither wither_skeleton zoglin zombie zombie_villager zombified_piglin"
+).split()
+
+
+@pytest.mark.parametrize("mob", VANILLA_HOSTILES)
+def test_every_naturally_spawning_hostile_has_a_threat_profile(mob):
+    assert mob in _PROFILES
+
+
+@pytest.mark.parametrize("distance", [1.5, 4.0, 9.0])
+def test_a_wither_skeleton_without_aggression_flags_is_evaded(distance):
+    wither = _entity(9300, "wither_skeleton", distance, distance, 0)
+    threats = assess_threats([wither], {"entity_id": 7, "block_position": {"x": 0, "y": 64, "z": 0}})
+    assert [t.entity_type for t in threats] == ["wither_skeleton"]
+    decision = choose_defense_action(threats, health=20.0, armor_count=4, has_weapon=True,
+                                     runtime=DefenseRuntime(), now=100.0)
+    assert decision.mode is DefenseMode.EVADE
+
+
+def test_a_wither_skeleton_outranks_a_plain_skeleton_at_the_same_range():
+    threats = assess_threats(
+        [_entity(1, "skeleton", 4.0, 4, 0), _entity(2, "wither_skeleton", 4.0, -4, 0)],
+        {"entity_id": 7, "block_position": {"x": 0, "y": 64, "z": 0}})
+    assert threats[0].entity_type == "wither_skeleton"
+
+
+def test_a_cornered_wither_skeleton_is_fought_in_place():
+    threats = assess_threats([_entity(9300, "wither_skeleton", 1.4, 1, 0)], {"entity_id": 7})
+    assert cornered_defense.engageable(threats[0])
