@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .tunnel_planner import (
     FLUIDS, GRAVITY, HAZARDS, IRON_ORES, PLANTS, STONE, Cell, Move, View,
@@ -82,6 +82,8 @@ class TripStats:
     dug: int = 0
     torches: int = 0
     reason: str = ""
+    #: Non-iron ores dug (gold while the piglin ward is short).
+    extra_ores: int = 0
 
 
 def _unwrap(value: Any) -> Dict[str, Any]:
@@ -121,8 +123,12 @@ class TunnelMiner:
         count_fn: Optional[Callable[[str], int]] = None,
         patience: float = HOSTILE_PATIENCE,
         on_progress: Optional[Callable[[Sequence[Cell]], None]] = None,
+        extra_ores: FrozenSet[str] = frozenset(),
     ) -> None:
         self.client = client
+        #: Ores dug when seen. Iron always; ``extra_ores`` too (gold while the
+        #: piglin ward is short). Only iron is searched for beyond the view.
+        self.ores: FrozenSet[str] = IRON_ORES | frozenset(extra_ores)
         self.surface_y = int(surface_y)
         self.deadline = float(deadline)
         self.min_y = int(min_y)
@@ -544,10 +550,10 @@ class TunnelMiner:
         return best[1] if best else None
 
     def mine_adjacent(self, view: View, here: Cell, raw_now: Callable[[], int]) -> bool:
-        """Mine any safe iron ore touching the bot's feet or head cell."""
+        """Mine any safe wanted ore touching the bot's feet or head cell."""
         standing = self.own | {here, (here[0], here[1] + 1, here[2])}
         protected_floors = self._protected_floors(here)
-        for ore in sorted(view.iron_ores() - self.skip):
+        for ore in sorted(view.ores(self.ores) - self.skip):
             touching = (
                 abs(ore[0] - here[0]) + abs(ore[2] - here[2]) == 1 and ore[1] in (here[1], here[1] + 1)
             )
@@ -559,12 +565,16 @@ class TunnelMiner:
             if not ore_is_safe(view, ore, standing, self.surface_y):
                 self.skip.add(ore)
                 continue
+            iron = view.voxels.get(ore) in IRON_ORES
             before = raw_now()
             self.equip()
             self.dig(ore)
             time.sleep(1.2)  # the drop pops out and is picked up from the next cell
             self.skip.add(ore)
-            if raw_now() <= before:
+            if not iron:
+                self.stats.extra_ores += 1
+                print(f"TUNNEL MINER: dug {view.voxels.get(ore, 'ore').split(':')[-1]} at {ore}")
+            elif raw_now() <= before:
                 print(f"TUNNEL MINER: {ore} dug but no raw iron arrived")
             return True
         return False
@@ -624,7 +634,7 @@ class TunnelMiner:
                 continue
             ores = set()
             protected_floors = self._protected_floors(here)
-            for ore in view.iron_ores() - self.skip:
+            for ore in view.ores(self.ores) - self.skip:
                 if ore in protected_floors:
                     self.skip.add(ore)
                 elif ore_is_safe(view, ore, self.own, self.surface_y):

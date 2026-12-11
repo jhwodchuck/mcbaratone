@@ -7,12 +7,18 @@ and the bridge reports no mob aggression, so a piglin only counted inside
 3.5 m. One death went from 20 health to 0 in 37 s with no defense decision at
 all while the blaze search kept walking.
 
-A golden helmet has the same 2 armour points as an iron one; only its
-durability is lower. ``put_on_ward`` swaps one in before the portal.
+Any golden piece calms piglins. A golden helmet has the same 2 armour points
+as an iron one; only its durability is lower, so it is the piece crafted. ``put_on_ward`` swaps one in before the portal.
 ``equip_best_armor`` leaves gold on in the Nether and puts iron back on in the
 Overworld. Defense reads ``wears_gold`` from the combat snapshot. With gold on,
 piglins are left alone, because hitting one angers the whole group. Without it
 they are hostile at any range.
+
+Live A1 2026-12-10: every Nether trip logged "No golden helmet", and piglins
+caused 2 of 7 Nether deaths in one afternoon. A1 had no gold at all, and
+nothing ever mined it. So while the ward is missing and the base holds fewer
+than ``WARD_GOLD`` ingots, iron trips also dig the gold ore they find
+(``gold_wanted``), and ``stock_ward`` smelts it at home and crafts the helmet.
 """
 
 from __future__ import annotations
@@ -25,6 +31,10 @@ logger = logging.getLogger(__name__)
 
 WARD = "minecraft:golden_helmet"
 GOLD = "minecraft:gold_ingot"
+RAW_GOLD = "minecraft:raw_gold"
+#: Overworld gold ore. Nether gold ore drops only nuggets, and mining it
+#: angers piglins that see it.
+GOLD_ORES: FrozenSet[str] = frozenset({"minecraft:gold_ore", "minecraft:deepslate_gold_ore"})
 GOLDEN_ARMOR: FrozenSet[str] = frozenset(
     f"minecraft:golden_{piece}" for piece in ("helmet", "chestplate", "leggings", "boots")
 )
@@ -100,7 +110,8 @@ def _durable(item: Dict) -> bool:
 
 
 def _fresh_carried(client: Any) -> List[Dict]:
-    """Carried (not worn) golden helmets above the floor, most uses left first."""
+    """Carried (not worn) golden armour above the floor: helmets first, then
+    by most uses left."""
     from .combat_loadout import remaining_durability
 
     try:
@@ -111,9 +122,9 @@ def _fresh_carried(client: Any) -> List[Dict]:
     carried = [
         item
         for item in data.get("inventory", []) or []
-        if item.get("id") == WARD and int(item.get("count", 0) or 0) > 0 and _durable(item)
+        if item.get("id") in GOLDEN_ARMOR and int(item.get("count", 0) or 0) > 0 and _durable(item)
     ]
-    return sorted(carried, key=lambda item: -(remaining_durability(item) or 999))
+    return sorted(carried, key=lambda item: (item.get("id") != WARD, -(remaining_durability(item) or 999)))
 
 
 def _provision(client: Any, state: Any) -> None:
@@ -151,10 +162,89 @@ def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bo
         carried = _fresh_carried(client)
         if not carried:
             return False
-        swap_armor_in(client, "helmet", carried[0])
+        swap_armor_in(client, str(carried[0]["id"]).rsplit("_", 1)[-1], carried[0])
     except Exception as exc:
         logger.warning("Could not put on a golden helmet for piglins: %s", exc)
         return False
     finally:
         _remember(client, None)
     return True
+
+
+def _banked_near_home(state: Any, items) -> int:
+    """How many of ``items`` the catalog last saw within ward reach of home."""
+    import math
+
+    from .food_supply import _base_anchor
+    from .storage_catalog import catalog_for
+
+    anchor = _base_anchor(state)
+    if anchor is None or not getattr(state, "checkpoint_dir", None):
+        return 0
+    try:
+        catalog = catalog_for(None, state)
+        rows = [row for item in items for row in catalog.find_item(item)]
+    except Exception:
+        return 0
+    total = 0
+    for row in rows:
+        try:
+            x, y, z = int(row["x"]), int(row["y"]), int(row["z"])
+            count = int(row.get("count") or 0)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ("overworld" in str(row.get("dimension", ""))
+                and abs(y - anchor[1]) <= _REACH["max_vertical_distance"]
+                and math.hypot(x - anchor[0], z - anchor[2]) <= _REACH["max_travel_distance"]):
+            total += count
+    return total
+
+
+def gold_wanted(client: Any, state: Any) -> bool:
+    """No ward worn, carried or banked near home, and too little gold to make one.
+
+    Counts carried ingots and raw gold, and ingots banked within reach. Any
+    read error says not wanted: gold is a detour, never a reason to fail.
+    """
+    from .inventory import count_item
+
+    try:
+        if any(_durable(item) for item in worn_golden(client).values()) or _fresh_carried(client):
+            return False
+        carried = count_item(client, GOLD) + count_item(client, RAW_GOLD)
+    except Exception:
+        return False
+    if carried >= WARD_GOLD or _banked_near_home(state, GOLDEN_ARMOR):
+        return False
+    return carried + _banked_near_home(state, (GOLD,)) < WARD_GOLD
+
+
+def stock_ward(client: Any, state: Any) -> str:
+    """At home after a mining trip: smelt carried raw gold, then craft a ward.
+
+    The helmet is crafted only when none is worn or carried and five ingots
+    are carried. Returns a short detail for the trip's report ("" if idle).
+    """
+    from .inventory import count_item
+
+    done = []
+    try:
+        raw = count_item(client, RAW_GOLD)
+        if raw > 0:
+            from .livestock_food import _home_furnace
+            from .resources import _smelt_with_furnace
+
+            before = count_item(client, GOLD)
+            _smelt_with_furnace(client, GOLD, before + raw, _home_furnace(client, state))
+            done.append(f"smelted {max(0, count_item(client, GOLD) - before)} gold")
+        has_ward = any(_durable(item) for item in worn_golden(client).values()) or _fresh_carried(client)
+        if not has_ward and count_item(client, GOLD) >= WARD_GOLD:
+            from .resources import ensure_supplies
+
+            ensure_supplies(client, {WARD: count_item(client, WARD) + 1}, timeout=120)
+            if _fresh_carried(client):
+                done.append("crafted a golden helmet for piglins")
+    except Exception as exc:
+        logger.warning("Could not stock the piglin ward: %s", exc)
+        done.append(f"gold stocking failed ({exc})")
+    return "; ".join(done)

@@ -414,12 +414,16 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
         return done(False, "could not reach the mine entrance", retry_after=600.0)
     rec["approach_failures"] = 0
 
+    from ..common.piglin_ward import GOLD_ORES, gold_wanted, stock_ward
+
     miner = TunnelMiner(
         client, surface_y=entrance[1],
         deadline=time.monotonic() + route_travel_seconds(spine),
         spine=spine, entrance=entrance, min_y=MIN_Y,
         patience=12.0 if lit else DARK_PATIENCE,
         on_progress=checkpoint_progress(client, state, rec),
+        # Gold ore seen on the way is dug while the piglin ward is short.
+        extra_ores=GOLD_ORES if gold_wanted(client, state) else frozenset(),
     )
     raw_start = _count(client, RAW_IRON)
     goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
@@ -450,8 +454,11 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
                 rec.pop(stale, None)
     smelted = _smelt_raw_iron(client, state) if mined and returned else 0
     banked = _bank(client, state) if smelted else 0
+    ward = stock_ward(client, state) if returned else ""
     return_detail = "" if returned else "; return route not verified, raw iron retained"
-    detail = f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; {miner.stats.moves} tunnel moves{return_detail}"
+    gold_detail = f"; dug {miner.stats.extra_ores} gold ore" if miner.stats.extra_ores else ""
+    detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
+              f"{miner.stats.moves} tunnel moves{gold_detail}{'; ' + ward if ward else ''}{return_detail}")
     return done(mined > 0 and returned, detail,
                 retry_after=600.0 if reason != "no reachable iron" else None)
 

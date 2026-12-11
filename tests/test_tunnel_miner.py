@@ -883,3 +883,28 @@ def test_tunnel_travel_refuses_unverified_stop_and_keeps_digging_disabled(world)
     assert world.allow_break == "false"
     # Owed, not silently dropped: the home-surface retry restores it.
     assert miner.client._home_route_owed == {"allowBreak": "true"}
+
+
+GOLD = "minecraft:deepslate_gold_ore"
+
+
+@pytest.mark.parametrize("wanted", [True, False])
+def test_gold_ore_beside_the_tunnel_is_dug_only_while_the_ward_wants_gold(world, wanted):
+    # Live A1 2026-12-10: no gold anywhere, so every Nether trip went without
+    # a golden helmet and piglins stayed hostile. Iron trips now take the gold
+    # they pass while the piglin ward is short.
+    ore = (1, 70, 0)
+    world.blocks[ore] = GOLD
+    miner = make_miner(world, extra_ores=frozenset({GOLD}) if wanted else frozenset())
+    assert miner.mine_adjacent(miner.view(), ENTRANCE, lambda: world.raw_iron) is wanted
+    assert ((ore, GOLD) in world.dug) is wanted
+    assert miner.stats.extra_ores == int(wanted)
+
+
+def test_gold_in_view_is_a_goal_only_while_wanted(world):
+    gold = (3, 68, 0)
+    world.blocks[gold] = GOLD
+    seeking = make_miner(world, extra_ores=frozenset({GOLD}))
+    assert gold in seeking.view().ores(seeking.ores)
+    plain = make_miner(world)
+    assert gold not in plain.view().ores(plain.ores) and plain.ores == tp.IRON_ORES
