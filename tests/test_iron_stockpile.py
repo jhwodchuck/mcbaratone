@@ -18,11 +18,14 @@ class Bot(FakeWorld):
         self.banked = 0
         self.deposits = []
         self.food = 20
+        self.extra = []  # carried items beyond the pickaxe and dirt
 
     def dispatch(self, route, payload):
         data = super().dispatch(route, payload)
         if route == "get_state":
             data["food_level"] = self.food
+        if route == "get_inventory":
+            data["inventory"] = data["inventory"] + [dict(item, slot=30 + n) for n, item in enumerate(self.extra)]
         return data
 
 
@@ -614,17 +617,22 @@ def test_amethyst_is_banked_as_clutter_before_a_trip():
     assert {"minecraft:amethyst_shard", "minecraft:amethyst_block"} <= iron_stockpile.CLUTTER
 
 
-@pytest.mark.parametrize("wanted", [True, False])
-def test_a_trip_digs_gold_for_the_piglin_ward_only_while_it_is_short(bot, monkeypatch, wanted):
+@pytest.mark.parametrize("wanted, pickaxe, digs", [
+    (True, "minecraft:iron_pickaxe", True),
+    (False, "minecraft:iron_pickaxe", False),
+    (True, "minecraft:stone_pickaxe", False),  # stone gets nothing from gold ore
+])
+def test_a_trip_digs_gold_for_the_piglin_ward_only_while_it_is_short(bot, monkeypatch, wanted, pickaxe, digs):
     from baritone_client.common import piglin_ward
 
+    bot.pick_id = pickaxe
     spine = [[16 + n, 70, 0] for n in range(3)]
     st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
     seen = []
 
     def mine(miner, _goal, _count):
         seen.append(miner.ores)
-        if wanted:
+        if piglin_ward.GOLD_ORES <= miner.ores:
             miner.stats.extra_ores = 2
         bot.raw_iron += 2
         return "quota"
@@ -637,5 +645,69 @@ def test_a_trip_digs_gold_for_the_piglin_ward_only_while_it_is_short(bot, monkey
                         lambda _c, _s: "smelted 2 gold" if wanted else "")
     ok, detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
     assert ok
-    assert (piglin_ward.GOLD_ORES <= seen[0]) is wanted
-    assert ("dug 2 gold ore; smelted 2 gold" in detail) is wanted
+    assert (piglin_ward.GOLD_ORES <= seen[0]) is digs
+    assert ("dug 2 gold ore" in detail) is digs
+
+
+# --- an iron pickaxe for the trip (live A1 2026-12-11) --------------------------------
+# Only stone pickaxes were ever made. Five of six productive trips ended on the
+# pickaxe return reserve after about 40 moves, and gold ore mined with stone
+# drops nothing.
+PLANKS = {"id": "minecraft:oak_planks", "count": 8}
+
+
+@pytest.fixture
+def crafted(bot, monkeypatch):
+    made = []
+
+    def craft(_client, item, count):
+        made.append((item, count))
+        bot.ingots -= 3
+        bot.pick_id, bot.pick_damage = "minecraft:iron_pickaxe", 0  # the fake carries one pickaxe
+        return True
+
+    monkeypatch.setattr("baritone_client.common.inventory.craft", craft)
+    return made
+
+
+def test_an_iron_pickaxe_is_crafted_when_iron_and_sticks_allow(bot, crafted):
+    bot.ingots, bot.extra = 7, [PLANKS]
+    assert iron_stockpile._ensure_iron_pickaxe(bot) == "crafted an iron pickaxe"
+    assert crafted == [("minecraft:iron_pickaxe", 1)] and bot.ingots == 4  # four kept for armour
+
+
+@pytest.mark.parametrize("case", ["six ingots", "no wood", "already iron"])
+def test_no_iron_pickaxe_is_crafted_without_need_or_means(bot, crafted, case):
+    bot.ingots, bot.extra = 7, [PLANKS]
+    if case == "six ingots":
+        bot.ingots = 6
+    if case == "no wood":
+        bot.extra = []  # crafting would go out to gather wood first
+    if case == "already iron":
+        bot.pick_id = "minecraft:iron_pickaxe"
+    assert iron_stockpile._ensure_iron_pickaxe(bot) == ""
+    assert crafted == []
+
+
+def test_a_spent_iron_pickaxe_is_replaced(bot, crafted):
+    bot.ingots, bot.extra = 9, [{"id": "minecraft:stick", "count": 2}]
+    bot.pick_id, bot.pick_damage = "minecraft:iron_pickaxe", 230  # 20 uses: below the return reserve
+    assert iron_stockpile._ensure_iron_pickaxe(bot) == "crafted an iron pickaxe"
+
+
+def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, monkeypatch):
+    bot.ingots, bot.extra = 10, [PLANKS]
+    spine = [[16 + n, 70, 0] for n in range(3)]
+    st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
+    carried = []
+
+    def mine(miner, _goal, _count):
+        carried.append(bot.pick_id)
+        bot.raw_iron += 2
+        return "quota"
+
+    monkeypatch.setattr(tm.TunnelMiner, "descend", lambda _miner, _spine: None)
+    monkeypatch.setattr(tm.TunnelMiner, "mine", mine)
+    monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
+    ok, _detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
+    assert ok and carried == ["minecraft:iron_pickaxe"]

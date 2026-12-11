@@ -26,6 +26,11 @@ import time
 from typing import Any, List, Optional, Tuple
 
 IRON_INGOT = "minecraft:iron_ingot"
+IRON_PICKAXE = "minecraft:iron_pickaxe"
+#: Ingots carried before an iron pickaxe is made: three for it, four kept for
+#: armour. A stone pickaxe ended 5 of 6 productive A1 trips (2026-12-10/11)
+#: after about 40 tunnel moves, and it cannot mine gold at all.
+IRON_PICKAXE_MIN_INGOTS = 7
 RAW_IRON = "minecraft:raw_iron"
 TORCH = "minecraft:torch"
 KEY = "iron_stockpile"
@@ -217,6 +222,39 @@ def _supply_chest(state: Any) -> Optional[Tuple[int, int, int]]:
     return None
 
 
+def has_iron_tier_pickaxe(client: Any) -> bool:
+    """A carried iron-or-better pickaxe with more than the return reserve left."""
+    from ..common.tunnel_miner import IRON_TIER_PICKAXES, PICKAXE_RETURN_RESERVE
+    from .weapon_upkeep import _durable, _entries
+
+    return any(item.get("id") in IRON_TIER_PICKAXES and _durable(item, PICKAXE_RETURN_RESERVE)
+               for item in _entries(client))
+
+
+def _ensure_iron_pickaxe(client: Any) -> str:
+    """At home before a trip: make an iron pickaxe when none is carried."""
+    from ..common.inventory import craft
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from .weapon_upkeep import _entries
+
+    if has_iron_tier_pickaxe(client) or _count(client, IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS:
+        return ""
+    # Sticks from what is carried only: crafting would otherwise go out to
+    # gather wood before the trip.
+    entries = [str(item.get("id", "")) for item in _entries(client)]
+    sticks = sum(int(i.get("count", 0) or 0) for i in _entries(client) if i.get("id") == "minecraft:stick")
+    if sticks < 2 and not any(item.endswith(("_planks", "_log", "_stem")) for item in entries):
+        return ""
+    try:
+        if craft(client, IRON_PICKAXE, 1) and has_iron_tier_pickaxe(client):
+            return "crafted an iron pickaxe"
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        print(f"IRON SUPPLY: could not craft an iron pickaxe ({exc})")
+    return ""
+
+
 def _bank(client: Any, state: Any) -> int:
     """Keep an armour set carried; put the rest in the home chest."""
     chest = _supply_chest(state)
@@ -368,6 +406,8 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
 
     if reason := prepare_iron_inventory(client, state):
         return done(False, reason, retry_after=600.0)
+    if made := _ensure_iron_pickaxe(client):
+        print(f"IRON SUPPLY: {made}")
     if _count(client, TORCH) < MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
         from .base_lighting import ensure_torches
 
@@ -422,8 +462,9 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
         spine=spine, entrance=entrance, min_y=MIN_Y,
         patience=12.0 if lit else DARK_PATIENCE,
         on_progress=checkpoint_progress(client, state, rec),
-        # Gold ore seen on the way is dug while the piglin ward is short.
-        extra_ores=GOLD_ORES if gold_wanted(client, state) else frozenset(),
+        # Gold ore seen on the way is dug while the piglin ward is short,
+        # and only with an iron-tier pickaxe: stone gets nothing from it.
+        extra_ores=GOLD_ORES if has_iron_tier_pickaxe(client) and gold_wanted(client, state) else frozenset(),
     )
     raw_start = _count(client, RAW_IRON)
     goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))

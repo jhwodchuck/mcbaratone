@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from .tunnel_planner import (
     FLUIDS, GRAVITY, HAZARDS, IRON_ORES, PLANTS, STONE, Cell, Move, View,
@@ -53,6 +53,9 @@ BACKTRACK_STEPS = 6
 MIN_FREE_SLOTS = 3
 PICKAXE_RETURN_RESERVE = 32
 MINING_PICKAXES = {f"minecraft:{tier}_pickaxe" for tier in ("stone", "iron", "diamond", "netherite")}
+#: Gold ore drops nothing to a stone pickaxe. Live A1 2026-12-11: five gold
+#: ore dug with stone gave no raw gold at all.
+IRON_TIER_PICKAXES = frozenset(f"minecraft:{tier}_pickaxe" for tier in ("iron", "diamond", "netherite"))
 
 
 def route_travel_seconds(cells: Sequence[Cell]) -> float:
@@ -320,11 +323,11 @@ class TunnelMiner:
                     return
         raise MineAbort(f"could not dig {block}")
 
-    def equip(self) -> None:
+    def equip(self, pickaxes: Collection[str] = MINING_PICKAXES) -> None:
         from .resources import equip_best_pickaxe
         from ..inventory_evidence import unwrap_inventory, valid_inventory
 
-        if not equip_best_pickaxe(self.client, pickaxe_ids=sorted(MINING_PICKAXES)):
+        if not equip_best_pickaxe(self.client, pickaxe_ids=sorted(pickaxes)):
             raise MineAbort("no pickaxe")
         try:
             raw = self.client.transport.dispatch("get_inventory", {})
@@ -340,7 +343,7 @@ class TunnelMiner:
         matches = [r for r in rows if type(r.get("slot")) is int and r["slot"] == selected] if type(selected) is int and 0 <= selected < 9 else []
         held = matches[0] if len(matches) == 1 else {}
         maximum, damage = held.get("max_damage"), held.get("damage")
-        if (held.get("id") not in MINING_PICKAXES or held.get("count", 0) <= 0
+        if (held.get("id") not in pickaxes or held.get("count", 0) <= 0
                 or type(maximum) is not int or type(damage) is not int or not 0 <= damage < maximum):
             raise MineAbort("pickaxe durability unverified")
         if maximum - damage <= PICKAXE_RETURN_RESERVE:
@@ -567,7 +570,15 @@ class TunnelMiner:
                 continue
             iron = view.voxels.get(ore) in IRON_ORES
             before = raw_now()
-            self.equip()
+            if iron:
+                self.equip()
+            else:
+                try:
+                    self.equip(IRON_TIER_PICKAXES)
+                except MineAbort as exc:
+                    self.skip.add(ore)
+                    print(f"TUNNEL MINER: left {ore} ({exc.reason}; it needs an iron-tier pickaxe)")
+                    continue
             self.dig(ore)
             time.sleep(1.2)  # the drop pops out and is picked up from the next cell
             self.skip.add(ore)
@@ -682,6 +693,6 @@ class TunnelMiner:
 
 
 __all__ = [
-    "DIGGING_JUNK", "HOSTILES", "MineAbort", "RouteBroken", "TripStats", "TunnelMiner", "free_slots",
+    "DIGGING_JUNK", "HOSTILES", "IRON_TIER_PICKAXES", "MineAbort", "RouteBroken", "TripStats", "TunnelMiner", "free_slots",
     "own_cells_of",
 ]
