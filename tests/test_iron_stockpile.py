@@ -670,32 +670,78 @@ def crafted(bot, monkeypatch):
     return made
 
 
-def test_an_iron_pickaxe_is_crafted_when_iron_and_sticks_allow(bot, crafted):
+@pytest.fixture
+def home(bot, monkeypatch):
+    """Home chests: ``home.planks`` oak planks; banked ingots are ``bot.banked``."""
+    fetched = []
+    stock = SimpleNamespace(planks=0, fetched=fetched)
+
+    def withdraw(_client, _state, item, wanted, **_k):
+        fetched.append(item)
+        if item == "minecraft:iron_ingot":
+            moved = min(bot.banked, max(0, wanted - bot.ingots))
+            bot.banked -= moved
+            bot.ingots += moved
+        elif item == "minecraft:oak_planks" and stock.planks:
+            moved = min(stock.planks, wanted)
+            stock.planks -= moved
+            bot.extra = bot.extra + [{"id": item, "count": moved}]
+
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", withdraw)
+    return stock
+
+
+def test_an_iron_pickaxe_is_crafted_when_iron_and_sticks_allow(bot, crafted, home):
     bot.ingots, bot.extra = 7, [PLANKS]
-    assert iron_stockpile._ensure_iron_pickaxe(bot) == "crafted an iron pickaxe"
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
     assert crafted == [("minecraft:iron_pickaxe", 1)] and bot.ingots == 4  # four kept for armour
+    assert home.fetched == []
 
 
-@pytest.mark.parametrize("case", ["six ingots", "no wood", "already iron"])
-def test_no_iron_pickaxe_is_crafted_without_need_or_means(bot, crafted, case):
+@pytest.mark.parametrize("case", ["six ingots", "no wood anywhere", "already iron"])
+def test_no_iron_pickaxe_is_crafted_without_need_or_means(bot, crafted, home, case):
     bot.ingots, bot.extra = 7, [PLANKS]
     if case == "six ingots":
         bot.ingots = 6
-    if case == "no wood":
+    if case == "no wood anywhere":
         bot.extra = []  # crafting would go out to gather wood first
     if case == "already iron":
         bot.pick_id = "minecraft:iron_pickaxe"
-    assert iron_stockpile._ensure_iron_pickaxe(bot) == ""
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == ""
     assert crafted == []
 
 
-def test_a_spent_iron_pickaxe_is_replaced(bot, crafted):
+def test_a_spent_iron_pickaxe_is_replaced(bot, crafted, home):
     bot.ingots, bot.extra = 9, [{"id": "minecraft:stick", "count": 2}]
     bot.pick_id, bot.pick_damage = "minecraft:iron_pickaxe", 230  # 20 uses: below the return reserve
-    assert iron_stockpile._ensure_iron_pickaxe(bot) == "crafted an iron pickaxe"
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
 
 
-def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, monkeypatch):
+# Live A1 2026-12-11: trips set out with 2 ingots, 8-15 raw iron, one stick
+# and no planks, while the home chests held about 380 planks.
+def test_carried_raw_iron_is_smelted_and_planks_fetched_for_the_pickaxe(bot, crafted, home):
+    bot.ingots, bot.raw_iron, bot.extra = 2, 15, [{"id": "minecraft:stick", "count": 1}]
+    home.planks = 380
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
+    assert bot.raw_iron == 0 and bot.ingots == 14
+    assert home.fetched == ["minecraft:oak_planks"]
+
+
+def test_banked_ingots_are_fetched_for_the_pickaxe(bot, crafted, home):
+    bot.ingots, bot.banked, bot.extra = 3, 10, [PLANKS]
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == "crafted an iron pickaxe"
+    assert home.fetched == ["minecraft:iron_ingot"]
+
+
+def test_nothing_is_fetched_when_iron_is_short_everywhere(bot, crafted, home):
+    bot.ingots, bot.raw_iron, bot.banked = 2, 3, 1  # 6 in all
+    home.planks = 380
+    assert iron_stockpile._ensure_iron_pickaxe(bot, state()) == ""
+    assert bot.raw_iron == 3  # no furnace visit for a pickaxe it cannot make
+    assert home.fetched == [] and crafted == []
+
+
+def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, home, monkeypatch):
     bot.ingots, bot.extra = 10, [PLANKS]
     spine = [[16 + n, 70, 0] for n in range(3)]
     st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
