@@ -231,19 +231,57 @@ def has_iron_tier_pickaxe(client: Any) -> bool:
                for item in _entries(client))
 
 
-def _ensure_iron_pickaxe(client: Any) -> str:
+def _has_stick_wood(client: Any) -> bool:
+    from .weapon_upkeep import _entries
+
+    entries = _entries(client)
+    sticks = sum(int(i.get("count", 0) or 0) for i in entries if i.get("id") == "minecraft:stick")
+    return sticks >= 2 or any(str(i.get("id", "")).endswith(("_planks", "_log", "_stem")) for i in entries)
+
+
+def _stock_pickaxe_materials(client: Any, state: Any) -> None:
+    """Smelt carried raw iron, then fetch ingots and planks from home storage.
+
+    Live A1 2026-12-11: trips set out with 2 ingots beside 8-15 raw iron (the
+    smelt after a trip needs a verified return) and with one stick, no
+    planks, while about 380 planks sat in the home chests.
+    """
+    from ..common.home_respawn import withdraw_from_home_containers
+    from ..common.resources import PLANK_ITEMS
+    from .armor_recovery import _home, _smelt_raw_iron
+
+    anchor = _home(state)
+    if _count(client, IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS <= _count(client, IRON_INGOT) + _count(client, RAW_IRON):
+        _smelt_raw_iron(client, state)
+    short = IRON_PICKAXE_MIN_INGOTS - _count(client, IRON_INGOT)
+    if anchor is None:
+        return
+    if 0 < short <= banked_iron(client, state):
+        withdraw_from_home_containers(
+            client, state, IRON_INGOT, IRON_PICKAXE_MIN_INGOTS,
+            origin=anchor, radius=float(BANK_RADIUS), max_vertical=8.0, recovery=True,
+        )
+    if _count(client, IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS:
+        return
+    for plank in PLANK_ITEMS:
+        if _has_stick_wood(client):
+            return
+        withdraw_from_home_containers(
+            client, state, plank, 2, origin=anchor, radius=32.0, max_vertical=8.0, recovery=True,
+        )
+
+
+def _ensure_iron_pickaxe(client: Any, state: Any) -> str:
     """At home before a trip: make an iron pickaxe when none is carried."""
     from ..common.inventory import craft
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
-    from .weapon_upkeep import _entries
 
-    if has_iron_tier_pickaxe(client) or _count(client, IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS:
+    if has_iron_tier_pickaxe(client):
         return ""
-    # Sticks from what is carried only: crafting would otherwise go out to
-    # gather wood before the trip.
-    entries = [str(item.get("id", "")) for item in _entries(client)]
-    sticks = sum(int(i.get("count", 0) or 0) for i in _entries(client) if i.get("id") == "minecraft:stick")
-    if sticks < 2 and not any(item.endswith(("_planks", "_log", "_stem")) for item in entries):
+    _stock_pickaxe_materials(client, state)
+    # Never without sticks or wood carried: crafting would otherwise go out
+    # to gather wood before the trip.
+    if _count(client, IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS or not _has_stick_wood(client):
         return ""
     try:
         if craft(client, IRON_PICKAXE, 1) and has_iron_tier_pickaxe(client):
@@ -406,7 +444,7 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
 
     if reason := prepare_iron_inventory(client, state):
         return done(False, reason, retry_after=600.0)
-    if made := _ensure_iron_pickaxe(client):
+    if made := _ensure_iron_pickaxe(client, state):
         print(f"IRON SUPPLY: {made}")
     if _count(client, TORCH) < MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
         from .base_lighting import ensure_torches
