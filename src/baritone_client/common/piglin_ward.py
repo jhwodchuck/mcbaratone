@@ -219,6 +219,21 @@ def gold_wanted(client: Any, state: Any) -> bool:
     return carried + _banked_near_home(state, (GOLD,)) < WARD_GOLD
 
 
+def nether_ward_hold_reason(client: Any, state: Any, dimension: Any) -> str:
+    """Why an Overworld bot should not start a Nether trip yet; "" to go.
+
+    Live A1 2026-12-12: once the food reserve was met it chose the blaze
+    phase at once with no gold at all, though piglins, a witch at the portal
+    and hoglins caused most of its Nether deaths on 2026-12-08..09. Gold trips
+    are local work, so they still run while this holds. A bot already in the
+    Nether is never held, and an unreadable ward lets the trip go, as before.
+    """
+    if "overworld" not in str(dimension or "").lower() or not gold_wanted(client, state):
+        return ""
+    return (f"no golden helmet and under {WARD_GOLD} gold to make one; holding the "
+            "Nether until a gold trip finds some (piglins attack without gold)")
+
+
 def stock_ward(client: Any, state: Any) -> str:
     """At home after a mining trip: smelt carried raw gold, then craft a ward.
 

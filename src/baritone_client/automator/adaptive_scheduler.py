@@ -16,6 +16,7 @@ from ..common.husbandry import BREEDING_FOOD, breed_pair
 from ..common.forestry import run_wood_cycle
 from ..common.inventory import get_inventory
 from ..common.navigation import find_nearby_block, goto
+from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
@@ -493,10 +494,11 @@ class AdaptiveScheduler:
             utility=lambda candidate: self.objective_score(candidate, signals),
         )
         if objective is not None and role is FleetRole.BALANCED and objective.phase in {Phase.NETHER_AND_BLAZE, Phase.WORLD_UNLOCK}:
-            food_hold = food_opportunity.balanced_prepared_food_hold_reason(signals)
-            if food_hold:
+            hold = food_opportunity.balanced_prepared_food_hold_reason(signals) or (
+                objective.phase is Phase.NETHER_AND_BLAZE and nether_ward_hold_reason(self.client, self.state, signals.dimension))
+            if hold:
                 camp_breaker.clear_holds(self.state)
-                return SchedulingDecision(reasons=(food_hold,), role_hold=True)
+                return SchedulingDecision(reasons=(hold,), role_hold=True)
         if objective is None:
             # A hold is a decision to do nothing; say why, and bound repeats.
             hold_reason = local_work_hold_reason(signals)

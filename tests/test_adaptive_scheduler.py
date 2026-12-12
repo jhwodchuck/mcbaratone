@@ -500,6 +500,54 @@ def test_balanced_food_hold_clears_when_live_reserve_reaches_target(monkeypatch)
     assert decision.objective.phase is Phase.NETHER_AND_BLAZE
 
 
+@pytest.mark.parametrize("dimension,wanted,held", [
+    ("minecraft:overworld", True, True),
+    ("minecraft:overworld", False, False),
+    ("minecraft:the_nether", True, False),  # never strand a bot already there
+])
+def test_balanced_nether_waits_for_a_golden_helmet(monkeypatch, dimension, wanted, held):
+    """Live A1 2026-12-12: with the food reserve met it chose the blaze phase
+    at once with no gold, though piglins caused many of its Nether deaths."""
+    from baritone_client.common import piglin_ward
+
+    calls = []
+    monkeypatch.setattr(piglin_ward, "gold_wanted", lambda c, s: calls.append(True) or wanted)
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
+    monkeypatch.setattr(scheduler, "observe", lambda: _signals(
+        dimension=dimension, inventory={"minecraft:bread": 32}))
+
+    decision = scheduler.next_step(_post_food_planner())
+
+    if held:
+        assert decision.objective is None and decision.role_hold
+        assert "no golden helmet" in decision.summary and "holding the Nether" in decision.summary
+    else:
+        assert decision.objective is not None and decision.objective.phase is Phase.NETHER_AND_BLAZE
+    assert calls == ([True] if dimension == "minecraft:overworld" else [])
+
+
+def test_the_food_hold_still_speaks_first_when_both_apply(monkeypatch):
+    from baritone_client.common import piglin_ward
+
+    monkeypatch.setattr(piglin_ward, "gold_wanted", lambda c, s: True)
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
+    monkeypatch.setattr(adaptive.time, "time", lambda: 1000.0)
+    monkeypatch.setattr(scheduler, "observe", lambda: _signals(inventory={}))
+    scheduler.state.custom_data["adaptive_scheduler"] = {"opportunities": {
+        "food_production": {"last_attempt": 990.0, "success": False}}}
+
+    decision = scheduler.next_step(_post_food_planner())
+
+    assert decision.role_hold and "prepared food reserve is 0/32" in decision.summary
+
+
+def test_an_unreadable_ward_does_not_hold_the_nether():
+    from baritone_client.common import piglin_ward
+
+    broken = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: (_ for _ in ()).throw(OSError("down"))))
+    assert piglin_ward.nether_ward_hold_reason(broken, _state(), "minecraft:overworld") == ""
+
+
 def test_village_food_role_recovers_hunger_before_production():
     scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
 
