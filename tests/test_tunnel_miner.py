@@ -474,6 +474,89 @@ def test_descent_and_retreat_attach_a_fresh_corridor_defense_to_each_hop(world, 
     assert all(origin != target for _goal, origin, target in callbacks)
 
 
+def _displacing_goto(world, monkeypatch, *, displace_at, off=(5, 70, 5), rejoin_works=True):
+    """Supervised goto whose first corridor hop to ``displace_at`` is
+    hijacked by a defence that leaves the bot at ``off``."""
+    real_goto = world.goto
+    calls = []
+
+    def supervised(client, x, y, z, **kwargs):
+        corridor = kwargs.get("on_defense") is not None
+        calls.append(((x, y, z), corridor))
+        assert world.allow_break == "false"  # never dig while off the tunnel
+        if corridor and (x, y, z) == displace_at and len(
+                [c for c in calls if c == ((x, y, z), True)]) == 1:
+            world.pos = off  # e.g. chased a cave zombie 35 m off the route
+            return False
+        if not corridor and not rejoin_works:
+            return False
+        return real_goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr("baritone_client.common.navigation.goto", supervised)
+    return calls
+
+
+def _open_spine(world, spine):
+    for frm, to in zip(spine, spine[1:]):
+        for cell in tp.required_cells(frm, to):
+            world.blocks.pop(cell, None)
+
+
+def test_descent_rejoins_the_tunnel_after_a_defence_moves_the_bot_off_it(world, monkeypatch, capsys):
+    spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0), (3, 67, 0)]
+    _open_spine(world, spine)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[2])
+    miner = make_miner(world, spine=spine)
+
+    miner.descend(spine)
+
+    assert world.pos == spine[-1] and world.allow_break == "true"
+    assert calls == [
+        (spine[1], True), (spine[2], True),
+        (spine[1], False),  # walk back to the last verified tunnel cell
+        (spine[2], True), (spine[3], True),
+    ]
+    assert "rejoining the tunnel at (1, 69, 0)" in capsys.readouterr().out
+
+
+def test_an_unreachable_tunnel_after_defence_aborts_with_digging_still_off(world, monkeypatch):
+    spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
+    _open_spine(world, spine)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1], rejoin_works=False)
+    miner = make_miner(world, spine=spine)
+
+    with pytest.raises(tm.MineAbort, match="could not rejoin the tunnel after defence"):
+        miner.descend(spine)
+
+    assert calls == [(spine[1], True), (spine[0], False)]
+    assert world.pos == (5, 70, 5) and world.allow_break == "true"
+
+
+def test_an_overshoot_onto_the_next_step_retries_without_a_rejoin(world, monkeypatch):
+    spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
+    _open_spine(world, spine)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1], off=spine[2])
+    miner = make_miner(world, spine=spine)
+
+    miner.descend(spine)
+
+    assert world.pos == spine[-1]
+    assert all(corridor for _goal, corridor in calls)
+
+
+def test_the_return_walk_also_rejoins_after_a_defence(world, monkeypatch):
+    spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
+    _open_spine(world, spine)
+    miner = make_miner(world, spine=spine)
+    miner.descend(spine)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1])
+
+    assert miner.retreat() is True
+
+    assert world.pos == spine[0]
+    assert calls == [(spine[1], True), (spine[2], False), (spine[1], True), (spine[0], True)]
+
+
 def test_spine_traversal_retries_a_transient_waypoint_failure_and_never_skips_cells(world, monkeypatch):
     spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
     for frm, to in zip(spine, spine[1:]):
