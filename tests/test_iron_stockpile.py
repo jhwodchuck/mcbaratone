@@ -757,3 +757,85 @@ def test_the_trip_crafts_the_pickaxe_before_it_sets_out(bot, crafted, home, monk
     monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
     ok, _detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
     assert ok and carried == ["minecraft:iron_pickaxe"]
+
+
+# --- gold trips (live A1 2026-12-12) -------------------------------------------------
+# Gold was dug only on iron trips, which run below LOW_STOCK. The first
+# iron-pickaxe trip lifted stock from 26 to 61, and no trip ran again.
+@pytest.fixture
+def gold(bot, monkeypatch):
+    from baritone_client.common import piglin_ward
+
+    bot.pick_id = "minecraft:iron_pickaxe"
+    bot.banked, bot.ingots = 40, 21  # iron well stocked
+    wanted = SimpleNamespace(gold=True)
+    monkeypatch.setattr(piglin_ward, "gold_wanted", lambda _c, _s: wanted.gold)
+    monkeypatch.setattr(piglin_ward, "stock_ward", lambda _c, _s: "")
+    return wanted
+
+
+def test_a_gold_trip_is_due_with_iron_stocked(bot, gold):
+    signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
+    assert iron_stockpile.supply_due(bot, state(), signals, now=1000.0)
+
+
+@pytest.mark.parametrize("case", ["ward not short", "stone pickaxe", "resting", "unsafe"])
+def test_no_gold_trip_without_need_means_or_rest(bot, gold, case):
+    signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
+    st = state()
+    if case == "ward not short":
+        gold.gold = False
+    elif case == "stone pickaxe":
+        bot.pick_id = "minecraft:stone_pickaxe"  # gold ore drops nothing to stone
+    elif case == "resting":
+        st.custom_data[iron_stockpile.KEY] = {"gold_next": 1000.0 + 1.0}
+    elif case == "unsafe":
+        signals.nearby_hostiles = 1
+    assert not iron_stockpile.supply_due(bot, st, signals, now=1000.0)
+
+
+def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
+    spine = [[16 + n, 70, 0] for n in range(3)]
+    st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
+    goals = []
+
+    def mine(miner, goal, _count):
+        goals.append(goal)
+        miner.stats.extra_ores = dug_gold
+        bot.raw_iron += mined_iron
+        return "deadline"
+
+    monkeypatch.setattr(tm.TunnelMiner, "descend", lambda _miner, _spine: None)
+    monkeypatch.setattr(tm.TunnelMiner, "mine", mine)
+    monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
+    return ok, detail, goals, st.custom_data[iron_stockpile.KEY]
+
+
+def test_a_gold_trip_searches_a_full_trip_and_then_rests(bot, gold, monkeypatch):
+    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=3, mined_iron=0)
+    # Stock 61 is near TARGET_STOCK: a refill would stop after 3 raw iron.
+    assert goals == [iron_stockpile.MAX_RAW_PER_TRIP]
+    assert ok and "dug 3 gold ore" in detail  # gold alone is a successful trip
+    assert rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_a_gold_trip_that_finds_nothing_is_not_a_success(bot, gold, monkeypatch):
+    ok, _detail, _goals, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=0)
+    assert not ok and rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_an_iron_refill_keeps_its_target_and_sets_no_gold_rest(bot, gold, monkeypatch):
+    bot.banked, bot.ingots = 0, 10
+    _ok, _detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=4)
+    assert goals == [min(iron_stockpile.MAX_RAW_PER_TRIP, iron_stockpile.TARGET_STOCK - 10)]
+    assert "gold_next" not in rec
+
+
+def test_the_gold_trip_ranks_below_an_iron_refill_and_food(bot, gold):
+    from baritone_client.automator.armor_upkeep import select_armor_opportunity
+
+    signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
+    opportunity = select_armor_opportunity(bot, signals, True, state())
+    assert opportunity is not None and opportunity.score == 175
+    assert "golden armour" in opportunity.reason

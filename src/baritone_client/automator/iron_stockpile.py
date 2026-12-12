@@ -38,6 +38,11 @@ KEY = "iron_stockpile"
 #: Refill below this many ingots (carried + raw + banked), up to ``TARGET_STOCK``.
 LOW_STOCK = 32
 TARGET_STOCK = 64
+#: Rest between gold trips: trips that run with iron stocked, while the piglin
+#: ward is short and an iron-tier pickaxe is carried. Live A1 2026-12-12: its
+#: first iron-pickaxe trip lifted stock from 26 to 61, and with gold dug only
+#: on iron trips, no trip ran again.
+GOLD_TRIP_REST = 7200.0
 MAX_RAW_PER_TRIP = 48
 #: One armour set's worth stays carried so armour can be crafted at once.
 CARRY_RESERVE = 24
@@ -164,7 +169,17 @@ def supply_due(client: Any, state: Any, signals: Any = None, *, now: Optional[fl
     # Never go underground unarmed: a missing sword/pickaxe is crafted first.
     if kit_gaps(client):
         return False
-    return iron_stock(client, state) < LOW_STOCK
+    return iron_stock(client, state) < LOW_STOCK or gold_trip_due(client, state, now=current)
+
+
+def gold_trip_due(client: Any, state: Any, *, now: Optional[float] = None) -> bool:
+    """A trip for gold alone: rested, with an iron-tier pickaxe and no ward."""
+    from ..common.piglin_ward import gold_wanted
+
+    current = time.time() if now is None else float(now)
+    if current < float(_record(state).get("gold_next", 0) or 0):
+        return False
+    return has_iron_tier_pickaxe(client) and gold_wanted(client, state)
 
 
 # -- entrance ---------------------------------------------------------------
@@ -505,7 +520,12 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
         extra_ores=GOLD_ORES if has_iron_tier_pickaxe(client) and gold_wanted(client, state) else frozenset(),
     )
     raw_start = _count(client, RAW_IRON)
-    goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
+    # A gold trip mines a full trip's iron as it searches; a refill stops at
+    # the target.
+    gold_trip = before >= LOW_STOCK
+    if gold_trip:
+        rec["gold_next"] = current + GOLD_TRIP_REST
+    goal = raw_start + (MAX_RAW_PER_TRIP if gold_trip else max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before)))
     reason = ""
     try:
         miner.descend(spine)
@@ -538,10 +558,11 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
     gold_detail = f"; dug {miner.stats.extra_ores} gold ore" if miner.stats.extra_ores else ""
     detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
               f"{miner.stats.moves} tunnel moves{gold_detail}{'; ' + ward if ward else ''}{return_detail}")
-    return done(mined > 0 and returned, detail,
+    return done((mined > 0 or miner.stats.extra_ores > 0) and returned, detail,
                 retry_after=600.0 if reason != "no reachable iron" else None)
 
 
 __all__ = [
-    "LOW_STOCK", "banked_iron", "choose_entrance", "iron_stock", "run_supply_trip", "supply_due",
+    "GOLD_TRIP_REST", "LOW_STOCK", "banked_iron", "choose_entrance", "gold_trip_due", "iron_stock",
+    "run_supply_trip", "supply_due",
 ]

@@ -346,10 +346,16 @@ def select_armor_opportunity(
     from .iron_stockpile import LOW_STOCK, iron_stock, supply_due
 
     if supply_due(client, state, signals):
+        stock = iron_stock(client, state)
+        if stock < LOW_STOCK:
+            return LocalOpportunity(
+                OpportunityKind.ARMOR_UPKEEP, 185,
+                f"iron stock {stock} is below {LOW_STOCK}; a bounded mining trip can refill it",
+            )
+        # Below an iron refill, and far below food (215).
         return LocalOpportunity(
-            OpportunityKind.ARMOR_UPKEEP,
-            185,
-            f"iron stock {iron_stock(client, state)} is below {LOW_STOCK}; a bounded mining trip can refill it",
+            OpportunityKind.ARMOR_UPKEEP, 175,
+            "no golden armour for piglins; an iron-pickaxe mining trip can dig gold ore",
         )
     # Freezing outranks the iron plan and ignores the "already dressed" exit:
     # a 4/4 iron set is no protection at all against powder snow, so a fully
