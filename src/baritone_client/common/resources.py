@@ -2067,12 +2067,12 @@ def _craft_with_table(client, item_id: str, qty: int, *, table_pos=None) -> bool
     # Tool recipes depend on sticks, which are made in the player 2x2 grid.
     # Prepare them before opening the crafting table; otherwise the manual
     # fallback sees planks but no sticks and loops forever.
-    if not ensure_tool_sticks(client, item_id, qty):
+    if not ensure_tool_sticks(client, item_id, missing):
         print(f"  Failed to prepare stick dependency for {item_id}")
         return False
 
     # Stone-tier recipes likewise need their cobblestone acquired up front.
-    if not ensure_stone_material(client, item_id, qty):
+    if not ensure_stone_material(client, item_id, missing):
         print(f"  Failed to prepare stone material for {item_id}")
         return False
     

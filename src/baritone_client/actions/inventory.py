@@ -8,6 +8,7 @@ from typing import Dict, Optional, List
 
 from baritone_client.core.interfaces import ActionContext, ActionResult
 from baritone_client.actions.base import BaseAction
+from baritone_client.inventory_evidence import inventory_counts, valid_inventory
 
 logger = logging.getLogger(__name__)
 
@@ -21,16 +22,7 @@ class InventoryAction(BaseAction):
         """Get aggregated inventory counts."""
         try:
             response = self.run_command(context, "get_inventory", {})
-            data = response.get("data", response)
-            counts: Dict[str, int] = {}
-            
-            for section in ["inventory", "armor", "offhand"]:
-                for item in data.get(section, []):
-                    item_id = item.get("id", "")
-                    count = item.get("count", 0)
-                    if item_id and count > 0:
-                        counts[item_id] = counts.get(item_id, 0) + count
-            return counts
+            return inventory_counts(response) if valid_inventory(response) else {}
         except Exception as e:
             logger.exception(f"Exception in get_inventory: {e}")
             return {}

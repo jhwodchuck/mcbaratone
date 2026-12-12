@@ -20,7 +20,7 @@ from .water_bucket_actions import use_water_bucket
 from .home_surface import protect_home_route
 from .farm_maintenance import farm_surface_safe, replant_empty_wheat_tiles
 from .farm_irrigation import existing_plot_source
-from .farm_planting import plant_farm_tiles
+from .farm_planting import TILLABLE, plant_farm_tiles, prepare_farmland, repair_plot_gap
 
 # powder_snow is not a floor: a player sinks in and freezes, and it holds
 # neither farmland nor a water center.
@@ -46,7 +46,7 @@ def surface_soil(block_id, candidate, max_rise: int = 6):
     if candidate is None:
         return None
     x, y, z = (int(value) for value in candidate)
-    tillable = {"minecraft:farmland", "minecraft:dirt", "minecraft:grass_block"}
+    tillable = TILLABLE
     for rise in range(max_rise + 1):
         surface_y = y + rise
         if (
@@ -197,7 +197,7 @@ def find_farm_surface_near(
     max_drop: int = 20,
 ) -> Optional[Tuple[int, int, int]]:
     """Resolve a planned X/Z site onto nearby exposed tillable terrain."""
-    tillable = {"minecraft:dirt", "minecraft:grass_block", "minecraft:farmland"}
+    tillable = TILLABLE
     radius = max(0, int(horizontal_radius))
     try:
         view = client.transport.dispatch("get_view", {"radius": max(8, radius)})
@@ -284,7 +284,7 @@ def find_reusable_farm_water(
     except (KeyError, TypeError, ValueError):
         return None
 
-    tillable = {"minecraft:dirt", "minecraft:grass_block", "minecraft:farmland"}
+    tillable = TILLABLE
     half = size // 2
     candidates = []
     for position, block_id in blocks.items():
@@ -496,26 +496,11 @@ def _till_and_plant_tile(client, x: int, y: int, z: int) -> bool:
             return False
         client.transport.dispatch("attack_block", {"x": x, "y": y + 1, "z": z})
         time.sleep(0.15)
-    surface = _block_id(client, x, y, z)
-    if surface == "minecraft:farmland":
-        pass
-    elif surface in ("minecraft:dirt", "minecraft:grass_block"):
-        if count_item(client, "minecraft:wooden_hoe") == 0 and not craft(
-            client, "minecraft:wooden_hoe", 1
-        ):
-            return False
-        if not select_item(client, "minecraft:wooden_hoe", allow_swap=True):
-            return False
-        client.transport.dispatch("look_at", {"x": x + 0.5, "y": y + 1.0, "z": z + 0.5})
-        time.sleep(0.15)
-        client.transport.dispatch("interact_block", {"x": x, "y": y, "z": z})
-        time.sleep(0.2)
-    else:
-        # Not tillable ground (stone, water, path, etc.) -- skip this tile.
+    if not prepare_farmland(client, x, y, z):
         return False
 
     above = _block_id(client, x, y + 1, z)
-    if count_item(client, "minecraft:wheat_seeds") < 1:
+    if above not in {"minecraft:air", "minecraft:cave_air"} or count_item(client, "minecraft:wheat_seeds") < 1:
         return False
     if not select_item(client, "minecraft:wheat_seeds", allow_swap=True):
         return False
@@ -567,7 +552,7 @@ def establish_wheat_farm(
         for dz in range(-half, half + 1)
         if not (dx == 0 and dz == 0)  # center tile holds the water
     ]
-    tillable = {"minecraft:dirt", "minecraft:grass_block", "minecraft:farmland"}
+    tillable = TILLABLE
     usable_tiles = sum(
         1
         for tx, ty, tz in tiles
@@ -636,14 +621,15 @@ def reestablish_wheat_farm(
         for dz in range(-half, half + 1)
         if not (dx == 0 and dz == 0)  # center tile holds the water
     ]
-    tillable = {"minecraft:dirt", "minecraft:grass_block", "minecraft:farmland"}
+    tillable = TILLABLE
 
-    # Clear replaceable overhead (grass/fern) so each surface block below is
-    # readable and tillable. A tile whose soil was destroyed outright reads as
-    # air here and is simply skipped; the plant loop below handles what's left.
+    # Collect only gaps observed inside this patch before the repair pass.
+    gaps = []
     for tx, ty, tz in tiles:
         surface = _block_id(client, tx, ty, tz)
         above = _block_id(client, tx, ty + 1, tz)
+        if surface in {"minecraft:air", "minecraft:cave_air"}:
+            gaps.append((tx, ty, tz))
         if surface in tillable and (
             above in _FARM_REPLACEABLE or "wheat" in above
         ):
@@ -664,6 +650,8 @@ def reestablish_wheat_farm(
     if not _gather_seeds(client, seed_target):
         print("  Could not gather enough wheat seeds to replant the recovered farm.")
 
+    if gaps and count_item(client, "minecraft:wheat_seeds") > 0:
+        repair_plot_gap(client, (x, y, z), gaps)
     planted = plant_farm_tiles(client, tiles)
 
     if planted == 0:

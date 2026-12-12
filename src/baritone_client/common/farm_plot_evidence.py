@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .. import observability
+from .farm_planting import TILLABLE
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -95,7 +96,7 @@ def _inspect_plot(client, origin, counts) -> PlotEvidence | None:
                 counts["unread"] += int(soil is None) + int(crop is None)
                 return None
 
-            tillable = soil["id"] in {"minecraft:dirt", "minecraft:grass_block", "minecraft:farmland"}
+            tillable = soil["id"] in TILLABLE
             if abs(dx) + abs(dz) <= 1 and not tillable:
                 safe_center = False
             if not (dx or dz) and crop["id"] not in {"minecraft:air", "minecraft:short_grass"}:

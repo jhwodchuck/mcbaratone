@@ -30,7 +30,7 @@ from .farm_site_travel import (
     farm_site_fenced,
     horizontal_distance as _horizontal_distance,
 )
-from .wheat_recovery import establish_wheat, reserve_count, ripe_plots
+from .wheat_recovery import establish_wheat, reserve_count, ripe_plots, stock_home_seeds
 from .food_workstation import craft_bread_at_saved_home
 from .house_door_travel import prepare_house_door_for_departure
 from .food_return import return_after_food_cycle
@@ -733,6 +733,9 @@ def run_food_cycle(
     if harvested == 0 and not waiting_for_crops and not stocked:
         anchor = _anchor(state, known)
         # Stock seeds before irrigation/travel failures can prevent collection.
+        if not stock_home_seeds(client, state, seed_reserve):
+            _flush(state, client)
+            return _result(worker, False, "seed storage access was not verified")
         seeds_gathered = _stock_seeds(client, seed_reserve)
         home = _home_first(client, state, worker, anchor, [] if reserve_mode else known, seeds_gathered)
         if home is not None:

@@ -1129,7 +1129,7 @@ def craft(client, item_id: str, count: int = 1) -> bool:
                         print(f"  [Craft Debug] no verified crafting table for {item_id}")
                         return False
                 if manual():
-                    return True
+                    return _wait_craft_result(client, item_id, target)
             except Exception as e:
                 print(f"  [Craft Debug] manual grid craft failed for {item_id}: {e}")
 

@@ -5,6 +5,7 @@ import time
 from collections.abc import Mapping
 
 from .home_surface import below_home_surface
+from .farm_planting import TILLABLE
 from .farm_site_travel import farm_position_fenced, surface_if_wet
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
@@ -73,7 +74,7 @@ def replant_empty_wheat_tiles(client, x: int, y: int, z: int, size: int = 5) -> 
             if above in _CROP_ITEMS:
                 crops[ground] = above
             elif (
-                soil in {"minecraft:farmland", "minecraft:dirt", "minecraft:grass_block"}
+                soil in TILLABLE
                 and above in {"minecraft:air", "minecraft:cave_air"}
             ):
                 empty.append(ground)

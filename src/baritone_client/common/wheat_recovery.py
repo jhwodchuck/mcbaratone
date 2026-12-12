@@ -37,6 +37,55 @@ def reserve_count(inventory):
     return prepared_food_reserve(lambda item: inventory.get(item, 0))
 
 
+def stock_home_seeds(client, state, target) -> bool:
+    """Try one managed chest. Stop the cycle if an attempted transfer is uncertain."""
+    from . import food_supply as api
+    from .container_transfer import withdraw_bounded_items
+    from .food_workstation import _fresh_safe_position, _near_home
+    from .storage_catalog import catalog_for
+    from .storage_organizer import _managed_rows, _position
+    from .storage_safety import storage_retry_ready
+
+    home = api._base_anchor(state)
+    if home is None or target <= 0:
+        return True
+    try:
+        if api._count(api.get_inventory(client), api.SEEDS) >= target:
+            return True
+        here = _fresh_safe_position(client, require_grounded=True)
+        if here is None or not _near_home(here, home):
+            return True
+        catalog = catalog_for(client, state)
+        available = {_position(row) for row in catalog.find_item(api.SEEDS)
+                     if row["dimension"] == "minecraft:overworld"}
+        choices = []
+        for row in _managed_rows(catalog):
+            pos = _position(row)
+            if (row["dimension"] != "minecraft:overworld" or pos not in available
+                    or not _near_home(pos, home) or abs(pos[1] - here[1]) > 2
+                    or farm_site_fenced(state, pos) or not storage_retry_ready(client, pos)):
+                continue
+            distance = hypot(pos[0] - here[0], pos[2] - here[2])
+            if distance <= 8:
+                choices.append((distance, pos))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return True  # Preserve ordinary gathering when no storage action was attempted.
+    if not choices:
+        return True
+    _, pos = min(choices)
+    try:
+        moved = withdraw_bounded_items(client, pos, [api.SEEDS], target_total=target,
+                                       allow_recovery_access=False)
+        return (type(moved) is int and moved >= 0
+                and not getattr(client, "_storage_survival_abort", False))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False
+
+
 def ripe_plots(client, state, worker, known, limit):
     """Prioritize ripe grain, with at most one carrot trip for a short reserve."""
     ready = []
