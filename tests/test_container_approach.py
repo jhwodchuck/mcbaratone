@@ -137,3 +137,70 @@ def test_adjacent_recovery_access_never_starts_travel():
     room.position = (8, 64, 0)
     assert not reads.approach_container(room, CHEST, allow_recovery_access=True)
     assert not room.moves
+
+
+@pytest.mark.parametrize("missing", ["health", "food", "is_pathing"])
+def test_partial_telemetry_cannot_authorize_even_nearby_recovery(missing):
+    room = Room()
+    room.blocks.clear()
+    state = room.dispatch("get_state", {})
+    state.pop(missing)
+    room.transport.dispatch = lambda route, payload: state if route == "get_state" else {"id": "minecraft:void_air"}
+    assert not reads.approach_container(room, CHEST, allow_recovery_access=True)
+
+
+@pytest.mark.parametrize("health", [3, 20])
+def test_no_implicit_walk_to_another_floor(health):
+    room = Room()
+    room.health = health
+    room.position = (0, 61, 0)
+    room.blocks.clear()
+    assert not reads.approach_container(room, CHEST, allow_recovery_access=True)
+    assert not room.moves
+
+
+def test_stale_timeout_cannot_start_a_second_walk(monkeypatch):
+    room = Room()
+    room.blocks[(-1, 63, 0)] = "stone"
+    room._last_navigation_outcome = "timeout"
+    monkeypatch.setattr(navigation, "goto", lambda client, *p, **kw: room.moves.append(p) or False)
+    assert not reads.approach_container(room, CHEST)
+    assert room.moves == [(-1, 64, 0)]
+
+
+@pytest.mark.parametrize("position", [(0, 61, 0), (6, 64, 0), STEP])
+def test_guarded_harness_never_repositions_after_movement_or_miss(monkeypatch, position):
+    from tests.functional.shared import inventory_ops
+
+    room = Room()
+    ctx = SimpleNamespace(client=room, get_position=lambda: position, log_event=lambda *_: None)
+    monkeypatch.setattr(inventory_ops, "block_id_at", lambda *_: "minecraft:chest")
+    monkeypatch.setattr(inventory_ops, "close_screen", lambda *a, **kw: None)
+    monkeypatch.setattr(inventory_ops, "move_near", lambda *a, **kw: pytest.fail("unplanned move"))
+    monkeypatch.setattr(inventory_ops, "_find_clear_approach", lambda *a, **kw: pytest.fail("retry"))
+    def miss(*args, **kwargs):
+        assert kwargs["retries"] == 1
+        return False
+
+    monkeypatch.setattr(inventory_ops, "robust_interact_block", miss)
+    assert not inventory_ops.do_open_container(ctx, CHEST, allow_reposition=False)
+    assert not room.moves
+
+
+def test_changed_position_cannot_trigger_a_second_approach(monkeypatch):
+    room = Room()
+    room.position = (9, 64, 0)
+    monkeypatch.setattr(harness_ops, "move_near", lambda *a, **kw: pytest.fail("unplanned move"))
+    assert not harness_ops.open_container(room, CHEST, allow_reposition=False)
+
+
+def test_open_only_allows_a_stationary_attempt(monkeypatch):
+    room = Room()
+    room.position = STEP
+    calls = []
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "open_container", lambda *a, **kw: calls.append(kw) or False)
+    assert reads.open_verified_container(room, CHEST, attempts=4, allow_recovery_access=True) is None
+    assert len(calls) == 1
+    assert calls[0]["allow_reposition"] is False
+    assert calls[0]["attempts"] == 1

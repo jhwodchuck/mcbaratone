@@ -412,6 +412,7 @@ def open_container(
     attempts=4,
     *,
     allow_recovery_access: bool = False,
+    allow_reposition: bool = True,
 ) -> bool:
     """Open a known container only after a guarded final approach.
 
@@ -427,12 +428,26 @@ def open_container(
     except Exception as exc:
         state = None
         print(f"STORAGE: container state preflight unavailable ({exc})")
+    if not allow_reposition:
+        from .chest_pairs import _data
+        from .navigation import _UnsafeNavigationTelemetry, _verified_navigation_state
+
+        try:
+            state = _verified_navigation_state(_data(state))
+        except (ValueError, OverflowError, TypeError, _UnsafeNavigationTelemetry):
+            return False
+        if state.get("is_pathing") is not False:
+            return False
     if state is not None:
         from .combat import defend_or_flee, scan_for_threats
         from .storage_safety import storage_distance, storage_travel_safe
 
         travel_safe = storage_travel_safe(state)
         distance = storage_distance(state, position)
+        if not allow_reposition and (
+            distance > 4.5 or abs(state["block_position"]["y"] - position[1]) > 2
+        ):
+            return False
         if not travel_safe and (
             not allow_recovery_access or distance > 4.5
         ):
@@ -467,6 +482,7 @@ def open_container(
             position,
             timeout=timeout,
             attempts=attempts,
+            **({} if allow_reposition else {"allow_reposition": False}),
         )
     )
 

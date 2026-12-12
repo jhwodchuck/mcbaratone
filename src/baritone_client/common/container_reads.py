@@ -266,6 +266,8 @@ def _walk_to_stand(client, stand):
     client._protected_surface_work = (x, max(floor, prior_guard[1]) if prior_guard else floor, z)
     client._below_home_egress_after = math.inf
     try:
+        client._last_navigation_outcome = None
+        client._last_navigation_survival_abort = False
         return goto(client, *stand, timeout=10, check_interval=0.25, tolerance=0.5, route_guard=safe)
     finally:
         client._protected_surface_work = prior
@@ -287,11 +289,12 @@ def approach_container(client, position, *, allow_recovery_access=False) -> bool
         return tuple(math.floor(float(pos[axis])) for axis in "xyz") if pos else None
 
     try:
-        state = read()
-        if state.get("is_dead") or state.get("is_pathing"):
+        state = _verified_navigation_state(read())
+        if state.get("is_pathing") is not False:
             return False
         here = standing(state)
-        nearby = here is not None and storage_distance(state, position) <= 4.5
+        nearby = (here is not None and abs(here[1] - position[1]) <= 2
+                  and storage_distance(state, position) <= 4.5)
         if not storage_travel_safe(state):
             return allow_recovery_access and nearby
         if here is None:
@@ -339,8 +342,8 @@ def open_verified_container(
     if harness_ops.available():
         try:
             if not harness_ops.open_container(
-                client, (cx, cy, cz), timeout=4.0, attempts=attempts,
-                allow_recovery_access=allow_recovery_access,
+                client, (cx, cy, cz), timeout=4.0, attempts=1,
+                allow_recovery_access=allow_recovery_access, allow_reposition=False,
             ):
                 return None
             screen = client.transport.dispatch("get_screen", {})
@@ -353,7 +356,7 @@ def open_verified_container(
             print(f"STORAGE: verified chest opener failed ({exc})")
             return None
 
-    for _attempt in range(3):
+    for _attempt in range(max(1, min(attempts, 3))):
         try:
             client.transport.dispatch(
                 "look_at", {"x": cx + 0.5, "y": cy + 0.5, "z": cz + 0.5}

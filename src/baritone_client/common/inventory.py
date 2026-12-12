@@ -1689,6 +1689,7 @@ def withdraw_required_from_chest(
 
     cx, cy, cz = (int(value) for value in chest_pos)
     position = (cx, cy, cz)
+    client._storage_survival_abort = False
     block = _resolve_container_block(client, (cx, cy, cz))
     if block is None:
         return -1
@@ -1697,7 +1698,7 @@ def withdraw_required_from_chest(
         _forget_missing_container(client, (cx, cy, cz), state, block_id=block)
         return -1
     # Only honour the "recently failed" cooldown when the container is actually
-    # gone. A block that is still a real chest must always be re-approached â€”
+    # gone. A block that is still a real chest must always be re-approached —
     # the cooldown was meant to stop re-travelling to a *destroyed* container,
     # but it was also short-circuiting a present-but-hard-to-reach chest and
     # deadlocking the phase forever.

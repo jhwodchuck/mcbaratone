@@ -444,6 +444,8 @@ def do_open_container(
     pos: Tuple[int, int, int],
     timeout: float = 3.0,
     attempts: int = 4,
+    *,
+    allow_reposition: bool = True,
 ) -> bool:
     """
     Open container at specified position.
@@ -469,6 +471,8 @@ def do_open_container(
         return False
 
     if dist > 5.0 or vertical_gap > 2:
+        if not allow_reposition:
+            return False
         # Walk into reach before giving up. Callers that already approach (see
         # the chest path above) never hit this, but the smelting path opens a
         # furnace straight from a stored coordinate, and a bot that drifted a
@@ -561,7 +565,7 @@ def do_open_container(
         time.sleep(0.05)
 
         ok_interact = robust_interact_block(
-            ctx, pos[0], pos[1], pos[2], retries=6, interval=0.25
+            ctx, pos[0], pos[1], pos[2], retries=6 if allow_reposition else 1, interval=0.25
         )
         if not ok_interact:
             ctx.log_event(f"Container interact failed (attempt {attempt}/{attempts}) at {pos}")
@@ -586,6 +590,8 @@ def do_open_container(
             # checks a bounded pair of neighbour rings and verifies
             # the one thing that actually predicts success -- a real
             # sightline -- for a small fraction of the cost.
+            if not allow_reposition:
+                return False
             if attempt < attempts:
                 approach = _find_clear_approach(
                     ctx, pos, exclude=rejected_approaches,

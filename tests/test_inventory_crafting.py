@@ -639,7 +639,7 @@ def test_deposit_excess_uses_live_chest_screen_player_slots_only(monkeypatch):
             if route == "get_block":
                 return {"id": "minecraft:chest"}
             if route == "get_state":
-                return {"block_position": {"x": 1, "y": 65, "z": 1}}
+                return {"block_position": {"x": 1, "y": 65, "z": 1}, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 slots = [
                     {"slot": index, "id": "minecraft:air", "count": 0}
@@ -687,7 +687,7 @@ def test_deposit_excess_does_not_claim_a_stack_that_failed_to_move(monkeypatch):
             if route == "get_block":
                 return {"id": "minecraft:chest"}
             if route == "get_state":
-                return {"block_position": {"x": 1, "y": 65, "z": 1}}
+                return {"block_position": {"x": 1, "y": 65, "z": 1}, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 slots = [
                     {"slot": index, "id": "minecraft:air", "count": 0}
@@ -717,7 +717,8 @@ def test_withdraw_required_uses_chest_slots_and_leaves_other_storage(monkeypatch
 
         def dispatch(self, route, payload):
             if route == "get_state":
-                return {"block_position": {"x": 2, "y": 65, "z": 1}, "health": 20, "food": 20}
+                return {"block_position": {"x": 2, "y": 65, "z": 1},
+                        "health": 20, "food": 20, "is_pathing": False}
             if route == "get_inventory":
                 return {"inventory": [], "armor": [], "offhand": []}
             if route == "get_block":
@@ -775,7 +776,8 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         DummyTransport(
             {
                 "get_inventory": {"inventory": [], "armor": [], "offhand": []},
-                "get_state": {"block_position": {"x": 2, "y": 65, "z": 1}, "health": 20, "food": 20},
+                "get_state": {"block_position": {"x": 2, "y": 65, "z": 1},
+                              "health": 20, "food": 20, "is_pathing": False},
                 "get_block": {"id": "minecraft:chest"},
             }
         )
@@ -788,6 +790,7 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         "baritone_client.common.harness_ops.open_container",
         lambda *_args, **_kwargs: opens.append(True) or False,
     )
+    client._storage_survival_abort = True
 
     assert inventory.withdraw_required_from_chest(
         client,
@@ -799,6 +802,7 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         (1, 65, 1),
         {"minecraft:bread": 6},
     ) == -1
+    assert client._storage_survival_abort is False
     # Both calls re-approached the still-present chest rather than the second
     # being short-circuited by the cooldown.
     assert opens == [True, True]
@@ -1016,7 +1020,7 @@ def test_deposit_loads_persisted_chest_chunk_before_rejecting_it(monkeypatch):
                 position = {"x": 1, "y": 65, "z": 1} if self.loaded else {
                     "x": 40, "y": 65, "z": 40
                 }
-                return {"block_position": position}
+                return {"block_position": position, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 return {
                     "sync_id": 9,
@@ -1060,7 +1064,7 @@ def test_deposit_resumes_long_chest_return_after_progress_timeout(monkeypatch):
                     )
                 }
             if route == "get_state":
-                return {"block_position": dict(self.position)}
+                return {"block_position": dict(self.position), "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 return {
                     "sync_id": 9,
@@ -1235,7 +1239,7 @@ def test_dump_to_chest_uses_production_location_and_verified_screen(
             if route == "get_block":
                 return {"id": "minecraft:chest"}
             if route == "get_state":
-                return {"block_position": {"x": 11, "y": 64, "z": 20}}
+                return {"block_position": {"x": 11, "y": 64, "z": 20}, "health": 20, "food": 20, "is_pathing": False}
             if route == "get_screen":
                 slots = [
                     {"slot": index, "id": "minecraft:air", "count": 0}
