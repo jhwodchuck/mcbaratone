@@ -101,7 +101,9 @@ def test_failed_journal_preserves_open_screen_and_work(monkeypatch):
     monkeypatch.setattr(harness_ops, "open_container", lambda *a, **kw: True)
     monkeypatch.setattr(container_reads, "approach_container", lambda *a, **kw: True)
     opened = screen()
-    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *a: opened))
+    client = SimpleNamespace(transport=SimpleNamespace(
+        dispatch=lambda route, _: {"id": "minecraft:chest"} if route == "get_block" else opened
+    ))
     assert container_reads.open_verified_container(client, (1, 2, 3), attempts=1,
                                                    allow_recovery_access=False) is opened
     storage_diagnostics.report_transfer("withdraw", (1, 2, 3), opened, screen(0, 5), 1)

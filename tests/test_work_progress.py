@@ -1,5 +1,14 @@
+import json
 from types import SimpleNamespace
 
+import pytest
+
+from baritone_client.automator import adaptive_scheduler as scheduler
+from baritone_client.automator.local_opportunity import (
+    LocalOpportunity,
+    OpportunityKind,
+    record_opportunity_result,
+)
 from baritone_client.automator.work_progress import (
     productive_snapshot,
     record_productive_attempt,
@@ -149,3 +158,72 @@ def test_reserve_job_credits_grain_and_verified_plots_without_masking_village_wo
         state, "food_production", {}, crops, assigned_role="village_food"
     )
     assert village.progressed and village.delta == crops
+
+
+@pytest.mark.parametrize("kind,start,end,gain", [
+    (OpportunityKind.HOUSE_UPKEEP, 20, 25, 5),
+    (OpportunityKind.PACK_UPKEEP, 78, 14, 64),
+    (OpportunityKind.GOLD_TRIP, 2, 5, 3),
+    (OpportunityKind.IRON_REFILL, 0, 8, 8),
+])
+def test_measured_jobs_reset_only_their_own_streak(monkeypatch, kind, start, end, gain):
+    state = _state()
+    worker = scheduler.AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    job = LocalOpportunity(kind, 10, "test")
+    record_productive_attempt(state, "wood_farm", {}, {})
+    record_productive_attempt(state, kind.value, {}, {})
+    if kind is OpportunityKind.HOUSE_UPKEEP:
+        module, name = scheduler.house_upkeep, "run_house_upkeep"
+    elif kind is OpportunityKind.PACK_UPKEEP:
+        module, name = scheduler.pack_upkeep, "run_pack_upkeep"
+    else:
+        module, name = scheduler.iron_stockpile, "run_mining_job"
+    monkeypatch.setattr(module, name, lambda *a, **kw: (True, "observed", start, end))
+    assert worker.run_local_opportunity(job).success
+    key = f"adaptive_scheduler.{kind.value}.verified_delta_total"
+    assert productive_snapshot(state) == {key: gain}
+    ledger = state.custom_data["productive_work"]
+    assert ledger["last_delta"] == {key: gain}
+    assert ledger["no_progress_streak"] == ledger["escalation_level"] == 0
+    assert ledger["by_kind"][kind.value]["no_progress_streak"] == 0
+    assert ledger["by_kind"]["wood_farm"]["no_progress_streak"] == 1
+
+
+@pytest.mark.parametrize("kind,ok,start,end", [
+    (OpportunityKind.HOUSE_UPKEEP, True, 14, 14),
+    (OpportunityKind.HOUSE_UPKEEP, False, 0, 14),
+    (OpportunityKind.HOUSE_UPKEEP, True, 14, 12),
+    (OpportunityKind.PACK_UPKEEP, True, 0, 38),
+    (OpportunityKind.PACK_UPKEEP, False, 38, 0),
+    (OpportunityKind.GOLD_TRIP, False, 1, 8),
+    (OpportunityKind.IRON_REFILL, True, 8, 8),
+    (OpportunityKind.CROP_FARM, False, 0, 1),
+    (OpportunityKind.SELF_DEFENSE, True, 1, 2),
+    (OpportunityKind.FOOD_RECOVERY, True, 4, 16),
+    (OpportunityKind.DIMENSION_ENTRY, True, 0, 1),
+    (OpportunityKind.ARMOR_UPKEEP, True, False, True),
+])
+def test_no_credit_for_deferred_inspections_safety_or_wrong_direction(kind, ok, start, end):
+    state = _state({"adaptive_scheduler": {}, "storehouse": {"shell_done": 0}})
+    before = productive_snapshot(state)
+    state.custom_data["storehouse"]["shell_done"] = 14  # Survey alone is not construction.
+    job = LocalOpportunity(kind, 10, "test")
+    result = scheduler.OpportunityResult(job, ok, "successful", start, end)
+    record_opportunity_result(state.custom_data["adaptive_scheduler"], result, now=2)
+    attempt = record_productive_attempt(state, kind.value, before, productive_snapshot(state))
+    assert not attempt.progressed and attempt.delta == {}
+    assert attempt.no_progress_streak == 1
+
+
+def test_checkpoint_replay_never_recredits_old_scheduler_totals_or_cross_job_deltas():
+    state = _state()
+    key = "adaptive_scheduler.house_upkeep.verified_delta_total"
+    other = "adaptive_scheduler.pack_upkeep.verified_delta_total"
+    observations = {key: 18, other: 5}
+    first = record_productive_attempt(state, "house_upkeep", {key: 15}, observations)
+    assert first.delta == {key: 3}
+    reloaded = _state(json.loads(json.dumps(state.custom_data)))
+    retry = record_productive_attempt(reloaded, "house_upkeep", {key: 15}, observations)
+    assert not retry.progressed
+    next_result = record_productive_attempt(reloaded, "house_upkeep", {key: 15}, {key: 20})
+    assert next_result.delta == {key: 2}

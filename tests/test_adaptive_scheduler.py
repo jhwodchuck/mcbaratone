@@ -1135,6 +1135,73 @@ def test_next_step_runs_local_work_before_selecting_a_long_phase(monkeypatch):
     assert "animal_farm verified" in decision.summary
 
 
+def test_balanced_storage_keeps_home_scope_through_dispatch_and_yields_to_food(monkeypatch):
+    home = (4, 64, 2)
+    state = _state({"base_location": home, "base_lighting": {"next_check": adaptive.time.time() + 600}})
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    ready = []
+    monkeypatch.setattr(specialty, "quartermaster_work_available",
+                        lambda *a, home: ready.append(home) or True)
+    monkeypatch.setattr(adaptive, "borrowed_specialty_roles",
+                        lambda *a, **kw: (FleetRole.QUARTERMASTER,))
+    phases = _post_food_planner().completed_phases()
+
+    def choose(signals, now=1000):
+        return scheduler.select_local_opportunity(signals, phases, role=FleetRole.BALANCED, now=now)
+
+    assert choose(_signals()).kind is OpportunityKind.FOOD_PRODUCTION
+    supplies = {"minecraft:bread": 64}
+    for overrides in ({"world_time": 13000}, {"position": (60, 64, 2)}, {"entities_observed": False}):
+        job = choose(_signals(inventory=supplies, **overrides))
+        assert job is None or job.kind is not OpportunityKind.STORAGE_MAINTENANCE
+    assert not ready
+    job = choose(_signals(inventory=supplies))
+    assert job.kind is OpportunityKind.STORAGE_MAINTENANCE and ready == [home]
+    assert job.assigned_role == FleetRole.BALANCED.value and job.location == home
+    ran = []
+    monkeypatch.setattr(adaptive, "run_quartermaster_cycle",
+                        lambda *a, home: ran.append(home) or QuartermasterCycleResult(False, "deferred"))
+    assert not scheduler.run_local_opportunity(job).success
+    assert ran == [home]
+    last = state.custom_data["adaptive_scheduler"]["opportunities"]["storage_maintenance"]["last_attempt"]
+    paused = choose(_signals(inventory=supplies), last + 1)
+    assert paused is None or paused.kind is not OpportunityKind.STORAGE_MAINTENANCE
+    assert ready == [home]
+    assert choose(_signals(inventory=supplies), last + 121).kind is OpportunityKind.STORAGE_MAINTENANCE
+
+
+@pytest.mark.parametrize("priority", [
+    OpportunityKind.GOLD_TRIP, OpportunityKind.IRON_REFILL,
+    OpportunityKind.PACK_UPKEEP, OpportunityKind.HOUSE_UPKEEP,
+])
+def test_balanced_sorting_yields_to_mining_pack_and_storehouse(monkeypatch, priority):
+    from baritone_client.automator import storehouse
+
+    state = _state({"base_location": (4, 64, 2), "base_lighting": {"next_check": adaptive.time.time() + 600}})
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    monkeypatch.setattr(specialty, "quartermaster_work_available", lambda *a, **kw: True)
+    jobs = {
+        OpportunityKind.GOLD_TRIP: (adaptive.iron_stockpile, "select_mining_job", adaptive.iron_stockpile.GOLD_TRIP_SCORE),
+        OpportunityKind.IRON_REFILL: (adaptive.iron_stockpile, "select_mining_job", adaptive.iron_stockpile.IRON_REFILL_SCORE),
+        OpportunityKind.PACK_UPKEEP: (adaptive.pack_upkeep, "select_pack_opportunity", adaptive.pack_upkeep.SCORE),
+        OpportunityKind.HOUSE_UPKEEP: (adaptive.house_upkeep, "select_house_upkeep_opportunity", storehouse.SCORE),
+    }
+    module, selector, score = jobs[priority]
+    monkeypatch.setattr(module, selector, lambda *a, **kw: LocalOpportunity(priority, score, "due"))
+    selected = scheduler.select_local_opportunity(
+        _signals(inventory={"minecraft:bread": 64}), _post_food_planner().completed_phases(),
+        role=FleetRole.BALANCED, now=1000,
+    )
+    assert selected.kind is priority
+
+
+def test_balanced_storage_without_a_home_never_dispatches_unrestricted_work(monkeypatch):
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
+    monkeypatch.setattr(adaptive, "run_quartermaster_cycle", lambda *a, **kw: pytest.fail("unscoped job"))
+    job = LocalOpportunity(OpportunityKind.STORAGE_MAINTENANCE, 1, "stale", assigned_role="balanced")
+    assert not scheduler.run_local_opportunity(job).success
+
+
 def test_quartermaster_role_selects_leased_storage_work(monkeypatch):
     scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
     monkeypatch.setattr(specialty, "quartermaster_work_available", lambda *_args: True)
@@ -1181,7 +1248,7 @@ def test_quartermaster_result_records_verified_item_delta(monkeypatch):
     monkeypatch.setattr(
         adaptive,
         "run_quartermaster_cycle",
-        lambda *_args: QuartermasterCycleResult(
+        lambda *_args, **_kwargs: QuartermasterCycleResult(
             True,
             "moved ten ores",
             items_moved=10,
@@ -1218,7 +1285,7 @@ def test_profile_secondary_work_does_not_consume_borrowed_duty_cooldown(
     monkeypatch.setattr(
         adaptive,
         "run_quartermaster_cycle",
-        lambda *_args: QuartermasterCycleResult(
+        lambda *_args, **_kwargs: QuartermasterCycleResult(
             True, "verified storage", total_items_moved=1
         ),
     )

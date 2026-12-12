@@ -19,6 +19,7 @@ class Bot(FakeWorld):
         self.deposits = []
         self.food = 20
         self.extra = []  # carried items beyond the pickaxe and dirt
+        self.armed = True
 
     def dispatch(self, route, payload):
         data = super().dispatch(route, payload)
@@ -26,12 +27,19 @@ class Bot(FakeWorld):
             data["food_level"] = self.food
         if route == "get_inventory":
             data["inventory"] = data["inventory"] + [dict(item, slot=30 + n) for n, item in enumerate(self.extra)]
+            if self.armed:
+                data["inventory"].append(dict(slot=35, id="minecraft:stone_sword", count=1, damage=0, max_damage=131))
+            for slot, item, count in ((34, "minecraft:iron_ingot", self.ingots), (33, "minecraft:raw_iron", self.raw_iron)):
+                if count:
+                    data["inventory"].append(dict(slot=slot, id=item, count=count))
         return data
 
 
 @pytest.fixture
 def bot(monkeypatch):
     w = Bot()
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
+                        lambda *_a: SimpleNamespace(list_containers=lambda: []))
     monkeypatch.setattr("baritone_client.common.navigation.goto", w.goto)
     monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", w.place)
     monkeypatch.setattr("baritone_client.common.resources.equip_best_pickaxe", lambda _c, **_k: True)
@@ -39,6 +47,7 @@ def bot(monkeypatch):
     counts = {
         "minecraft:torch": lambda: w.torches,
         "minecraft:raw_iron": lambda: w.raw_iron,
+        "minecraft:raw_gold": lambda: getattr(w, "raw_gold", 0),
         "minecraft:iron_ingot": lambda: w.ingots,
     }
     monkeypatch.setattr(
@@ -115,7 +124,7 @@ def test_not_due_when_unsafe_or_unneeded(bot, monkeypatch, case):
     elif case == "no_state":
         st = None
     elif case == "kit_gap":
-        monkeypatch.setattr("baritone_client.automator.weapon_upkeep.kit_gaps", lambda _c: ["x"])
+        bot.armed = False
     elif case == "dead":
         bot.health = 0.0
     assert not iron_stockpile.supply_due(bot, st, signals, now=1000.0)
@@ -422,21 +431,26 @@ def test_a_mob_during_the_trip_still_brings_the_bot_home_and_keeps_what_it_mined
 
 
 # -- the scheduler hook -----------------------------------------------------
-def test_armour_upkeep_offers_and_runs_the_iron_trip(bot, monkeypatch):
+def test_iron_refill_is_independent_of_armour_work(bot, monkeypatch):
     monkeypatch.setattr(armor_upkeep, "equipped_pieces", lambda _c: 4)
     monkeypatch.setattr(armor_upkeep, "needs_freeze_boots", lambda _c: False)
     monkeypatch.setattr("baritone_client.automator.armor_upkeep.worn_out_pieces", lambda _c: [])
     signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
 
-    offer = armor_upkeep.select_armor_opportunity(bot, signals, True, state())
+    offer = iron_stockpile.select_mining_job(bot, state(), signals, 1000)
     assert offer is not None and offer.score == 185 and "iron stock 0" in offer.reason
+    assert offer.kind is iron_stockpile.OpportunityKind.IRON_REFILL
+    assert armor_upkeep.select_armor_opportunity(bot, signals, True, state()) is None
 
     ran = []
     monkeypatch.setattr(
-        iron_stockpile, "run_supply_trip", lambda _c, _s: ran.append(1) or (True, "mined 9", 0, 9)
+        iron_stockpile, "run_supply_trip", lambda _c, _s, **kw: ran.append(kw["expected"]) or (True, "mined 9", 0, 9)
     )
-    assert armor_upkeep.run_armor_upkeep(bot, state()) == (True, "mined 9", 0, 9)
-    assert ran == [1]
+    monkeypatch.setattr(armor_upkeep, "_run_armor", lambda *_: (False, "unchanged", 4, 4))
+    assert not armor_upkeep.run_armor_upkeep(bot, state())[0]
+    assert not ran
+    assert iron_stockpile.run_mining_job(bot, state(), offer.kind, lambda *_: True) == (True, "mined 9", 0, 9)
+    assert ran == [offer.kind]
 
 
 def _house_loads_with_a_crafting_table_in_the_anchor(w):
@@ -802,6 +816,7 @@ def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
     def mine(miner, goal, _count):
         goals.append(goal)
         miner.stats.extra_ores = dug_gold
+        bot.raw_gold = dug_gold
         bot.raw_iron += mined_iron
         return "deadline"
 
@@ -833,9 +848,63 @@ def test_an_iron_refill_keeps_its_target_and_sets_no_gold_rest(bot, gold, monkey
 
 
 def test_the_gold_trip_ranks_below_an_iron_refill_and_food(bot, gold):
-    from baritone_client.automator.armor_upkeep import select_armor_opportunity
-
     signals = SimpleNamespace(health=20.0, nearby_hostiles=0)
-    opportunity = select_armor_opportunity(bot, signals, True, state())
+    opportunity = iron_stockpile.select_mining_job(bot, state(), signals, 1000)
     assert opportunity is not None and opportunity.score == 175
     assert "golden armour" in opportunity.reason
+    assert opportunity.kind is iron_stockpile.OpportunityKind.GOLD_TRIP
+
+
+def test_iron_does_not_count_as_gold(bot, gold, monkeypatch):
+    ok, _, _, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=5)
+    assert not ok and rec["gold_failures"] == 1 and "next_trip" not in rec
+
+
+def test_dispatch_refuses_switching_jobs_or_ignoring_rest(bot, gold, monkeypatch):
+    monkeypatch.setattr(iron_stockpile, "run_supply_trip", lambda *_a, **_kw: pytest.fail("wrong trip"))
+    kind = iron_stockpile.OpportunityKind
+    assert not iron_stockpile.run_mining_job(bot, state(), kind.IRON_REFILL, lambda *_: True)[0]
+    assert not iron_stockpile.run_mining_job(bot, state(), kind.GOLD_TRIP, lambda *_: False)[0]
+    bot.health = 8
+    assert not iron_stockpile.run_mining_job(bot, state(), kind.GOLD_TRIP, lambda *_: True)[0]
+
+
+def test_armor_and_iron_clocks_do_not_block_gold(bot, gold):
+    from baritone_client.automator.adaptive_scheduler import AdaptiveScheduler, GameSignals
+
+    st = state({iron_stockpile.KEY: {"next_trip": 2000},
+                "adaptive_scheduler": {"opportunities": {"armor_upkeep": {"last_attempt": 995},
+                                                         "iron_refill": {"last_attempt": 995}}}})
+    scheduler = AdaptiveScheduler(bot, None, st)
+    signals = GameSignals(observed=True, entities_observed=True, health=20, food=20, dimension="minecraft:overworld")
+    offer = iron_stockpile.select_mining_job(bot, st, signals, 1000, scheduler._cooldown_ready)
+    assert offer.kind is iron_stockpile.OpportunityKind.GOLD_TRIP
+
+
+@pytest.mark.parametrize("problem", ["hostile", "missing_entities", "bad_entities", "rejected_inventory",
+                                     "no_weapon", "worn_pickaxe", "unknown_durability"])
+def test_dispatch_rechecks_departure_evidence(bot, monkeypatch, problem):
+    kind = iron_stockpile.OpportunityKind.IRON_REFILL
+    monkeypatch.setattr(iron_stockpile, "run_supply_trip", lambda *_a, **_kw: pytest.fail("unsafe departure"))
+    if problem == "hostile":
+        bot.entities = [{"type": "minecraft:zombie", "distance": 4.0}]
+    elif problem == "missing_entities":
+        bot.entity_error = True
+    elif problem == "bad_entities":
+        bot.entity_response = {"success": False, "entities": []}
+    elif problem == "rejected_inventory":
+        bot.transport.dispatch = lambda r, p: dict(bot.dispatch(r, p), success=False) if r == "get_inventory" else bot.dispatch(r, p)
+    elif problem == "no_weapon":
+        bot.armed = False
+    else:
+        bot.pick_damage = 130 if problem == "worn_pickaxe" else None
+    assert not iron_stockpile.run_mining_job(bot, state(), kind, lambda *_: True)[0]
+
+
+def test_supply_chest_banking_respects_player_allocation(bot, monkeypatch):
+    rows = [dict(x=2, y=70, z=2, dimension="minecraft:overworld", metadata_json={"player_owned": True})]
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
+                        lambda *_a: SimpleNamespace(list_containers=lambda: rows))
+    bot.ingots, bot.used_slots = 50, 29
+    assert iron_stockpile._bank(bot, state()) == iron_stockpile._make_room(bot, state()) == 0
+    assert not bot.deposits

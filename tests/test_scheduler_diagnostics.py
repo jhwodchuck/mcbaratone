@@ -6,7 +6,7 @@ import pytest
 
 from baritone_client import observability
 from baritone_client.automator import adaptive_scheduler as scheduler
-from baritone_client.automator import armor_upkeep, food_opportunity
+from baritone_client.automator import armor_upkeep, food_opportunity, iron_stockpile
 from baritone_client.automator.objective import ObjectivePlanner
 from baritone_client.automator.state_manager import Phase
 
@@ -35,15 +35,16 @@ def turn(monkeypatch):
     monkeypatch.setattr(scheduler.house_upkeep, "select_house_upkeep_opportunity", lambda *_a: None)
     monkeypatch.setattr(scheduler.pack_upkeep, "select_pack_opportunity", lambda *_a: None)
     monkeypatch.setattr(armor_upkeep, "select_armor_opportunity", lambda *_a: None)
+    monkeypatch.setattr(iron_stockpile, "select_mining_job", lambda *_a: None)
     monkeypatch.setattr(scheduler, "nether_ward_hold_reason", lambda *_a: "")
     return subject, planner, inventory, records
 
 
 def test_food_beats_an_actual_gold_offer_before_the_job_runs(turn, monkeypatch):
     subject, planner, _, records = turn
-    offer = scheduler.LocalOpportunity(scheduler.OpportunityKind.ARMOR_UPKEEP,
-                                       armor_upkeep.GOLD_TRIP_SCORE, armor_upkeep.GOLD_TRIP_REASON)
-    monkeypatch.setattr(armor_upkeep, "select_armor_opportunity", lambda *_a: offer)
+    offer = scheduler.LocalOpportunity(scheduler.OpportunityKind.GOLD_TRIP,
+                                       iron_stockpile.GOLD_TRIP_SCORE, iron_stockpile.GOLD_TRIP_REASON)
+    monkeypatch.setattr(iron_stockpile, "select_mining_job", lambda *_a: offer)
 
     def run(winner):
         assert len(records) == 1
@@ -55,9 +56,10 @@ def test_food_beats_an_actual_gold_offer_before_the_job_runs(turn, monkeypatch):
     assert event["selected"] == "food_production"
     assert [(r["job"], r["score"], r["result"]) for r in event["candidates"]] == [
         ("food_production", food_opportunity.BALANCED_FOOD_SCORE, "selected"),
-        ("gold_trip", armor_upkeep.GOLD_TRIP_SCORE, "lower_score"),
+        ("gold_trip", iron_stockpile.GOLD_TRIP_SCORE, "lower_score"),
     ]
-    assert event["candidates"][1]["reason"] == armor_upkeep.GOLD_TRIP_REASON
+    assert event["candidates"][1]["reason"] == iron_stockpile.GOLD_TRIP_REASON
+    assert event["candidates"][1]["kind"] == "gold_trip"
     assert (event["reserve_before"], event["reserve_target"], event["wheat_before"], event["carrots_before"]) == (
         6, 32, 2, 10)
 
@@ -65,7 +67,7 @@ def test_food_beats_an_actual_gold_offer_before_the_job_runs(turn, monkeypatch):
 def test_restart_preserves_both_mining_clocks_and_food_backoff(turn):
     subject, planner, inventory, records = turn
     subject.state.custom_data.update(
-        iron_stockpile={"gold_next": 5800, "next_trip": 5400},
+        iron_stockpile={"gold_next": 5800, "next_trip": 5400, "gold_retry": 5500},
         adaptive_scheduler={"opportunities": {"food_production": {"last_attempt": 4980},
                                                "armor_upkeep": {"last_attempt": 4990}}},
         productive_work={"by_kind": {"food_production": {"no_progress_streak": 2}}},
@@ -78,9 +80,11 @@ def test_restart_preserves_both_mining_clocks_and_food_backoff(turn):
     assert "prepared food reserve" in event["hold_reason"]
     assert event["candidates"][0]["result"] == "held"
     assert event["gates"]["gold_trip"] == {
-        "policy_score": 175, "gold_next": 5800, "next_trip": 5400,
-        "armor_upkeep": 5110, "not_before": 5800, "reason": "cooldown",
+        "policy_score": 175, "gold_next": 5800, "gold_retry": 5500,
+        "not_before": 5800, "reason": "cooldown",
     }
+    assert event["gates"]["iron_refill"]["not_before"] == 5400
+    assert event["cooldown_until"]["armor_upkeep"] == 5110
     assert event["gates"]["balanced_food"]["not_before"] == 5220
     assert event["gates"]["balanced_food"]["reason"] == "cooldown"
     inventory["minecraft:bread"] = 32

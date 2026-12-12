@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from baritone_client.common import container_transfer as module
+from baritone_client.common import container_transfer as module, harness_ops
 
 
 class TransferTransport:
@@ -28,7 +28,7 @@ class TransferTransport:
                 "count": self.player_count if slot == 27 else 0,
                 "max_count": 64,
             }
-            for slot in range(27, 63)
+            for slot in range(1, 63)
         )
         return slots
 
@@ -57,7 +57,7 @@ def test_bounded_transfer_splits_large_shared_stack(monkeypatch):
     transport = TransferTransport(64)
     client = SimpleNamespace(transport=transport)
     monkeypatch.setattr(module, "count_item", lambda *_args: 0)
-    monkeypatch.setattr(module.harness_ops, "open_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(module, "open_verified_container", lambda *_a, **_k: transport.dispatch("get_screen", {}))
 
     assert module.withdraw_bounded_food(
         client,
@@ -77,7 +77,7 @@ def test_bounded_transfer_shift_clicks_small_complete_stack(monkeypatch):
     transport = TransferTransport(4)
     client = SimpleNamespace(transport=transport)
     monkeypatch.setattr(module, "count_item", lambda *_args: 0)
-    monkeypatch.setattr(module.harness_ops, "open_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(module, "open_verified_container", lambda *_a, **_k: transport.dispatch("get_screen", {}))
 
     assert module.withdraw_bounded_food(
         client,
@@ -93,7 +93,7 @@ def test_generic_bounded_transfer_uses_the_same_exact_split(monkeypatch):
     transport = TransferTransport(64)
     client = SimpleNamespace(transport=transport)
     monkeypatch.setattr(module, "count_item", lambda *_args: 0)
-    monkeypatch.setattr(module.harness_ops, "open_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(module, "open_verified_container", lambda *_a, **_k: transport.dispatch("get_screen", {}))
 
     assert module.withdraw_bounded_items(
         client,
@@ -103,6 +103,30 @@ def test_generic_bounded_transfer_uses_the_same_exact_split(monkeypatch):
     ) == 5
     assert transport.source_count == 59
     assert transport.player_count == 5
+
+
+@pytest.mark.parametrize("sync", [None, 0, -1, True, "4"])
+@pytest.mark.parametrize("stack", [1, 16])
+def test_unverified_screen_identity_cannot_click_a_stack(monkeypatch, sync, stack):
+    transport = TransferTransport(stack)
+    screen = {"slots": transport._slots(), "sync_id": sync}
+    monkeypatch.setattr(module, "count_item", lambda *_: 0)
+    monkeypatch.setattr(module, "open_verified_container", lambda *_a, **_k: screen)
+    assert module.withdraw_bounded_items(SimpleNamespace(transport=transport), (1, 2, 3),
+                                         ["minecraft:wheat"], target_total=5) == -1
+    assert transport.clicks == []
+
+
+@pytest.mark.parametrize("damage", [None, 0, 5, "4", True])
+def test_changed_tool_damage_prevents_quick_move(damage):
+    transport = TransferTransport(1)
+    slots = transport._slots()
+    slots[0]["damage"] = damage
+    transport._slots = lambda: slots
+    assert module.verified_quick_move(SimpleNamespace(transport=transport), slot=0,
+                                     item_id="minecraft:wheat", before_count=1, sync_id=4,
+                                     expected_damage=4) == 0
+    assert not transport.clicks
 
 
 class DepositTransport:
@@ -307,7 +331,7 @@ def test_deposit_skips_full_item_and_banks_a_later_compatible_item(monkeypatch):
     from baritone_client.common import inventory
 
     transport = CapacityTransport()
-    monkeypatch.setattr(module.harness_ops, "open_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(harness_ops, "open_container", lambda *_a, **_k: True)
     assert inventory.deposit_excess_to_chest(SimpleNamespace(transport=transport), (0,64,0),
         deposit_items={"minecraft:dirt", "minecraft:furnace"}) == 1
     assert transport.slots[27]["count"] == 46
@@ -337,9 +361,9 @@ def test_cleanup_tour_banks_compatible_items_in_a_chest_with_no_empty_slots(monk
 
     transport = CapacityTransport()
     client = SimpleNamespace(transport=transport)
-    monkeypatch.setattr(module.harness_ops, "available", lambda: True)
-    monkeypatch.setattr(module.harness_ops, "open_container", lambda *_a, **_k: True)
-    monkeypatch.setattr(module.harness_ops, "chest_is_full", lambda *_a: True)
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "open_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(harness_ops, "chest_is_full", lambda *_a: True)
     monkeypatch.setattr(storage_safety, "nearby_storage_positions", lambda *_a: [(0, 64, 0)])
     # 34 free player slots before, 35 after. Every chest slot is occupied.
     assert inventory.free_inventory_slots(client) == 34
@@ -386,8 +410,8 @@ def test_cleanup_banks_last_furnace_only_with_a_verified_installed_one(monkeypat
         transport.furnace_open = False
         return True
 
-    monkeypatch.setattr(module.harness_ops, "available", lambda: True)
-    monkeypatch.setattr(module.harness_ops, "open_container", open_container)
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "open_container", open_container)
     chest = (8, 64, 0) if failure == "distant" else (0, 64, 0)
     if failure == "distant":
         # The ordinary tour could reach this chest; the workstation exception

@@ -13,6 +13,17 @@ LAST_RESORT_JUNK = frozenset({
 })
 
 
+def deposit_allowed(client, state, chest, items=()):
+    """Protect player and category allocations, including possible joined halves."""
+    from ..common.storage_catalog import catalog_for
+    from .spent_gear import reserved_home_cells
+
+    try:
+        return tuple(chest) not in reserved_home_cells(catalog_for(client, state), items)
+    except Exception:
+        return False
+
+
 def prepare_iron_inventory(client, state):
     """Bank surplus food, retrieve stone locally, then verify space and tool."""
     from ..common.home_respawn import WOOL_ITEMS, withdraw_from_home_containers
@@ -65,7 +76,7 @@ def prepare_iron_inventory(client, state):
         planks = [item for item in PLANK_ITEMS if inventory.get(item, 0) > 0]
         if planks:
             retains[max(planks, key=lambda item: inventory[item])] = 4
-    if chest is not None and free_slots(client) < ROOM_WANTED:
+    if chest is not None and free_slots(client) < ROOM_WANTED and deposit_allowed(client, state, chest):
         try:
             deposit_excess_to_chest(
                 client, chest, deposit_items=prep_bank_items,
@@ -90,6 +101,8 @@ def prepare_iron_inventory(client, state):
         # despawns while the bot is away, and the freed slots take the
         # carried surplus (live A1 2026-10-21: four stacks of carrots).
         for purged in purge_home_spoil(client, state, anchor, ROOM_WANTED - free_slots(client) + 2):
+            if not deposit_allowed(client, state, purged):
+                continue
             try:
                 deposit_excess_to_chest(
                     client, purged, deposit_items=prep_bank_items,

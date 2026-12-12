@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 import threading
 import time
@@ -14,12 +15,16 @@ import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 
 _SESSION_ID = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
 _LOCK = threading.Lock()
+_CURRENT_ATTEMPT: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "mcbaratone_attempt_id", default=None
+)
 _OUTPUT_DIR = Path(os.environ.get("MC_RUN_DIR", Path.cwd())).resolve()
 _CURRENT_OPERATION: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "mcbaratone_operation_id", default=None
@@ -45,6 +50,21 @@ _EVENT_MAX_BYTES = int(
     os.environ.get("MC_EVENT_JOURNAL_MAX_BYTES", str(16 * 1024 * 1024))
 )
 _EVENT_BACKUPS = max(1, int(os.environ.get("MC_EVENT_JOURNAL_BACKUPS", "3")))
+_HISTORY_BYTES = 2 * 1024 * 1024
+_HISTORY_FIELDS = {
+    "session_start": "source_revision",
+    "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target",
+    "productive_attempt": "kind progressed kind_streak streak delta detail",
+    "storage_access": "chest outcome duration_ms recovery_allowed",
+    "storage_transfer": "chest outcome items direction free_before free_after capacity",
+    "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
+    "job_outcome": "kind outcome detail duration_ms before after",
+    "tunnel_corridor_refused": "reason position deviation_m",
+    "tunnel_defense_start": "defense_id entity_type distance_m position deviation_m",
+    "tunnel_defense_end": "defense_id entity_type position deviation_m abort_reason",
+    "farm_plot_rejected": "origin reason check water farmland crops unread",
+    "food_cycle_observed": "source reserve_before reserve_after reserve_target wheat_harvested bread_crafted",
+}
 
 
 def _event_path() -> Path:
@@ -53,17 +73,18 @@ def _event_path() -> Path:
     return path
 
 
-def _rotate_event_journal(path: Path, incoming_bytes: int) -> None:
+def _rotate_event_journal(path: Path, incoming_bytes: int, *, limit=None, backups=None) -> None:
     """Keep each event-journal segment within the configured byte budget."""
     try:
         current_bytes = path.stat().st_size
     except FileNotFoundError:
         return
-    if current_bytes + incoming_bytes <= _EVENT_MAX_BYTES:
+    if current_bytes + incoming_bytes <= (_EVENT_MAX_BYTES if limit is None else limit):
         return
-    oldest = path.with_name(f"{path.name}.{_EVENT_BACKUPS}")
+    backups = _EVENT_BACKUPS if backups is None else backups
+    oldest = path.with_name(f"{path.name}.{backups}")
     oldest.unlink(missing_ok=True)
-    for index in range(_EVENT_BACKUPS - 1, 0, -1):
+    for index in range(backups - 1, 0, -1):
         source = path.with_name(f"{path.name}.{index}")
         if source.exists():
             source.replace(path.with_name(f"{path.name}.{index + 1}"))
@@ -89,6 +110,38 @@ def _safe(value: Any, depth: int = 0) -> Any:
     return _safe(str(value), depth + 1)
 
 
+def _append_history(directory: Path, record: Dict[str, Any]) -> None:
+    """Keep compact decision evidence independent of high-volume movement logs."""
+    event = record["event"]
+    fields = _HISTORY_FIELDS.get(event)
+    if not fields or (event == "storage_transfer" and "outcome" not in record):
+        return  # Skip low-level inventory observations without matched evidence.
+    compact = {}
+    for key in ("event unix_time session_id pid attempt_id " + fields).split():
+        if key not in record:
+            continue
+        value = record[key]
+        if isinstance(value, str):
+            if re.search(r"(?i)authorization|password|secret|token|api[_-]?key|bearer ", value):
+                value = "<redacted>"
+            elif key == "detail" and re.match(r"^[\w.]+: ", value):
+                value = value.partition(":")[0]  # Do not retain exception messages.
+            value = value[:200]
+        elif key in ("items", "delta") and isinstance(value, dict):
+            value = {k[:96]: v for k, v in value.items() if type(v) is int}
+        elif key in ("chest", "position", "origin") and isinstance(value, list):
+            if len(value) != 3 or any(type(n) not in (int, float) for n in value):
+                continue
+        elif value is not None and not isinstance(value, (bool, int, float)):
+            continue
+        compact[key] = value
+    path = directory / "job_history.jsonl"
+    line = (json.dumps(compact, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    _rotate_event_journal(path, len(line), limit=_HISTORY_BYTES, backups=3)
+    with path.open("ab") as handle:
+        handle.write(line)
+
+
 def emit_event(event: str, **fields: Any) -> None:
     """Append one bounded JSON event; telemetry failures never stop a bot."""
     record = {
@@ -104,11 +157,17 @@ def emit_event(event: str, **fields: Any) -> None:
         "task": _CURRENT_TASK.get(),
     }
     record.update({key: _safe(value) for key, value in fields.items()})
+    if attempt := _CURRENT_ATTEMPT.get():
+        record["attempt_id"] = attempt
     try:
         line = json.dumps(record, separators=(",", ":"), sort_keys=True)
         with _LOCK:
             _RECENT_EVENTS.append(record)
             path = _event_path()
+            try:
+                _append_history(path.parent, record)
+            except Exception:
+                pass  # A full or unavailable history must not suppress the main journal.
             _rotate_event_journal(path, len(line.encode("utf-8")) + 1)
             with path.open("a", encoding="utf-8") as handle:
                 handle.write(line + "\n")
@@ -122,6 +181,41 @@ def emit_diagnostic(event: str, **fields: Any) -> None:
         emit_event(event, **fields)
     except Exception:
         pass
+
+
+def job_attempt(next_step):
+    """Correlate a scheduler decision and its synchronous work, even on abort."""
+    @wraps(next_step)
+    def wrapped(*args, **kwargs):
+        start = time.monotonic_ns()
+        token = _CURRENT_ATTEMPT.set(uuid.uuid4().hex)
+        try:
+            try:
+                decision = next_step(*args, **kwargs)
+            except BaseException as exc:
+                emit_diagnostic("job_outcome", outcome="interrupted", detail=type(exc).__name__,
+                                duration_ms=(time.monotonic_ns() - start) // 1_000_000)
+                raise
+            try:
+                result = decision.opportunity_result
+                if result is not None:
+                    fields = dict(kind=result.opportunity.kind.value,
+                                  outcome="verified" if result.success else "deferred",
+                                  before=result.before, after=result.after, detail=result.detail)
+                elif decision.objective is not None:
+                    # The caller still has to execute the phase.
+                    fields = dict(kind=decision.objective.phase.name, outcome="phase")
+                else:
+                    fields = dict(outcome="hold", detail=" ".join(decision.reasons))
+                emit_diagnostic("job_outcome", **fields,
+                                duration_ms=(time.monotonic_ns() - start) // 1_000_000)
+            except Exception:
+                pass
+            return decision
+        finally:
+            _CURRENT_ATTEMPT.reset(token)
+
+    return wrapped
 
 
 def _artifact_hashes(output_dir: Path) -> Dict[str, str]:

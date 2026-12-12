@@ -61,11 +61,13 @@ def _house_cells(state, anchor):
     return cells
 
 
-def _spot(client, state, anchor):
+def _spot(client, state, anchor, *, reserved=()):
     from ..common.base import _ALL_PLANKS
 
     house_blocks = {"minecraft:cobblestone", "minecraft:stone"} | set(_ALL_PLANKS)
     for cell, wall in _house_cells(state, anchor):
+        if cell in reserved:
+            continue
         if (_block(client, cell) in AIR
                 and _block(client, (cell[0], cell[1] + 1, cell[2])) in AIR
                 and _block(client, (cell[0], cell[1] - 1, cell[2])) in house_blocks
@@ -87,28 +89,20 @@ def _local_chests(client, state, anchor, saved):
 
 def _full(client, chest):
     """Only a complete freshly opened chest snapshot can justify expansion."""
-    from ..common.harness_ops import open_container, close_container
+    from ..common.chest_pairs import complete_screen
+    from ..common.container_reads import open_verified_container
+    from ..common.harness_ops import close_container
 
+    raw = open_verified_container(client, chest, attempts=1, allow_recovery_access=False)
+    if raw is None:
+        return False
     try:
-        if not open_container(client, chest, timeout=4.0):
+        data = complete_screen(raw)
+        if type(data.get("sync_id")) is not int or data["sync_id"] <= 0 or "total_slots" not in data:
             return False
-        raw = client.transport.dispatch("get_screen", {})
-        if not isinstance(raw, dict):
-            return False
-        data = raw.get("data", raw) if isinstance(raw, dict) else {}
-        if not isinstance(data, dict):
-            return False
-        slots, total = data.get("slots"), data.get("total_slots")
-        if (raw.get("error") or raw.get("status") == "error" or data.get("error")
-                or raw.get("success") is False or data.get("success") is False
-                or data.get("status") == "error" or type(data.get("sync_id")) is not int
-                or data["sync_id"] <= 0 or type(total) is not int or total not in (63, 90) or not isinstance(slots, list)
-                or len(slots) != total or any(not isinstance(s, dict) or type(s.get("slot")) is not int for s in slots)
-                or {s["slot"] for s in slots} != set(range(total))):
-            return False
-        return all(isinstance(s.get("id"), str) and s["id"] != "minecraft:air"
-                   and type(s.get("count")) is int and s["count"] > 0
-                   for s in slots if s["slot"] < total - 36)
+        return all(s["count"] > 0 for s in data["slots"] if s["slot"] < data["total_slots"] - 36)
+    except ValueError:
+        return False
     finally:
         close_container(client)
 
@@ -122,11 +116,15 @@ def _bank(client, state, x, y, z, required, items, retains):
     from ..common.storage_catalog import catalog_for
     from ..common.tunnel_miner import free_slots, DIGGING_JUNK
     from .charcoal_wood import gather_charcoal_logs
+    from .spent_gear import reserved_home_cells
 
     anchor = (x, y, z)
     record = state.custom_data.setdefault("mining_storage", {})
+    reserved = reserved_home_cells(catalog_for(client, state))
     may_expand = True
     for chest in _local_chests(client, state, anchor, record.get("chest")):
+        if chest in reserved:
+            continue  # Protected storage is outside the usable capacity pool.
         if not _at_home(client, anchor):
             return False
         try:
@@ -135,6 +133,9 @@ def _bank(client, state, x, y, z, required, items, retains):
             print(f"IRON PREPARATION: local chest interaction rejected ({exc})")
             may_expand = False
             continue
+        if deposited < 0:
+            may_expand = False
+            continue  # Never reopen a refused chest for gear or a fullness check.
         if free_slots(client) < required and _at_home(client, anchor):
             from .spent_gear import bank_spent_gear
 
@@ -142,19 +143,21 @@ def _bank(client, state, x, y, z, required, items, retains):
                 bank_spent_gear(client, chest, state=state)  # worn tools no bank list names
             except CommandError as exc:
                 print(f"IRON PREPARATION: spent-gear interaction rejected ({exc})")
+                may_expand = False
+                continue
         if free_slots(client) >= required:
             return True
         if not _at_home(client, anchor):
             return False
         # Reuse another observed chest after an inaccessible target, but an
         # uncertain interaction must never justify building more capacity.
-        if deposited < 0 or not _full(client, chest):
+        if not _full(client, chest):
             may_expand = False
     if not may_expand:
         return False
     chest = None  # Retain the old checkpoint landmark until new placement is verified.
     if chest is None:
-        chest = _spot(client, state, anchor)
+        chest = _spot(client, state, anchor, reserved=reserved)
         if chest is None:
             return False
         if count_item(client, "minecraft:chest") < 1:
@@ -193,7 +196,8 @@ def _bank(client, state, x, y, z, required, items, retains):
             if not _at_home(client, anchor):
                 return False
         # Recheck the target after gathering/crafting; never clear an obstruction.
-        if _spot(client, state, anchor) != chest:
+        reserved = reserved_home_cells(catalog_for(client, state))
+        if _spot(client, state, anchor, reserved=reserved) != chest:
             return False
         place_block_exact(client, *chest, "minecraft:chest", allow_break=False)
         if _block(client, chest) != "minecraft:chest":

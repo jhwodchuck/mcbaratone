@@ -831,7 +831,8 @@ def test_catalog_withdraw_prefers_known_item_container(monkeypatch):
                 }
             ]
 
-    counts = {"minecraft:bread": 0}
+    # The shared chest helper compares carried stock with the target total.
+    counts = {"minecraft:bread": 5}
     visited = []
 
     monkeypatch.setattr(
@@ -874,7 +875,7 @@ def test_catalog_withdraw_prefers_known_item_container(monkeypatch):
         {"minecraft:bread": 8},
         state=SimpleNamespace(),
     ) == 1
-    assert visited == [(20, 65, 20)]
+    assert visited == []  # The verified opener owns movement to the selected chest.
     assert received_attempts == [1]
 
 
@@ -1111,6 +1112,7 @@ def test_deposit_aborts_chest_travel_when_health_drops(monkeypatch):
                 return {
                     "health": self.health,
                     "food_level": 20,
+                    "is_pathing": False,
                     "block_position": {"x": 0, "y": 65, "z": 0},
                 }
             return {}
@@ -1149,6 +1151,7 @@ def test_deposit_keeps_travelling_after_losing_a_little_health(monkeypatch):
                 return {
                     "health": self.health,
                     "food_level": 20,
+                    "is_pathing": False,
                     "block_position": {"x": 0, "y": 65, "z": 0},
                 }
             return {}

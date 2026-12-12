@@ -618,6 +618,7 @@ def test_existing_house_enclosure_is_recognized():
 
 def test_loot_chest_does_not_shift_click_player_inventory(monkeypatch):
     clicks = []
+    from baritone_client.common import container_reads
 
     class Transport:
         def dispatch(self, command, payload):
@@ -627,16 +628,19 @@ def test_loot_chest_does_not_shift_click_player_inventory(monkeypatch):
                 return {
                     "data": {
                         "total_slots": 63,
-                        "slots": [{"slot": i} for i in range(63)],
+                        "sync_id": 4,
+                        "slots": [{"slot": i, "id": "minecraft:dirt", "count": 1} for i in range(63)],
                     }
                 }
             if command == "inventory_click":
+                assert payload["sync_id"] == 4
                 clicks.append(payload["slot"])
             return {}
 
     client = SimpleNamespace(transport=Transport())
-    monkeypatch.setattr(base, "goto", lambda *_args, **_kwargs: True)
-    monkeypatch.setattr(base, "open_chest", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(base, "goto", lambda *_args, **_kwargs: pytest.fail("unguarded movement"))
+    monkeypatch.setattr(container_reads, "open_verified_container",
+                        lambda *_args, **_kwargs: client.transport.dispatch("get_screen", {}))
     monkeypatch.setattr(base.time, "sleep", lambda _seconds: None)
 
     assert base.loot_nearby_chests(client, radius=16)

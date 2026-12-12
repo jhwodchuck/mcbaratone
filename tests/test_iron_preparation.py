@@ -9,6 +9,8 @@ from baritone_client.automator import iron_preparation as prep
 
 @pytest.fixture
 def setup(monkeypatch):
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
+                        lambda *_a: SimpleNamespace(list_containers=lambda: []))
     observed = SimpleNamespace(free=1, tool=False, deposits=[], withdrawals=[], shed=[], drops=[], thrown=[])
     monkeypatch.setattr("baritone_client.automator.armor_recovery._home", lambda _s: (0, 70, 0))
     monkeypatch.setattr("baritone_client.common.inventory.resolve_storage_location", lambda *_a, **_k: (2, 70, 2))
@@ -33,6 +35,16 @@ def setup(monkeypatch):
     monkeypatch.setattr("baritone_client.automator.spent_gear.bank_spent_gear_at_home",
                         lambda _c, _s, anchor: observed.spent.append(anchor) or 0)
     return observed
+
+
+def test_preparation_skips_reserved_home_and_purged_chests(setup, monkeypatch):
+    rows = [dict(x=2, y=70, z=2, dimension="minecraft:overworld", metadata_json={"player_owned": True})]
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
+                        lambda *_a: SimpleNamespace(list_containers=lambda: rows))
+    monkeypatch.setattr("baritone_client.automator.spoil_purge.purge_home_spoil", lambda *_a: [(3, 70, 2)])
+    setup.tool = True
+    assert "inventory space" in prep.prepare_iron_inventory(object(), object())
+    assert not setup.deposits
 
 
 def test_successful_report_without_space_or_tool_does_not_start_mining(setup):

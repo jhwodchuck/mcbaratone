@@ -1511,7 +1511,6 @@ def deposit_excess_to_chest(
     verified/opened.  The allow-list makes this safe at phase boundaries:
     ores, tools, food, fuel, and future progression materials stay carried.
     """
-    from . import harness_ops
     from .storage_safety import storage_travel_safe
 
     deposit_items = set(deposit_items or EARLY_GAME_EXCESS_ITEMS)
@@ -1541,31 +1540,8 @@ def deposit_excess_to_chest(
         _forget_missing_container(client, (cx, cy, cz), state, block_id=block)
         return -1
 
-    live_state = client.transport.dispatch("get_state", {})
-    position = live_state.get(
-        "block_position", live_state.get("position", {})
-    )
-    distance = (
-        (float(position.get("x", 0)) - cx) ** 2
-        + (float(position.get("y", 0)) - cy) ** 2
-        + (float(position.get("z", 0)) - cz) ** 2
-    ) ** 0.5
-    if distance > 4.5 and not harness_ops.move_near(
-        client, cx, cy, cz, timeout=30.0
-    ):
-        print("STORAGE: could not move within interaction range")
-        return -1
-
-    # Movement/pathing must never be allowed to silently remove the target.
-    block = client.transport.dispatch(
-        "get_block", {"x": cx, "y": cy, "z": cz}
-    ).get("id", "")
-    if not _is_storage_container(block):
-        print("STORAGE: container disappeared during approach")
-        return -1
-
     screen = _open_verified_container(
-        client, (cx, cy, cz), attempts=4, allow_recovery_access=False
+        client, (cx, cy, cz), attempts=1, allow_recovery_access=False
     )
     if screen is None:
         client.transport.dispatch("close_screen", {})
@@ -1806,7 +1782,6 @@ def withdraw_required_from_catalog(
     Returns the number of moved stacks, ``0`` when nothing needs moving, and
     ``-1`` when no known container could be reached and opened.
     """
-    from . import harness_ops
     from .storage_catalog import catalog_for
 
     outstanding = {
@@ -1917,60 +1892,18 @@ def withdraw_required_from_catalog(
                     f"{float(max_travel_distance):.1f}m recovery radius"
                 )
                 continue
-        try:
-            block_id = client.transport.dispatch(
-                "get_block",
-                {"x": position[0], "y": position[1], "z": position[2]},
-            ).get("id", "")
-        except Exception:
-            block_id = ""
-        if block_id == "minecraft:void_air":
-            from .navigation import goto
-
-            print(f"STORAGE: loading cataloged chest chunk at {position}")
-            if not goto(
-                client,
-                *position,
-                timeout=120.0,
-                check_interval=0.5,
-                tolerance=3.0,
-            ):
-                print(f"STORAGE: could not load cataloged container at {position}")
-                remember_unreachable_storage(client, position)
-                continue
-        try:
-            state_resp = client.transport.dispatch("get_state", {})
-            live_position = state_resp.get("block_position") or state_resp.get("position") or {}
-            dist_to_container = (
-                (float(live_position["x"]) - position[0]) ** 2
-                + (float(live_position["y"]) - position[1]) ** 2
-                + (float(live_position["z"]) - position[2]) ** 2
-            ) ** 0.5 if all(axis in live_position for axis in ("x", "y", "z")) else 999.0
-            already_near = dist_to_container <= 4.5
-        except (AttributeError, TypeError, ValueError):
-            already_near = False
-            dist_to_container = 999.0
-
-        if not already_near and dist_to_container > 12.0:
-            from .navigation import goto
-            print(f"STORAGE: bot is {dist_to_container:.1f}m away from cataloged container at {position}; navigating closer first...")
-            goto(client, *position, timeout=60.0, check_interval=1.0, tolerance=3.0)
-
-        if not already_near and not harness_ops.move_near(
-            client, *position, timeout=90.0
-        ):
-            print(f"STORAGE: could not reach cataloged container at {position}")
-            remember_unreachable_storage(client, position)
-            continue
+        # The chest helper owns chunk resolution and guarded final approach.
         moved = withdraw_required_from_chest(
             client,
             position,
-            outstanding,
+            requirements,
             state=state,
             open_attempts=1,
             allow_recovery_access=allow_recovery_access,
         )
         if moved < 0:
+            if getattr(client, "_storage_survival_abort", False):
+                break
             continue
         opened_any = True
         moved_total += moved

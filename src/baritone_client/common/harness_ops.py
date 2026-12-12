@@ -570,24 +570,19 @@ def open_container_slots(client):
 
 def chest_is_full(client, chest_pos, timeout=4.0):
     """Return True/False, or None when the chest could not be inspected."""
-    h = _load()
-    if h is None:
+    from .chest_pairs import complete_screen
+    from .container_reads import open_verified_container
+
+    screen = open_verified_container(client, tuple(chest_pos), attempts=1, allow_recovery_access=False)
+    if screen is None:
         return None
-    if not open_container(client, tuple(chest_pos), timeout=timeout):
+    try:
+        slots = complete_screen(screen)["slots"]
+        return all(item["count"] > 0 for item in slots if item["slot"] < len(slots) - 36)
+    except ValueError:
         return None
-    info = open_container_slots(client)
-    if not info:
+    finally:
         close_container(client)
-        return None
-    slots, chest_slots = info
-    occupied = sum(
-        1
-        for item in slots
-        if 0 <= int(item.get("slot", -1)) < chest_slots
-        and item.get("id") not in (None, "", "minecraft:air")
-    )
-    close_container(client)
-    return occupied >= chest_slots
 
 
 def close_container(client) -> None:

@@ -1820,28 +1820,10 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
 
 
 def open_chest(client, x: int, y: int, z: int) -> bool:
-    """Open a chest at specific coordinates."""
-    # Look at it first
-    client.transport.dispatch("look_at", {"x": x, "y": y, "z": z})
-    time.sleep(0.3)
-    
-    client.transport.dispatch("interact_block", {"x": x, "y": y, "z": z})
-    
-    # Wait for screen to open
-    print(f"  Waiting for chest screen to open...")
-    for i in range(15):
-        state = client.transport.dispatch("get_state", {})
-        screen = state.get("screen", "none")
-        # Accept any screen that's not 'none' as it likely means a container opened
-        # Fabric obfuscates screen names, so we can't rely on specific names
-        if screen != "none":
-            print(f"  Detected screen: {screen}")
-            time.sleep(0.5)  # Wait a bit for screen to be fully ready
-            return True
-        time.sleep(0.2)
-    
-    print(f"  Timed out waiting for chest screen")
-    return False
+    """Open only a verified chest screen after the shared guarded approach."""
+    from .container_reads import open_verified_container
+
+    return open_verified_container(client, (x, y, z), attempts=1, allow_recovery_access=False) is not None
 
 
 def loot_nearby_chests(client, radius: int = 16) -> bool:

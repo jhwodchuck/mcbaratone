@@ -163,30 +163,34 @@ def _withdraw_from_containers(
     recovery: bool,
     house=None,
 ) -> None:
-    """Withdraw from cataloged containers chosen here, walking beside each.
+    """Withdraw from the exact cataloged containers selected here.
 
     The catalog withdrawal keeps only its eight nearest candidates before it
     applies a vertical limit, so deep cave chests could crowd out a usable
-    surface chest entirely. Eligible containers are chosen first, then each
-    is approached and withdrawn from within reach.
+    surface chest entirely. The shared opener owns final approach and reach.
     """
-    from .inventory import count_item, withdraw_required_from_catalog
-    from .navigation import goto
+    from .inventory import count_item, withdraw_required_from_chest
     from .storage_catalog import catalog_for
-    from .tasks import PlayerDeathDetected
+    from .storage_safety import storage_retry_ready
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     if count_item(client, item) >= wanted:
         return
     try:
         rows = catalog_for(client, state).find_item(item)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"HOME RESPAWN: storage catalog unavailable ({exc})")
         return
-    here = _position(client.transport.dispatch("get_state", {})) or tuple(origin)
+    live = client.transport.dispatch("get_state", {})
+    here = _position(live)
+    if here is None or live.get("dimension") != "minecraft:overworld" or live.get("is_dead"):
+        return
     chests = [
         (int(row["x"]), int(row["y"]), int(row["z"]))
         for row in rows
-        if "overworld" in str(row.get("dimension", "overworld"))
+        if row.get("dimension") == live["dimension"]
     ]
     chests = [
         chest
@@ -198,27 +202,23 @@ def _withdraw_from_containers(
     # Containers inside the starter house come first: a built interior gives
     # clean access, while a chest by the farm can sit behind crops.
     chests.sort(key=lambda chest: (_flat(chest, center) > HOUSE_RADIUS, _flat(chest, here)))
-    for chest in chests:
+    for chest in dict.fromkeys(chests):
         if count_item(client, item) >= wanted:
             return
+        if not storage_retry_ready(client, chest):
+            continue
         try:
-            if recovery and _flat(chest, here) <= 16:
-                from . import harness_ops
-
-                harness_ops.move_near(client, *chest, timeout=30.0)
-            else:
-                goto(client, *chest, timeout=180, tolerance=3.5, radius=3)
-            withdraw_required_from_catalog(
-                client,
-                {item: wanted},
-                state=state,
-                max_travel_distance=6.0,
-                allow_recovery_access=recovery,
+            withdraw_required_from_chest(
+                client, chest, {item: wanted}, state=state,
+                open_attempts=1, allow_recovery_access=recovery,
             )
-        except PlayerDeathDetected:
+            if getattr(client, "_storage_survival_abort", False):
+                return
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception as exc:
-            print(f"HOME RESPAWN: container at {chest} failed ({exc}); trying the next")
+            print(f"HOME RESPAWN: container at {chest} failed ({exc})")
+            return  # A click may have landed. Reconcile before another withdrawal.
 
 
 #: Public name for other recovery steps (armour) that fetch from home storage.
@@ -226,12 +226,7 @@ withdraw_from_home_containers = _withdraw_from_containers
 
 
 def _withdraw_from_home(client: Any, state: Any, anchor, item: str, wanted: int) -> None:
-    """Home containers, reachable even while survival is critical.
-
-    Storage refuses to travel to a container outside the survival margin, and
-    a wounded player is exactly who needs the respawn point. It may still
-    open a container within reach, so step beside each home container first.
-    """
+    """Critical recovery may access an adjacent chest but never start travel."""
     _withdraw_from_containers(
         client, state, item, wanted,
         origin=anchor, radius=HOME_STORAGE_RADIUS, max_vertical=None, recovery=True,

@@ -34,7 +34,9 @@ def home(monkeypatch):
             blocks[(x, y, z)] = item
         return True
     monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", place)
-    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", lambda *_a: SimpleNamespace(register_container=lambda *_a, **_k: actions.append(("catalog",))))
+    observed.rows = []
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", lambda *_a: SimpleNamespace(
+        register_container=lambda *_a, **_k: actions.append(("catalog",)), list_containers=lambda: observed.rows))
     def deposit(*_a, **kwargs):
         actions.append(("deposit", kwargs))
         if observed.bank:
@@ -125,6 +127,32 @@ def test_existing_overflow_is_reused_without_new_gather_or_build(home):
     home[3][(5, 71, 1)] = "minecraft:chest"
     assert bank(home)
     assert [a[0] for a in home[5]] == ["deposit"]
+
+
+@pytest.mark.parametrize("guard", [{"metadata_json": {"player_owned": True}}, {"purpose": "quartermaster:food"}])
+def test_reserved_overflow_is_never_a_deposit_target(home, guard):
+    home[3][(5, 71, 1)] = "minecraft:chest"
+    home[6].rows = [dict(x=5, y=71, z=1, dimension="minecraft:overworld", **guard)]
+    assert not bank(home)
+    assert not home[5] and not home[6].spent
+
+
+@pytest.mark.parametrize("blocked", ["protected", "neighbor", "uncertain"])
+def test_expansion_can_skip_reserved_spots_but_requires_proof_on_other_chests(home, monkeypatch, blocked):
+    home[6].rows = [dict(x=5, y=71, z=2, dimension="minecraft:overworld", metadata_json={"player_owned": True})]
+    home[3].update({(5, 71, 2): "minecraft:chest", (5, 70, 5): "minecraft:cobblestone",
+                    (6, 71, 5): "minecraft:oak_planks"})
+    if blocked == "protected":
+        home[3][(5, 71, 1)] = "minecraft:chest"
+    if blocked == "uncertain":
+        home[3][(1, 71, 1)] = "minecraft:chest"
+        monkeypatch.setattr("baritone_client.common.inventory.deposit_excess_to_chest", lambda *_a, **_k: -1)
+        assert not bank(home)
+        assert not home[5] and not home[6].spent
+        return
+    assert bank(home)
+    assert [a for a in home[5] if a[0] == "place"] == [("place", (5, 71, 5))]
+    assert [a[0] for a in home[5]].count("deposit") == 1
 
 
 def test_spent_tools_banked_at_an_existing_chest_make_room_without_expansion(home, monkeypatch):
@@ -276,6 +304,7 @@ def test_rejected_overflow_never_justifies_capacity_growth(home, monkeypatch):
     monkeypatch.setattr("baritone_client.common.inventory.deposit_excess_to_chest", lambda *_a, **_k: -1)
     monkeypatch.setattr(storage, "_full", lambda *_a: pytest.fail("rejected chest is not a full chest"))
     assert not bank(home)
+    assert home[6].spent == []
     assert home[5] == []
 
 
@@ -293,11 +322,14 @@ def test_fullness_requires_complete_fresh_container_evidence(home, monkeypatch, 
     elif case == "total": screen["total_slots"] = 63.0
     elif case == "envelope": screen = {"status": "error", "data": screen}
     closed = []
-    monkeypatch.setattr("baritone_client.common.harness_ops.open_container", lambda *_a, **_k: True)
+    def verified(_client, _position, **kwargs):
+        assert kwargs == {"attempts": 1, "allow_recovery_access": False}
+        return screen
+    monkeypatch.setattr("baritone_client.common.container_reads.open_verified_container", verified)
     monkeypatch.setattr("baritone_client.common.harness_ops.close_container", lambda *_a: closed.append(True))
-    home[0].transport.dispatch = lambda *_a: screen
+    home[0].transport.dispatch = lambda *_a: pytest.fail("unexpected second screen read")
     assert storage._full(home[0], (5, 71, 1)) is (case == "full")
-    assert closed == [True]
+    assert closed == ([] if screen is None else [True])
 
 
 def test_failed_home_observation_refuses_all_work(home):

@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .. import observability
-from . import armor_upkeep, food_opportunity, iron_stockpile
+from . import food_opportunity, iron_stockpile
 from .end_readiness import FleetRole, prepared_food_reserve
 from .local_opportunity import LocalOpportunity, OpportunityKind, local_work_blockers, survival_work_allowed
 from .state_manager import Phase
@@ -23,16 +23,10 @@ def _timestamp(value):
         return None
 
 
-def _job(offer):
-    if offer.kind is OpportunityKind.ARMOR_UPKEEP and offer.reason == armor_upkeep.GOLD_TRIP_REASON:
-        return "gold_trip"
-    return offer.kind.value
-
-
 def _local_ranking(offers, chosen):
     ordered = sorted(offers or [chosen], key=lambda offer: -offer.score)
     return [
-        dict(job=_job(offer), kind=offer.kind.value, score=offer.score, role=offer.assigned_role,
+        dict(job=offer.kind.value, kind=offer.kind.value, score=offer.score, role=offer.assigned_role,
              reason=offer.reason[:180], result="selected" if offer is chosen else
              "tie_later_offer" if offer.score == chosen.score else "lower_score")
         for offer in ordered[:5]
@@ -91,34 +85,36 @@ class DecisionTrace:
     def _gates(self, now, local, cooldowns, stock, reserve):
         """Policy limits are separate from scores actually entered in the contest."""
         s = self.signals
-        gold = {"policy_score": armor_upkeep.GOLD_TRIP_SCORE}
+        gold = {"policy_score": iron_stockpile.GOLD_TRIP_SCORE}
+        iron = {"policy_score": iron_stockpile.IRON_REFILL_SCORE}
         food = {"policy_score": food_opportunity.BALANCED_FOOD_SCORE}
-        for name, value in (("gold_next", stock.get("gold_next")), ("next_trip", stock.get("next_trip")),
-                            ("armor_upkeep", cooldowns.get("armor_upkeep"))):
-            if (stamp := _timestamp(value)) is not None and stamp > now:
-                gold[name] = stamp
-        if len(gold) > 1:
-            gold["not_before"] = max(v for k, v in gold.items() if k != "policy_score")
+        offered = {o.kind.value for o in self.offers}
+        for job, gate, names in (("gold_trip", gold, ("gold_next", "gold_retry")),
+                                 ("iron_refill", iron, ("next_trip",))):
+            for name in names:
+                if (stamp := _timestamp(stock.get(name))) is not None and stamp > now:
+                    gate[name] = stamp
+            if job in cooldowns:
+                gate["scheduler_until"] = cooldowns[job]
+            if len(gate) > 1:
+                gate["not_before"] = max(v for k, v in gate.items() if k != "policy_score")
+            if job in offered:
+                gate["reason"] = "offered"
+            elif "not_before" in gate:
+                gate["reason"] = "cooldown"
+            elif not s.observed or not s.entities_observed:
+                gate["reason"] = "signals_unavailable"
+            elif s.health < iron_stockpile.HEALTH_MIN or s.nearby_hostiles > 0:
+                gate["reason"] = "mining_safety_gate"
+            else:
+                gate["reason"] = "not_offered"
         if "food_production" in cooldowns:
             food["not_before"] = cooldowns["food_production"]
-        offered = {_job(o) for o in self.offers}
         if Phase.SPAWN_BOOTSTRAP not in self.completed:
-            food["reason"] = gold["reason"] = "bootstrap_pending"
+            food["reason"] = gold["reason"] = iron["reason"] = "bootstrap_pending"
         elif local and local.kind in (OpportunityKind.FOOD_RECOVERY, OpportunityKind.SELF_DEFENSE):
-            food["reason"] = gold["reason"] = "urgent_work_first"
+            food["reason"] = gold["reason"] = iron["reason"] = "urgent_work_first"
         else:
-            if "gold_trip" in offered:
-                gold["reason"] = "offered"
-            elif "not_before" in gold:
-                gold["reason"] = "cooldown"
-            elif not s.observed:
-                gold["reason"] = "signals_unavailable"
-            elif s.health < iron_stockpile.HEALTH_MIN or s.nearby_hostiles > 0:
-                gold["reason"] = "mining_safety_gate"
-            elif "armor_upkeep" in offered:
-                gold["reason"] = "other_armor_work_offered"
-            else:
-                gold["reason"] = "not_offered"
             if self.role is not FleetRole.BALANCED:
                 food["reason"] = "not_primary_role"
             elif not s.observed:
@@ -136,7 +132,7 @@ class DecisionTrace:
                 food["reason"] = "bootstrap_pending"
             else:
                 food["reason"] = "not_offered"
-        return {"balanced_food": food, "gold_trip": gold}
+        return {"balanced_food": food, "gold_trip": gold, "iron_refill": iron}
 
     def emit(self, *, local=None, objective=None, hold="", focus=""):
         try:
@@ -152,7 +148,7 @@ class DecisionTrace:
             observability.emit_event(
                 "scheduler_decision", evaluated_at=now, fleet_role=self.role.value,
                 decision="local" if local else "hold" if hold else "phase",
-                selected=_job(local) if local else None if hold else objective.phase.name,
+                selected=local.kind.value if local else None if hold else objective.phase.name,
                 held_phase=objective.phase.name if hold and objective else None,
                 hold_reason=hold or None, focus_reason=focus or None, nether_ward_gate=self.ward_gate,
                 candidates=candidates, candidate_count=max(1, len(self.offers)) if local else len(self.phases),

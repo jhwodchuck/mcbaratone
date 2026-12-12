@@ -8,7 +8,7 @@ from typing import Any
 
 def loot_nearby_chests(client: Any, radius: int = 16) -> bool:
     """Loot only container slots and update the durable storage catalog."""
-    from . import base as api
+    from .container_reads import open_verified_container
 
     print(f"Searching for nearby chests (radius {radius})...")
     response = client.transport.dispatch(
@@ -29,6 +29,7 @@ def loot_nearby_chests(client: Any, radius: int = 16) -> bool:
         return False
     print(f"  Found {len(found)} chests. Looting...")
 
+    opened = False
     for container in found:
         location = (
             int(container["x"]),
@@ -36,37 +37,35 @@ def loot_nearby_chests(client: Any, radius: int = 16) -> bool:
             int(container["z"]),
         )
         print(f"  Walking to chest at {location}...")
-        api.goto(client, *location, tolerance=2)
-        if not api.open_chest(client, *location):
+        screen = open_verified_container(client, location, attempts=1, allow_recovery_access=False)
+        if screen is None:
+            if getattr(client, "_storage_survival_abort", False):
+                break
             continue
-        screen = client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        slots = data.get("slots", [])
-        total_slots = int(data.get("total_slots") or len(slots) or 0)
-        container_slots = max(0, total_slots - 36)
-        if container_slots not in (27, 54):
-            print(
-                f"  Unexpected chest screen size {total_slots}; "
-                "skipping loot rather than moving player inventory"
+        try:
+            data = screen.get("data", screen)
+            container_slots = len(data["slots"]) - 36
+            sync_id = data.get("sync_id", screen.get("sync_id"))
+            container_type = str(container.get("id") or "minecraft:chest")
+            _observe_container(
+                client, location, screen, container_type, "discovered_loot"
             )
+            for item in data["slots"]:
+                slot = item["slot"]
+                if slot >= container_slots or not item["count"]:
+                    continue
+                payload = {"slot": slot, "button": 0, "type": "QUICK_MOVE"}
+                if sync_id is not None:
+                    payload["sync_id"] = sync_id
+                client.transport.dispatch("inventory_click", payload)
+                if slot % 9 == 0:
+                    time.sleep(0.1)
+            _record_loot(client, location, container_type, container_slots)
+            opened = True
+        finally:
             client.transport.dispatch("close_screen", {})
-            continue
-
-        container_type = str(container.get("id") or "minecraft:chest")
-        _observe_container(
-            client, location, screen, container_type, "discovered_loot"
-        )
-        for slot in range(container_slots):
-            client.transport.dispatch(
-                "inventory_click",
-                {"slot": slot, "button": 0, "type": "QUICK_MOVE"},
-            )
-            if slot % 9 == 0:
-                time.sleep(0.1)
-        _record_loot(client, location, container_type, container_slots)
-        client.transport.dispatch("close_screen", {})
         time.sleep(0.3)
-    return True
+    return opened
 
 
 def _observe_container(

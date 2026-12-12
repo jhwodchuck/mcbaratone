@@ -130,6 +130,29 @@ def home_chests_with_room(catalog: Any, anchor) -> List[Tuple[int, int, int]]:
     return [position for _, _, position in sorted(found)]
 
 
+def reserved_home_cells(catalog, items=()):
+    """Protect allocated chests and potential joined halves from generic access.
+
+    A neighboring chest may be the same inventory. Without live pair evidence
+    keep that position clear too, including when choosing an expansion spot.
+    """
+    from ..common.storage_organizer import _container_category, _metadata, category_for_item
+
+    reserved = set()
+    for row in catalog.list_containers():
+        if row.get("dimension") not in ("minecraft:overworld", "overworld"):
+            continue
+        category = _container_category(row)
+        if (_metadata(row).get("player_owned") is not True
+                and (not category or (items and all(category_for_item(i) == category for i in items)))):
+            continue
+        x, y, z = (int(row[key]) for key in "xyz")
+        reserved.add((x, y, z))
+        if row.get("container_type") != "minecraft:barrel":
+            reserved.update(((x + 1, y, z), (x - 1, y, z), (x, y, z + 1), (x, y, z - 1)))
+    return reserved
+
+
 def home_deposit_targets(client, catalog, anchor, items):
     """Rank eligible destinations. Never offer unrelated items to a reserved chest."""
     from ..common.chest_pairs import chest_partner
@@ -224,40 +247,83 @@ def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
 
 def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
     """Quick-move spent stacks into one verified chest; return the stacks moved."""
+    from collections import Counter
+
     from ..common import harness_ops
+    from ..common.chest_pairs import complete_screen
+    from ..common.container_reads import open_verified_container
     from ..common.container_transfer import verified_quick_move
+    from ..common.storage_catalog import catalog_for, observe_open_container
+    from ..common.storage_diagnostics import report_transfer
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     worn, spent = _carried_spent(client)
     if not spent:
         return 0  # nothing spent, or no evidence: never open a chest for it
     position = tuple(int(axis) for axis in chest)
-    moved = 0
     try:
-        if not harness_ops.open_container(client, position, timeout=4.0):
+        reserved = reserved_home_cells(catalog_for(client, state), {item for item, _ in spent})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        print(f"IRON PREPARATION: gear storage assignment unavailable ({exc})")
+        return 0
+    if position in reserved:
+        return 0
+    moved = 0
+    opened = open_verified_container(client, position, attempts=1, allow_recovery_access=False)
+    if opened is None:
+        return 0
+    try:
+        try:
+            data = complete_screen(opened)
+        except ValueError:
             return 0
-        opened = harness_ops.open_container_slots(client)
-        if opened is None or opened[1] not in (27, 54):
+        sync_id = data.get("sync_id", opened.get("sync_id"))
+        if type(sync_id) is not int or sync_id <= 0:
             return 0
-        slots, chest_slots = opened
-        player = [s for s in slots if isinstance(s, dict) and type(s.get("slot")) is int and s["slot"] >= chest_slots]
+        chest_slots = len(data["slots"]) - 36
+        player = [s for s in data["slots"] if s["slot"] >= chest_slots]
         # Judge wear from the open screen itself: these are the stacks clicked.
         # A chest screen shows no armour slots, so the worn set comes from the
         # inventory read; opening a chest does not change what is worn.
-        wanted = spent_gear(player, worn)
+        wanted = spent_gear(player, worn) & spent
+        expected = Counter()
         for stack in player:
             count = stack.get("count")
-            if (type(count) is int and count > 0 and (stack.get("id"), stack.get("damage")) in wanted
-                    and verified_quick_move(client, slot=stack["slot"], item_id=stack["id"],
-                                            before_count=count, sync_id=None) == count):
-                moved += 1
-        from ..common.storage_catalog import observe_open_container
+            if (count != 1 or type(stack.get("damage")) is not int
+                    or (stack["id"], stack["damage"]) not in wanted):
+                continue
+            if verified_quick_move(client, slot=stack["slot"], item_id=stack["id"], before_count=count,
+                                   sync_id=sync_id, expected_damage=stack["damage"]) != count:
+                break
+            moved += 1
+            expected[stack["id"], stack["damage"]] += 1
+
+        def gear_counts(screen, stored):
+            return Counter((s["id"], s["damage"]) for s in screen["slots"]
+                           if (s["slot"] < chest_slots) == stored and s["count"] == 1
+                           and type(s.get("damage")) is int and (s["id"], s["damage"]) in wanted)
 
         # Record the chest even when it took nothing: a full chest whose
         # catalog row still shows room would be revisited on every prep.
         labels = {"label": "home_storage", "purpose": "general_storage"} if moved else {}
         try:
-            observe_open_container(client, position, client.transport.dispatch("get_screen", {}),
-                                   state=state, **labels)
+            final = client.transport.dispatch("get_screen", {})
+            report_transfer("deposit", position, opened, final, moved)
+            current = complete_screen(final, chest_slots)
+            final_sync = current.get("sync_id", final.get("sync_id"))
+            if type(final_sync) is not int or final_sync != sync_id:
+                return 0
+            if (gear_counts(current, True) != gear_counts(data, True) + expected
+                    or gear_counts(data, False) != gear_counts(current, False) + expected):
+                return 0
+        except ValueError:
+            return 0
+        try:
+            observe_open_container(client, position, final, state=state, **labels)
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             print(f"IRON PREPARATION: spent-gear catalog update deferred ({exc})")
     finally:

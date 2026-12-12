@@ -204,3 +204,85 @@ def test_open_only_allows_a_stationary_attempt(monkeypatch):
     assert len(calls) == 1
     assert calls[0]["allow_reposition"] is False
     assert calls[0]["attempts"] == 1
+
+
+@pytest.mark.parametrize("sync", [None, 0, -1, True, "3", 3])
+def test_open_requires_verified_positive_screen_identity(monkeypatch, sync):
+    room = Room()
+    room.position = STEP
+    closed = []
+    real = room.transport.dispatch
+
+    def dispatch(route, payload):
+        response = real(route, payload)
+        if route == "get_screen" and sync is not None:
+            response["sync_id"] = sync
+        if route == "close_screen":
+            closed.append(True)
+        return response
+
+    room.transport.dispatch = dispatch
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "open_container", lambda *_a, **_k: True)
+    screen = reads.open_verified_container(room, CHEST, attempts=1, allow_recovery_access=False)
+    assert (screen is not None) == (sync == 3)
+    assert len(closed) == (0 if sync == 3 else 1)
+
+
+@pytest.mark.parametrize("target", ["air", "void_air", "crafting_table"])
+def test_unknown_or_replaced_target_never_opens(monkeypatch, target):
+    room = Room()
+    room.position = STEP
+    room.blocks[CHEST] = target
+    monkeypatch.setattr(harness_ops, "open_container", lambda *_a, **_k: pytest.fail("wrong target"))
+    assert reads.open_verified_container(room, CHEST, attempts=1, allow_recovery_access=False) is None
+    assert not room.interactions
+
+
+def test_native_opener_never_replays_an_uncertain_interaction(monkeypatch):
+    room = Room()
+    room.position = STEP
+    real = room.transport.dispatch
+
+    def dispatch(route, payload):
+        response = real(route, payload)
+        if route == "interact_block":
+            raise RuntimeError("lost reply")
+        return response
+
+    room.transport.dispatch = dispatch
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    monkeypatch.setattr(reads.time, "sleep", lambda _: None)
+    assert reads.open_verified_container(room, CHEST, attempts=4, allow_recovery_access=False) is None
+    assert room.interactions == ["look_at", "interact_block"]
+
+
+@pytest.mark.parametrize("health, moving", [(3, False), (20, True), (20, None)])
+def test_recovery_cannot_start_an_unloaded_chest_trip(monkeypatch, health, moving):
+    from baritone_client.common import inventory
+
+    room = Room()
+    room.health = health
+    room.pathing = moving
+    room.blocks[CHEST] = "void_air"
+    monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
+    monkeypatch.setattr(navigation, "goto", lambda *_a, **_k: pytest.fail("unloaded trip"))
+    assert inventory.withdraw_required_from_chest(
+        room, CHEST, {"minecraft:bread": 2}, allow_recovery_access=True) == -1
+    assert not room.interactions
+
+
+@pytest.mark.parametrize("x, expected", [(3, 10), (160, 59), (600, 60)])
+def test_stand_walk_budget_scales_but_is_bounded(monkeypatch, x, expected):
+    room = Room()
+    room.position = (x, 64, 0)
+    budgets = []
+
+    def walk(client, *position, **kwargs):
+        budgets.append(kwargs["timeout"])
+        client.position = position
+        return True
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    assert reads.approach_container(room, CHEST)
+    assert budgets == [expected]

@@ -53,9 +53,11 @@ def test_false_craft_success_stays_home_and_retries_without_spending_trip(worn, 
     ok, reason, *_ = trips.run_supply_trip(worn, st, now=1000)
     assert not ok and "durable iron-tier pickaxe" in reason
     record = st.custom_data[trips.KEY]
-    assert record["next_trip"] == 1600
+    assert record["gold_retry"] == 1600 and "next_trip" not in record
     assert "gold_next" not in record
     assert not worn.dug
+    worn.raw_iron = worn.ingots = worn.banked = 0
+    assert trips.select_mining_job(worn, st, None, 1001).kind is trips.OpportunityKind.IRON_REFILL
 
 
 def test_failed_snapshot_does_not_authorize_preparation():

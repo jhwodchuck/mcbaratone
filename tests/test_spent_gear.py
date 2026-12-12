@@ -73,6 +73,8 @@ class ChestWorld:
         return 27 + (slot - 9 if slot >= 9 else 27 + slot)
 
     def dispatch(self, route, payload=None):
+        if route == "get_block":
+            return {"id": "minecraft:chest", "state": {"type": "single"}}
         if route == "get_inventory":
             data = {"inventory": list(self.pack.values()), "snapshot_valid": True}
             if self.worn is not None:
@@ -98,6 +100,9 @@ class ChestWorld:
 @pytest.fixture
 def opened(monkeypatch):
     calls = SimpleNamespace(opened=[], closed=0, observed=[])
+    monkeypatch.setattr("baritone_client.common.container_reads.approach_container", lambda *_a, **_k: True)
+    monkeypatch.setattr("baritone_client.common.harness_ops.available", lambda: True)
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", lambda *_: Catalog([]))
     monkeypatch.setattr("baritone_client.common.harness_ops.open_container",
                         lambda _c, position, **_k: calls.opened.append(position) or True)
     monkeypatch.setattr("baritone_client.common.harness_ops.close_container",
@@ -106,6 +111,65 @@ def opened(monkeypatch):
                         lambda _c, position, _screen, **_k: calls.observed.append(position))
     monkeypatch.setattr("baritone_client.common.container_transfer.time.sleep", lambda _s: None)
     return calls
+
+
+@pytest.mark.parametrize("failure", ["refused", "incomplete", "sync", "wear", "replaced"])
+def test_verified_open_and_unchanged_wear_are_required(opened, monkeypatch, failure):
+    world = ChestWorld([tool(0, "bow", 381, 384)], free_chest_slots=27)
+    reads = []
+    def dispatch(route, payload):
+        data = world.dispatch(route, payload)
+        if route == "get_screen":
+            reads.append(1)
+            if failure == "incomplete":
+                data["slots"].pop()
+            if failure == "sync":
+                data["sync_id"] = None
+            if failure == "wear" and len(reads) > 1:
+                data["slots"][world.screen_slot(0)]["damage"] = 0
+            if failure == "replaced" and len(reads) > 1:
+                data["sync_id"] += 1
+        return data
+    world.transport.dispatch = dispatch
+    if failure == "refused":
+        monkeypatch.setattr("baritone_client.common.container_reads.approach_container", lambda *_a, **_k: False)
+    assert sg.bank_spent_gear(world, (2, 70, 3)) == 0
+    assert not world.clicks and len(opened.opened) <= 1
+    if failure != "wear":
+        assert not opened.observed
+
+
+def test_spent_gear_reports_one_verified_transfer(opened, monkeypatch):
+    world = ChestWorld([tool(0, "bow", 381, 384)], free_chest_slots=27)
+    events = []
+    monkeypatch.setattr("baritone_client.common.storage_diagnostics.emit_diagnostic",
+                        lambda event, **data: events.append((event, data)))
+    assert sg.bank_spent_gear(world, (2, 70, 3)) == 1
+    (name, data), = events
+    assert name == "storage_transfer" and data["outcome"] == "confirmed"
+    assert data["items"] == {"minecraft:bow": 1} and data["reported_stacks"] == 1
+
+
+def test_missing_deposit_postcondition_cannot_credit_spent_gear(opened):
+    world = ChestWorld([tool(0, "bow", 381, 384)], free_chest_slots=27)
+
+    def dispatch(route, payload):
+        data = world.dispatch(route, payload)
+        if route == "inventory_click":
+            world.chest.clear()
+        return data
+
+    world.transport.dispatch = dispatch
+    assert sg.bank_spent_gear(world, (2, 70, 3)) == 0
+    assert len(world.clicks) == 1 and not opened.observed and opened.closed == 1
+
+
+@pytest.mark.parametrize("guard", [{"metadata_json": {"player_owned": True}}, {"purpose": "quartermaster:food"}])
+def test_direct_gear_access_preserves_reserved_chests(home, guard):
+    world = ChestWorld([tool(0, "bow", 381, 384)], free_chest_slots=27)
+    home.catalog = Catalog([dict(row(2, 70, 3, 27, 5), **guard)])
+    assert sg.bank_spent_gear(world, (2, 70, 3)) == 0
+    assert not world.clicks and not home.calls.opened
 
 
 def test_the_a1_spent_stacks_go_into_home_chests_and_working_tools_stay(opened):

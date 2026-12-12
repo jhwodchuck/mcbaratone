@@ -17,6 +17,8 @@ from .state_manager import Phase
 
 
 CooldownReady = Callable[[OpportunityKind, float], bool]
+# Give pack relief, an active storehouse, and mining preparations first choice.
+BALANCED_STORAGE_SCORE = 104
 
 
 def select_specialty_opportunity(
@@ -43,13 +45,26 @@ def select_specialty_opportunity(
         if recovery is not None:
             return recovery
     if role is FleetRole.BALANCED:
+        from ..common.food_supply import _base_anchor
         from .local_opportunity import survival_work_allowed
+        from .pack_upkeep import _at_home
 
         if signals.safe_for_local_work or survival_work_allowed(signals):
-            return food_opportunity.select_balanced_food_production_opportunity(
+            food = food_opportunity.select_balanced_food_production_opportunity(
                 signals, state, completed,
                 cooldown_ready(OpportunityKind.FOOD_PRODUCTION, current_time),
             )
+            if food is not None:
+                return food
+        if (signals.safe_for_local_work and Phase.BOOT_SEQUENCE in completed_set
+                and cooldown_ready(OpportunityKind.STORAGE_MAINTENANCE, current_time)):
+            home = _base_anchor(state)
+            if (home is not None and _at_home(signals.position, home)
+                    and quartermaster_work_available(client, state, home=home)):
+                return LocalOpportunity(
+                    OpportunityKind.STORAGE_MAINTENANCE, BALANCED_STORAGE_SCORE,
+                    "home storage needs capacity or category sorting", location=home,
+                )
         return None
     if role in {
         FleetRole.END_RUNNER,

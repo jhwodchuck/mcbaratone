@@ -14,6 +14,8 @@ class OpportunityKind(str, Enum):
     CROP_FARM = "crop_farm"
     WOOD_FARM = "wood_farm"
     IRON_MINE = "iron_mine"
+    IRON_REFILL = "iron_refill"
+    GOLD_TRIP = "gold_trip"
     FOOD_RECOVERY = "food_recovery"
     FOOD_PRODUCTION = "food_production"
     END_SUPPLY = "end_supply"
@@ -53,7 +55,9 @@ def record_opportunity_result(runtime: dict[str, Any], result: Any, now: float) 
         runtime["opportunities"] = opportunities
     prior = opportunities.get(result.opportunity.kind.value, {})
     prior = prior if isinstance(prior, Mapping) else {}
-    delta = max(0, int(result.after) - int(result.before))
+    from .work_progress import verified_opportunity_delta
+
+    delta = verified_opportunity_delta(result)
     opportunities[result.opportunity.kind.value] = {
         "last_attempt": now,
         "success": result.success,

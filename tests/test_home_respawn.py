@@ -89,12 +89,13 @@ def home(monkeypatch):
     far = {}
     trips = []
 
-    def withdraw(_client, requirements, **kwargs):
+    def withdraw(_client, chest, requirements, **kwargs):
+        assert kwargs["open_attempts"] == 1
         calls.append(
             (
                 "withdraw",
                 dict(requirements),
-                kwargs.get("max_travel_distance"),
+                chest,
                 kwargs.get("allow_recovery_access"),
             )
         )
@@ -106,7 +107,7 @@ def home(monkeypatch):
         return 1
 
     monkeypatch.setattr(
-        "baritone_client.common.inventory.withdraw_required_from_catalog", withdraw
+        "baritone_client.common.inventory.withdraw_required_from_chest", withdraw
     )
     from baritone_client.common import harness_ops
 
@@ -188,14 +189,12 @@ def test_bed_is_crafted_from_home_wool_and_string_placed_used_and_recorded(home)
     assert home_respawn.secure_home_respawn(client, state, now=0.0)
 
     withdrawals = [call for call in home.calls if call[0] == "withdraw"]
-    # A wounded player may only open storage within reach: walk beside each
-    # home chest first, then withdraw from there. Distant chests are ignored.
-    assert all(call[2] == 6.0 and call[3] is True for call in withdrawals)
+    assert all(call[2] == (202, 71, -39) and call[3] is True for call in withdrawals)
     # String from the house supply chest covers all three wool, so the chest
     # by the farm is never opened; the distant chest is never considered.
     assert [call[1] for call in withdrawals] == [{"minecraft:string": 12}]
     moves = [call[1] for call in home.calls if call[0] == "move_near"]
-    assert moves[0] == (202, 71, -39)
+    assert (202, 71, -39) not in moves  # The shared opener owns the approach.
     assert (200, 71, -30) not in moves and (600, 70, 30) not in moves
     craft = next(call for call in home.calls if call[0] == "craft")
     assert craft[1] == "minecraft:white_wool" and craft[3] == 3
@@ -345,22 +344,24 @@ def test_wool_tops_up_string_and_a_failing_container_is_skipped(home, monkeypatc
     client = _Client()
     home.world["client"] = client
     home.stock["minecraft:string"] = 4
-    from baritone_client.common import harness_ops
+    from baritone_client.common import inventory
+    original = inventory.withdraw_required_from_chest
+    home.chests["minecraft:string"].insert(0, (202, 71, -38))
+    attempted = []
 
-    moves = []
+    def guarded(client, chest, *args, **kwargs):
+        attempted.append(chest)
+        if chest == (202, 71, -38):
+            return -1
+        return original(client, chest, *args, **kwargs)
 
-    def move(_client, x, y, z, **_k):
-        moves.append((x, y, z))
-        if (x, y, z) == (202, 71, -39) and len(moves) > 1:
-            raise RuntimeError("Observed effect deadline exceeded")
-        return True
-
-    monkeypatch.setattr(harness_ops, "move_near", move)
+    monkeypatch.setattr(inventory, "withdraw_required_from_chest", guarded)
     state = _state()
 
     assert home_respawn.secure_home_respawn(client, state, now=0.0)
     withdrawals = [call[1] for call in home.calls if call[0] == "withdraw"]
     assert withdrawals == [{"minecraft:string": 12}, {"minecraft:white_wool": 3}]
+    assert attempted[:2] == [(202, 71, -38), (202, 71, -39)]
     assert state.custom_data["home_respawn"]["bed"] == [204, 71, -37]
 
 
@@ -376,13 +377,13 @@ def test_string_beyond_home_finishes_a_bed_home_cannot(home):
     withdrawals = [(call[1], call[2], call[3]) for call in home.calls if call[0] == "withdraw"]
     # Home first with recovery access, then a wider trip without it, so the
     # storage layer still refuses while survival is unsafe.
-    assert ({"minecraft:string": 4}, 6.0, False) in withdrawals
+    assert ({"minecraft:string": 4}, (300, 72, 60), False) in withdrawals
     crafts = [call for call in home.calls if call[0] == "craft"]
     assert crafts and crafts[-1][3] == 1
     # The wider trip goes to the surface chest in range; the cave chest
     # (51 blocks down) and the out-of-range chest are never travelled to.
-    assert (300, 72, 60) in home.trips
-    assert (250, 20, -40) not in home.trips and (600, 70, 30) not in home.trips
+    assert not set(home.trips).intersection(home.chests["minecraft:string"])
+    assert not any(pos in {(250, 20, -40), (600, 70, 30)} for _, pos, _ in withdrawals)
     assert state.custom_data["home_respawn"]["bed"] == [204, 71, -37]
 
 
