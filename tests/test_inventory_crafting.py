@@ -716,6 +716,8 @@ def test_withdraw_required_uses_chest_slots_and_leaves_other_storage(monkeypatch
             self.moved = False
 
         def dispatch(self, route, payload):
+            if route == "get_state":
+                return {"block_position": {"x": 2, "y": 65, "z": 1}, "health": 20, "food": 20}
             if route == "get_inventory":
                 return {"inventory": [], "armor": [], "offhand": []}
             if route == "get_block":
@@ -773,6 +775,7 @@ def test_withdraw_reattempts_present_chest_that_failed_to_open(
         DummyTransport(
             {
                 "get_inventory": {"inventory": [], "armor": [], "offhand": []},
+                "get_state": {"block_position": {"x": 2, "y": 65, "z": 1}, "health": 20, "food": 20},
                 "get_block": {"id": "minecraft:chest"},
             }
         )

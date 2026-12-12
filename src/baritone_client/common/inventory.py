@@ -1511,8 +1511,7 @@ def deposit_excess_to_chest(
     ores, tools, food, fuel, and future progression materials stay carried.
     """
     from . import harness_ops
-    from .navigation import goto
-    from .storage_safety import load_storage_chunk, storage_travel_safe
+    from .storage_safety import storage_travel_safe
 
     deposit_items = set(deposit_items or EARLY_GAME_EXCESS_ITEMS)
     keep_items = None if keep_items is None else set(keep_items)
@@ -1564,74 +1563,11 @@ def deposit_excess_to_chest(
         print("STORAGE: container disappeared during approach")
         return -1
 
-    # Stand at a real adjacent floor tile.  Merely being within four blocks is
-    # insufficient when the crafting table/furnace blocks the ray trace from
-    # the opposite side of this compact starter house.
-    for sx, sy, sz in (
-        (cx + 1, cy, cz),
-        (cx + 1, cy, cz + 1),
-        (cx, cy, cz + 1),
-        (cx - 1, cy, cz),
-    ):
-        stand_block = client.transport.dispatch(
-            "get_block", {"x": sx, "y": sy, "z": sz}
-        ).get("id", "")
-        floor_block = client.transport.dispatch(
-            "get_block", {"x": sx, "y": sy - 1, "z": sz}
-        ).get("id", "")
-        if "air" not in stand_block or "air" in floor_block:
-            continue
-        goto(
-            client,
-            sx,
-            sy,
-            sz,
-            timeout=20,
-            check_interval=0.25,
-            tolerance=0.5,
-        )
-        break
-
-    screen = {}
-    opened = False
-    try:
-        if harness_ops.available() and harness_ops.open_container(
-            client, (cx, cy, cz), timeout=4.0
-        ):
-            screen = client.transport.dispatch("get_screen", {})
-            data = screen.get("data", screen)
-            total_slots = int(
-                data.get("total_slots") or len(data.get("slots", []))
-            )
-            opened = total_slots in (63, 90)
-    except Exception as exc:
-        print(f"STORAGE: verified chest opener failed ({exc}); retrying natively")
-
-    if not opened:
-        for _attempt in range(3):
-            client.transport.dispatch(
-                "look_at", {"x": cx + 0.5, "y": cy + 0.5, "z": cz + 0.5}
-            )
-            time.sleep(0.2)
-            client.transport.dispatch(
-                "interact_block", {"x": cx, "y": cy, "z": cz}
-            )
-            for _ in range(20):
-                screen = client.transport.dispatch("get_screen", {})
-                data = screen.get("data", screen)
-                total_slots = int(
-                    data.get("total_slots") or len(data.get("slots", []))
-                )
-                if total_slots in (63, 90):
-                    opened = True
-                    break
-                time.sleep(0.1)
-            if opened:
-                break
-            client.transport.dispatch("close_screen", {})
-    if not opened:
+    screen = _open_verified_container(
+        client, (cx, cy, cz), attempts=4, allow_recovery_access=False
+    )
+    if screen is None:
         client.transport.dispatch("close_screen", {})
-        print("STORAGE: chest screen did not open")
         return -1
 
     data = screen.get("data", screen)
@@ -1761,7 +1697,7 @@ def withdraw_required_from_chest(
         _forget_missing_container(client, (cx, cy, cz), state, block_id=block)
         return -1
     # Only honour the "recently failed" cooldown when the container is actually
-    # gone. A block that is still a real chest must always be re-approached —
+    # gone. A block that is still a real chest must always be re-approached â€”
     # the cooldown was meant to stop re-travelling to a *destroyed* container,
     # but it was also short-circuiting a present-but-hard-to-reach chest and
     # deadlocking the phase forever.

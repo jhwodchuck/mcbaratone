@@ -1,0 +1,139 @@
+"""Offline verification of guarded chest access from a crowded room."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from baritone_client.common import container_reads as reads, harness_ops, navigation
+
+CHEST = (0, 64, 0)
+STEP = (1, 65, 0)
+
+
+class Room:
+    def __init__(self):
+        self.transport = SimpleNamespace(dispatch=self.dispatch)
+        self.position = (3, 64, 0)
+        self.blocks = {CHEST: "chest", (1, 64, 0): "furnace"}
+        self.health = 20
+        self.pathing = False
+        self.moves = []
+        self.interactions = []
+        self.settings = {"allowBreak": "true", "allowParkour": "true", "maxFallHeightNoWater": "3"}
+
+    def dispatch(self, route, payload, **kwargs):
+        if route == "get_state":
+            return {"block_position": dict(zip("xyz", self.position)), "is_pathing": self.pathing,
+                    "health": self.health, "food": 20}
+        if route == "get_block":
+            block = self.blocks.get(tuple(payload[k] for k in "xyz"), "air")
+            return {"id": f"minecraft:{block}"}
+        if route == "settings":
+            key = payload.get("get", payload.get("set"))
+            if "set" in payload:
+                self.settings[key] = payload["value"]
+            return {"key": key, "value": self.settings[key]}
+        if route == "goto":
+            assert self.settings["allowBreak"] == "false"
+            self.position = tuple(payload[k] for k in "xyz")
+            self.moves.append(self.position)
+            return {}
+        if route == "get_screen":
+            return {"slots": [{"slot": i, "id": "minecraft:air", "count": 0} for i in range(63)]}
+        if route in ("interact_block", "look_at", "break_block"):
+            self.interactions.append(route)
+            return {}
+        assert route in ("cancel", "close_screen")
+        return {}
+
+
+@pytest.mark.parametrize("support", ["furnace", "crafting_table", "oak_planks"])
+def test_supervised_elevated_arrival_without_digging(monkeypatch, support):
+    from baritone_client.common import combat
+
+    room = Room()
+    room.blocks[(1, 64, 0)] = support
+    monkeypatch.setattr(combat, "survival_tick", lambda *_: False)
+    monkeypatch.setattr(navigation, "run_navigation_defense", lambda *_: False)
+    assert reads.approach_container(room, CHEST)
+    assert room.moves == [STEP]
+    assert room.settings["allowBreak"] == "true"
+    assert room._protected_surface_work is None
+    assert not room.interactions
+
+
+@pytest.mark.parametrize("bad", ["water", "lava", "powder_snow", "chest", "void_air", "oak_slab", "magma_block"])
+def test_unsafe_support_never_becomes_a_stand(bad):
+    room = Room()
+    room.blocks[(1, 64, 0)] = bad
+    room.blocks[(0, 63, 1)] = bad
+    assert not list(reads._stand_candidates(room, CHEST))
+
+
+@pytest.mark.parametrize("cell", [(1, 65, 0), (1, 66, 0), (0, 65, 0)])
+def test_raised_stand_requires_visible_lid_and_two_clear_cells(cell):
+    room = Room()
+    room.blocks[cell] = "void_air"
+    assert not list(reads._stand_candidates(room, CHEST))
+
+
+def test_clear_flat_stand_precedes_the_workstation(monkeypatch):
+    room = Room()
+    room.blocks[(-1, 63, 0)] = "stone"
+    room.blocks[(0, 63, 1)] = "stone"
+    room.blocks[(0, 65, 1)] = "stone"
+
+    def walk(client, x, y, z, **kwargs):
+        client.position = x, y, z
+        return True
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    assert reads.approach_container(room, CHEST)
+    assert room.position == (-1, 64, 0)
+
+
+@pytest.mark.parametrize("failure", ["survival", "moving", "displaced", "defense", "missing"])
+def test_uncertain_or_unsafe_stop_never_opens(monkeypatch, failure):
+    room = Room()
+    if failure == "missing":
+        room.position = ()
+
+    def walk(client, *target, **kwargs):
+        client.position = target if failure != "displaced" else (3, 64, 0)
+        client.pathing = failure == "moving"
+        if failure == "survival":
+            client.health = 3
+            assert not kwargs["route_guard"](client.dispatch("get_state", {}))
+        return failure != "defense"
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "open_container", lambda *_a, **_k: pytest.fail("unsafe open"))
+    assert reads.open_verified_container(room, CHEST, attempts=1, allow_recovery_access=False) is None
+    assert not room.interactions
+
+
+@pytest.mark.parametrize("reject", ["refusal", "exception"])
+def test_harness_refusal_cannot_fall_through_to_native(monkeypatch, reject):
+    room = Room()
+    room.position = STEP
+
+    def refuse(*args, **kwargs):
+        if reject == "exception":
+            raise RuntimeError("unavailable")
+        return False
+
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "open_container", refuse)
+    assert reads.open_verified_container(room, CHEST, attempts=1, allow_recovery_access=False) is None
+    assert not room.interactions
+
+
+def test_adjacent_recovery_access_never_starts_travel():
+    room = Room()
+    room.health = 3
+    assert not reads.approach_container(room, CHEST)
+    assert reads.approach_container(room, CHEST, allow_recovery_access=True)
+    room.position = (8, 64, 0)
+    assert not reads.approach_container(room, CHEST, allow_recovery_access=True)
+    assert not room.moves

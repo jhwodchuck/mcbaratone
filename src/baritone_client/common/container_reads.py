@@ -21,6 +21,7 @@ The same rule is applied to terrain in ``terraform_verify`` and to portals in
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Optional, Tuple
 
@@ -200,6 +201,125 @@ def clear_occluded_container_face(
                 break
 
 
+_OPEN_AIR = {"minecraft:air", "minecraft:cave_air"}
+_FULL_SUPPORT = {
+    "furnace", "blast_furnace", "smoker", "crafting_table", "stone", "smooth_stone",
+    "cobblestone", "mossy_cobblestone", "stone_bricks", "bricks", "dirt", "grass_block",
+    "coarse_dirt", "andesite", "diorite", "granite", "deepslate", "cobbled_deepslate",
+    "deepslate_bricks", "sandstone", "sand", "gravel", "netherrack", "tuff", "obsidian",
+}
+
+
+def _stand_block(client, x, y, z):
+    from .chest_pairs import _data
+    from ..core.exceptions import CommandError, TransportError
+
+    try:
+        raw = client.transport.dispatch("get_block", {"x": x, "y": y, "z": z})
+        return str(_data(raw).get("id") or "")
+    except (CommandError, TransportError, ValueError):
+        return ""
+
+
+def _safe_stand(client, stand):
+    x, y, z = stand
+    floor = _stand_block(client, x, y - 1, z)
+    if not floor.startswith("minecraft:"):
+        return False
+    kind = floor.split(":", 1)[1]
+    return ((kind in _FULL_SUPPORT or kind.endswith(("_planks", "_log", "_wood", "_concrete")))
+            and _stand_block(client, x, y, z) in _OPEN_AIR
+            and _stand_block(client, x, y + 1, z) in _OPEN_AIR)
+
+
+def _stand_candidates(client, position):
+    x, y, z = position
+    sides = ((x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1))
+    for level in (y, y + 1):
+        # An elevated interaction needs an unobstructed line to the lid.
+        if level > y and _stand_block(client, x, level, z) not in _OPEN_AIR:
+            return
+        for sx, sz in sides:
+            stand = (sx, level, sz)
+            if _safe_stand(client, stand):
+                yield stand
+
+
+def _walk_to_stand(client, stand):
+    from .home_surface import HOME_FLOOR_MARGIN, home_route_floor
+    from .navigation import goto
+    from .storage_safety import storage_travel_must_abort
+
+    def safe(state):
+        if storage_travel_must_abort(state):
+            client._storage_survival_abort = True
+            return False
+        return True
+
+    # Force the supervised route's no-break policy even without a bound home.
+    # A short interaction failure must never trigger underground excavation.
+    prior = getattr(client, "_protected_surface_work", None)
+    egress = getattr(client, "_below_home_egress_after", 0.0)
+    x, y, z = stand
+    prior_guard = home_route_floor(client, x, y, z)
+    floor = y - HOME_FLOOR_MARGIN
+    client._protected_surface_work = (x, max(floor, prior_guard[1]) if prior_guard else floor, z)
+    client._below_home_egress_after = math.inf
+    try:
+        return goto(client, *stand, timeout=10, check_interval=0.25, tolerance=0.5, route_guard=safe)
+    finally:
+        client._protected_surface_work = prior
+        client._below_home_egress_after = egress
+
+
+def approach_container(client, position, *, allow_recovery_access=False) -> bool:
+    """Find a safe adjacent stand without cutting through a compact base."""
+    from .chest_pairs import _data
+    from .navigation import _UnsafeNavigationTelemetry, _verified_navigation_state
+    from .storage_safety import storage_distance, storage_travel_must_abort, storage_travel_safe
+    from ..core.exceptions import CommandError, TransportError
+
+    def read():
+        return _data(client.transport.dispatch("get_state", {}))
+
+    def standing(state):
+        pos = state.get("block_position") or state.get("position")
+        return tuple(math.floor(float(pos[axis])) for axis in "xyz") if pos else None
+
+    try:
+        state = read()
+        if state.get("is_dead") or state.get("is_pathing"):
+            return False
+        here = standing(state)
+        nearby = here is not None and storage_distance(state, position) <= 4.5
+        if not storage_travel_safe(state):
+            return allow_recovery_access and nearby
+        if here is None:
+            return False
+        candidates = list(_stand_candidates(client, position))
+        if here in candidates:
+            return True
+        if not candidates:
+            return nearby
+        candidates.sort(key=lambda stand: (stand[1], math.dist(here, stand)))
+        for stand in candidates[:2]:
+            arrived = _walk_to_stand(client, stand)
+            after = _verified_navigation_state(read())
+            if (after.get("is_pathing") is not False or storage_travel_must_abort(after)
+                    or getattr(client, "_storage_survival_abort", False)
+                    or getattr(client, "_last_navigation_survival_abort", False)):
+                return False
+            if arrived:
+                x, y, z = position
+                return (standing(after) == stand and _safe_stand(client, stand)
+                        and (stand[1] == y or _stand_block(client, x, y + 1, z) in _OPEN_AIR))
+            if getattr(client, "_last_navigation_outcome", None) not in ("stalled", "timeout"):
+                return False
+    except (KeyError, TypeError, ValueError, OverflowError, _UnsafeNavigationTelemetry, CommandError, TransportError):
+        return False
+    return False
+
+
 def open_verified_container(
     client: Any,
     position: Tuple[int, int, int],
@@ -209,40 +329,29 @@ def open_verified_container(
 ) -> Optional[dict]:
     """Approach and open a container, returning only a verified screen."""
     from . import harness_ops
-    from .navigation import goto
+    from .chest_pairs import complete_screen
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     cx, cy, cz = (int(axis) for axis in position)
-    for sx, sy, sz in (
-        (cx + 1, cy, cz), (cx + 1, cy, cz + 1), (cx, cy, cz + 1),
-        (cx - 1, cy, cz), (cx, cy, cz - 1), (cx - 1, cy, cz - 1),
-    ):
-        stand = client.transport.dispatch(
-            "get_block", {"x": sx, "y": sy, "z": sz}
-        ).get("id", "")
-        floor = client.transport.dispatch(
-            "get_block", {"x": sx, "y": sy - 1, "z": sz}
-        ).get("id", "")
-        if "air" not in stand or "air" in floor:
-            continue
-        goto(client, sx, sy, sz, timeout=20, check_interval=0.25, tolerance=0.5)
-        break
+    if not approach_container(client, (cx, cy, cz), allow_recovery_access=allow_recovery_access):
+        return None
 
-    screen: dict = {}
-    try:
-        if harness_ops.available() and harness_ops.open_container(
-            client,
-            (cx, cy, cz),
-            timeout=4.0,
-            attempts=attempts,
-            allow_recovery_access=allow_recovery_access,
-        ):
+    if harness_ops.available():
+        try:
+            if not harness_ops.open_container(
+                client, (cx, cy, cz), timeout=4.0, attempts=attempts,
+                allow_recovery_access=allow_recovery_access,
+            ):
+                return None
             screen = client.transport.dispatch("get_screen", {})
-            data = screen.get("data", screen)
-            total_slots = int(data.get("total_slots") or len(data.get("slots", [])))
-            if total_slots in (63, 90):
-                return screen
-    except Exception as exc:
-        print(f"STORAGE: verified chest opener failed ({exc}); retrying natively")
+            complete_screen(screen)
+            return screen
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception as exc:
+            harness_ops.close_container(client)
+            print(f"STORAGE: verified chest opener failed ({exc})")
+            return None
 
     for _attempt in range(3):
         try:
@@ -262,10 +371,11 @@ def open_verified_container(
                 screen = client.transport.dispatch("get_screen", {})
             except Exception:
                 break
-            data = screen.get("data", screen)
-            total_slots = int(data.get("total_slots") or len(data.get("slots", [])))
-            if total_slots in (63, 90):
-                return screen
-            time.sleep(0.1)
+            try:
+                complete_screen(screen)
+            except ValueError:
+                time.sleep(0.1)
+                continue
+            return screen
         client.transport.dispatch("close_screen", {})
     return None
