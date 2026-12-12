@@ -276,7 +276,7 @@ class CapacityTransport:
         if route == "close_screen":
             self.furnace_open = False
         if route == "get_state":
-            return dict(block_position=dict(x=0, y=64, z=0), health=20, food_level=20)
+            return dict(block_position=dict(x=0, y=64, z=0), health=20, food_level=20, is_pathing=False)
         if route == "inventory_click":
             self.clicks.append(dict(payload))
             if self.error:
