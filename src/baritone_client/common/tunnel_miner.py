@@ -89,6 +89,9 @@ class TripStats:
     reason: str = ""
     #: Non-iron ores dug (gold while the piglin ward is short).
     extra_ores: int = 0
+    #: Verified ore blocks, including incidental digs along the planned path.
+    ores_dug: Dict[str, int] = field(default_factory=dict)
+    retreat_reason: str = ""
 
 
 def _unwrap(value: Any) -> Dict[str, Any]:
@@ -321,6 +324,8 @@ class TunnelMiner:
                 time.sleep(0.3)
                 if self.block(cell) in OPEN_BLOCKS:
                     self.stats.dug += 1
+                    if is_ore(block):
+                        self.stats.ores_dug[block] = self.stats.ores_dug.get(block, 0) + 1
                     self.own.add(cell)  # what we dug is our tunnel, not a cave
                     return
         raise MineAbort(f"could not dig {block}")
@@ -457,16 +462,21 @@ class TunnelMiner:
                                 and broken_step(target, self.block)):
                             raise RouteBroken(reason, index)
                         raise MineAbort(reason)
-                    goto(
-                        self.client, *target,
-                        timeout=min(timeout, max(1, int(return_deadline - time.monotonic())))
-                        if return_deadline is not None else timeout,
-                        check_interval=0.5, tolerance=0.8,
-                        on_defense=on_defense,
-                    )
-                    if on_defense.abort_reason is not None:
-                        raise MineAbort(on_defense.abort_reason)
-                    observed = self.cell()
+                    arrival = None
+                    try:
+                        goto(
+                            self.client, *target,
+                            timeout=min(timeout, max(1, int(return_deadline - time.monotonic())))
+                            if return_deadline is not None else timeout,
+                            check_interval=0.5, tolerance=0.8,
+                            on_defense=on_defense,
+                        )
+                        if on_defense.abort_reason is not None:
+                            raise MineAbort(on_defense.abort_reason)
+                        arrival = self.state()
+                        observed = arrival["cell"]
+                    finally:
+                        on_defense.finish(arrival)
                     if observed == target:
                         arrived = True
                         break
@@ -546,6 +556,7 @@ class TunnelMiner:
             here = self.cell()
             forward = list(reversed(path))
             if here not in forward:
+                self.stats.retreat_reason = "off the recorded tunnel"
                 return False
             index = forward.index(here)
             route = list(reversed(forward[: index + 1]))
@@ -556,8 +567,12 @@ class TunnelMiner:
                 # complete return and each individual hop.
                 deadline = time.monotonic() + route_travel_seconds(route)
                 self._hop(route[1:], timeout=20, returning=True, return_deadline=deadline)
-            return self.cell() == forward[0]
+            if self.cell() != forward[0]:
+                self.stats.retreat_reason = "entrance not reached"
+                return False
+            return True
         except MineAbort as exc:
+            self.stats.retreat_reason = exc.reason
             print(f"TUNNEL MINER: retreat stopped ({exc.reason})")
             return False
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 from math import hypot
 from typing import Any, Iterable, Mapping
 
+from .. import observability
 from ..common.combat import acquire_emergency_food, eat_until_hunger
 from ..common.inventory import get_inventory
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
@@ -20,6 +21,7 @@ REGEN_FOOD = 18
 #: The scheduler's local-work comfort gate on health.
 LOCAL_WORK_HEALTH = 16.0
 BALANCED_PREPARED_FOOD_TARGET = 32
+BALANCED_FOOD_SCORE = 215
 
 
 def balanced_prepared_food_hold_reason(signals: Any) -> str:
@@ -107,7 +109,7 @@ def select_balanced_food_production_opportunity(
         return None
     return LocalOpportunity(
         OpportunityKind.FOOD_PRODUCTION,
-        215,
+        BALANCED_FOOD_SCORE,
         f"prepared food reserve is {prepared}/{BALANCED_PREPARED_FOOD_TARGET}",
         target_item="minecraft:bread",
         assigned_role="balanced",
@@ -206,6 +208,42 @@ def _top_up_carrots(client: Any, state: Any, inventory: Mapping[str, int]) -> bo
     return True
 
 
+def _meal_counts(inventory):
+    """Keep a missing inventory distinct from an observed empty inventory."""
+    if inventory is None:
+        return {"reserve": None, "wheat": None, "carrots": None}
+
+    def count(item):
+        return int(inventory.get(item, 0) or 0)
+
+    return {"reserve": prepared_food_reserve(count), "wheat": count("minecraft:wheat"),
+            "carrots": count(CARROT)}
+
+
+def observe_food_cycle(source, initial, final, *, cycle=None, origin=None):
+    """Summarize only inventory snapshots the task already used for its decision."""
+    try:
+        fields = {"source": source, "reserve_target": BALANCED_PREPARED_FOOD_TARGET}
+        for when, inventory in (("before", initial), ("after", final)):
+            fields.update({f"{key}_{when}": value for key, value in _meal_counts(inventory).items()})
+        if source == "crop_farm":
+            for item in ("wheat", "carrots"):
+                fields[f"{item}_harvested"] = (
+                    max(0, fields[f"{item}_after"] - fields[f"{item}_before"])
+                    if final is not None else None
+                )
+        else:
+            default = None if final is None else 0
+            for item in ("wheat_harvested", "other_edible_crops_harvested", "bread_crafted"):
+                fields[item] = getattr(cycle, item, default)
+        print(f"FOOD: {source} reserve={fields['reserve_before']}->{fields['reserve_after']}"
+              f"/{fields['reserve_target']} wheat_harvested={fields['wheat_harvested']}"
+              f" carrots={fields['carrots_before']}->{fields['carrots_after']}")
+        observability.emit_event("food_cycle_observed", origin=origin, **fields)
+    except Exception:
+        pass  # Reporting must never change a completed action's result.
+
+
 def run_balanced_food_production(
     client: Any,
     state: Any,
@@ -227,8 +265,11 @@ def run_balanced_food_production(
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
+        observe_food_cycle("inventory_unavailable", None, None)
         return False, "current inventory unavailable; food production deferred", 0, 0
+    initial = dict(inventory)
     if before >= BALANCED_PREPARED_FOOD_TARGET:
+        observe_food_cycle("already_stocked", initial, initial)
         return False, "expedition food reserve already met", before, before
     available = before
     if _top_up_carrots(client, state, inventory):
@@ -237,8 +278,10 @@ def run_balanced_food_production(
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception:
+            observe_food_cycle("carrot_top_up", initial, None)
             return False, "could not verify prepared food after the carrot top-up", before, before
         if available >= BALANCED_PREPARED_FOOD_TARGET:
+            observe_food_cycle("carrot_top_up", initial, inventory)
             return True, f"topped up carrots from home storage ({before} -> {available})", before, available
     if inventory.get("minecraft:wheat", 0) >= 3:
         try:
@@ -247,11 +290,13 @@ def run_balanced_food_production(
                 personal_food_reserve=BALANCED_PREPARED_FOOD_TARGET,
                 carried_wheat_only=True,
             )
-            _, after = observed_inventory()
+            final, after = observed_inventory()
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception:
+            observe_food_cycle("carried_wheat", initial, None)
             return False, "could not verify prepared food after the carried-wheat attempt", before, before
+        observe_food_cycle("carried_wheat", initial, final, cycle=cycle)
         return after > before, str(cycle.detail), before, after
     livestock = run_livestock_food_cycle(
         client,
@@ -260,12 +305,14 @@ def run_balanced_food_production(
         target=BALANCED_PREPARED_FOOD_TARGET,
     )
     try:
-        _, available = observed_inventory()
+        final, available = observed_inventory()
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
+        observe_food_cycle("livestock", initial, None)
         return False, "could not verify food before farm travel", before, before
     if available >= BALANCED_PREPARED_FOOD_TARGET:
+        observe_food_cycle("livestock", initial, final)
         return True, str(livestock.detail), before, available
     cycle = run_food_cycle(
         client,
@@ -274,11 +321,13 @@ def run_balanced_food_production(
         reserve_mode=True,
     )
     try:
-        _, after = observed_inventory()
+        final, after = observed_inventory()
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
+        observe_food_cycle("food_production", initial, None, cycle=cycle)
         return False, "could not verify prepared food after production", before, before
+    observe_food_cycle("food_production", initial, final, cycle=cycle)
     detail = f"{livestock.detail}; {cycle.detail}"
     return after > before, detail, before, after
 
@@ -451,6 +500,8 @@ def run_scheduled_food_recovery(
 
 __all__ = [
     "BALANCED_PREPARED_FOOD_TARGET",
+    "BALANCED_FOOD_SCORE",
+    "observe_food_cycle",
     "MIN_ROLE_FOOD",
     "balanced_prepared_food_hold_reason",
     "cooldown_ready",

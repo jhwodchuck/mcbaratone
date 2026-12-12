@@ -13,6 +13,8 @@ import time
 from dataclasses import dataclass
 from typing import Any, Mapping
 
+from ..observability import emit_diagnostic
+
 
 _COUNTER_KEYS = {
     "plots",
@@ -202,6 +204,12 @@ def record_productive_attempt(
         ledger["escalation_level"] = min(4, 1 + (streak - 1) // 2)
         record["no_progress_streak"] = kind_streak
 
+    emit_diagnostic(
+        "productive_attempt", kind=kind, role=assigned_role,
+        progressed=progressed, delta=delta, detail=detail,
+        kind_streak=record["no_progress_streak"], streak=ledger["no_progress_streak"],
+        escalation_level=ledger["escalation_level"],
+    )
     return ProductiveAttempt(
         progressed=progressed,
         no_progress_streak=int(ledger.get("no_progress_streak", 0) or 0),

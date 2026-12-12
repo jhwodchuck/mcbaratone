@@ -334,9 +334,18 @@ def open_verified_container(
     from . import harness_ops
     from .chest_pairs import complete_screen
     from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from ..observability import emit_diagnostic
+
+    started = time.monotonic()
+
+    def report(outcome):
+        emit_diagnostic("storage_access", chest=position, outcome=outcome,
+                   recovery_allowed=allow_recovery_access,
+                   duration_ms=round((time.monotonic() - started) * 1000))
 
     cx, cy, cz = (int(axis) for axis in position)
     if not approach_container(client, (cx, cy, cz), allow_recovery_access=allow_recovery_access):
+        report("approach_refused")
         return None
 
     if harness_ops.available():
@@ -345,13 +354,16 @@ def open_verified_container(
                 client, (cx, cy, cz), timeout=4.0, attempts=1,
                 allow_recovery_access=allow_recovery_access, allow_reposition=False,
             ):
+                report("open_refused")
                 return None
             screen = client.transport.dispatch("get_screen", {})
             complete_screen(screen)
+            report("screen_verified")
             return screen
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception as exc:
+            report("open_or_screen_error")
             harness_ops.close_container(client)
             print(f"STORAGE: verified chest opener failed ({exc})")
             return None
@@ -379,6 +391,8 @@ def open_verified_container(
             except ValueError:
                 time.sleep(0.1)
                 continue
+            report("screen_verified")
             return screen
         client.transport.dispatch("close_screen", {})
+    report("screen_not_verified")
     return None

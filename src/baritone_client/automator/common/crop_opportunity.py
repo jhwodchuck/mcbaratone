@@ -75,11 +75,13 @@ def _run_crop_opportunity(
     if location is None or not farm_goto(client, *location, traveler=traveler, timeout=90, tolerance=5.0):
         return False, "crop patch was unreachable", 0, 0
     before_inventory = inventory_reader(client)
+    initial = dict(before_inventory)
     before = sum(int(before_inventory.get(item, 0) or 0) for item in CROP_ITEMS)
     before_plantable = sum(int(before_inventory.get(item, 0) or 0) for item in PLANTABLE_ITEMS)
     client.transport.dispatch("farm", {"range": 8, "x": location[0], "y": location[1], "z": location[2], "replant": True})
     deadline = time.monotonic() + max(1.0, float(timeout))
     after = before
+    current = None
     safe = True
     try:
         while time.monotonic() < deadline:
@@ -102,6 +104,8 @@ def _run_crop_opportunity(
             stopped = True
         except Exception:
             pass
+        from ..food_opportunity import observe_food_cycle
+        observe_food_cycle("crop_farm", initial, current, origin=location)
         if stopped and safe and state is not None:
             from ..food_recovery_state import checkpointed_wheat_farm_origin
             if checkpointed_wheat_farm_origin(state) == tuple(location):

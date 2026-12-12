@@ -6,6 +6,7 @@ import time
 from .armor_swap import swap_armor_in
 from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
+from .storage_diagnostics import report_transfer
 
 logger = logging.getLogger(__name__)
 
@@ -1616,6 +1617,7 @@ def deposit_excess_to_chest(
         from .storage_catalog import catalog_for, observe_open_container
 
         final_screen = client.transport.dispatch("get_screen", {})
+        report_transfer("deposit", (cx, cy, cz), screen, final_screen, deposited)
         observe_open_container(
             client,
             (cx, cy, cz),
@@ -1755,6 +1757,7 @@ def withdraw_required_from_chest(
             from .storage_catalog import catalog_for, observe_open_container
 
             final_screen = client.transport.dispatch("get_screen", {})
+            report_transfer("withdraw", position, screen, final_screen, moved)
             observe_open_container(
                 client,
                 (cx, cy, cz),

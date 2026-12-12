@@ -36,6 +36,7 @@ from .local_opportunity import (
 )
 from .safety_recovery import run_self_defense
 from .objective import Objective
+from .scheduler_diagnostics import DecisionTrace
 from .state_manager import Phase
 from .specialty_scheduler import select_profile_specialty_opportunities, select_specialty_opportunity
 from .work_progress import productive_snapshot, record_productive_attempt
@@ -473,36 +474,37 @@ class AdaptiveScheduler:
                 completed=completed,
                 known_portal=signals.known_portal,
             )
+        trace = DecisionTrace(self.state, role, signals, completed, self._COOLDOWNS)
         opportunity = None
         if allows_local_work(role):
-            opportunity = self.select_local_opportunity(
-                signals,
-                completed,
-                role=role,
-            )
+            opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace)
         if opportunity is not None:
+            trace.emit(local=opportunity)
             return SchedulingDecision(opportunity_result=self.run_local_opportunity(opportunity))
 
         candidates, focus_reason, role_complete = role_focused_candidates(
-            planner.runnable(),
-            planner.objectives,
-            completed,
-            role,
+            planner.runnable(), planner.objectives, completed, role,
         )
-        objective = planner.select(
-            candidates,
-            utility=lambda candidate: self.objective_score(candidate, signals),
-        )
+        def utility(candidate):
+            score = self.objective_score(candidate, signals)
+            trace.phases.append((candidate, score))
+            return score
+
+        objective = planner.select(candidates, utility=utility)
         if objective is not None and role is FleetRole.BALANCED and objective.phase in {Phase.NETHER_AND_BLAZE, Phase.WORLD_UNLOCK}:
-            hold = food_opportunity.balanced_prepared_food_hold_reason(signals) or (
-                objective.phase is Phase.NETHER_AND_BLAZE and nether_ward_hold_reason(self.client, self.state, signals.dimension))
+            hold = food_opportunity.balanced_prepared_food_hold_reason(signals)
+            if not hold and objective.phase is Phase.NETHER_AND_BLAZE:
+                hold = nether_ward_hold_reason(self.client, self.state, signals.dimension)
+                trace.ward_gate = "held" if hold else "no_hold"
             if hold:
+                trace.emit(objective=objective, hold=hold)
                 camp_breaker.clear_holds(self.state)
                 return SchedulingDecision(reasons=(hold,), role_hold=True)
         if objective is None:
             # A hold is a decision to do nothing; say why, and bound repeats.
             hold_reason = local_work_hold_reason(signals)
             reasons = ((focus_reason,) if focus_reason else ()) + (hold_reason,)
+            trace.emit(hold="; ".join(reasons))
             (camp_breaker.note_hold(self.client, self.state, hold_reason) if local_work_blockers(signals) else camp_breaker.clear_holds(self.state))
             return SchedulingDecision(reasons=reasons, role_hold=role_complete)
         camp_breaker.clear_holds(self.state)
@@ -511,11 +513,8 @@ class AdaptiveScheduler:
         reasons = contribution.reasons or ("stable graph fallback",)
         if focus_reason:
             reasons = (focus_reason, *reasons)
-        return SchedulingDecision(
-            objective=objective,
-            score=self.objective_score(objective, signals),
-            reasons=reasons,
-        )
+        trace.emit(objective=objective, focus=focus_reason)
+        return SchedulingDecision(objective=objective, score=self.objective_score(objective, signals), reasons=reasons)
 
     @staticmethod
     def objective_score(objective: Objective, signals: GameSignals) -> float:
@@ -540,12 +539,15 @@ class AdaptiveScheduler:
         *,
         now: Optional[float] = None,
         role: Optional[FleetRole] = None,
+        trace: Optional[DecisionTrace] = None,
     ) -> Optional[LocalOpportunity]:
         """Choose one safe renewable-resource action, if any is useful now."""
         completed_set = set(completed)
         if Phase.SPAWN_BOOTSTRAP not in completed_set:
             return None
         current_time = time.time() if now is None else float(now)
+        if trace is not None:
+            trace.now = current_time
         role = FleetRole.BALANCED if role is None else role
         primary = select_specialty_opportunity(
             client=self.client,
@@ -557,7 +559,7 @@ class AdaptiveScheduler:
             cooldown_ready=self._cooldown_ready,
             allow_recovery=True,
         )
-        specialty_candidates = []
+        specialty_candidates = trace.offers if trace is not None else []
         if primary is not None and primary.kind in (OpportunityKind.SELF_DEFENSE, OpportunityKind.FOOD_RECOVERY):
             return primary
         if primary is not None:
@@ -602,11 +604,7 @@ class AdaptiveScheduler:
         ):
             if upkeep is not None:
                 specialty_candidates.append(upkeep)
-        if specialty_candidates and role is not FleetRole.BALANCED:
-            return max(specialty_candidates, key=lambda candidate: candidate.score)
-        if role is not FleetRole.BALANCED:
-            return None
-        if not signals.safe_for_local_work:  # self-gated safety work still runs
+        if role is not FleetRole.BALANCED or not signals.safe_for_local_work:
             return max(specialty_candidates, key=lambda c: c.score) if specialty_candidates else None
         candidates = specialty_candidates
         pairs = signals.animal_pairs()

@@ -55,6 +55,7 @@ from .inventory import (
     select_item,
 )
 from .piglin_ward import note_gold
+from .tunnel_travel_defense import note_corridor_action, note_corridor_snapshot
 from .tasks import PlayerDeathDetected, TaskResult
 from .navigation import allow_recovery_navigation, goto, goto_xz
 
@@ -1140,20 +1141,17 @@ def scan_for_threats(
 
 
 def _get_combat_snapshot(client, radius: int = 16) -> Optional[Dict]:
-    """Use the atomic bridge observation when available.
-
-    Bridge 1.0.23 and older do not expose this route.  Treat an absent or
-    malformed response as a capability miss and retain the established
-    get_state/get_entities path.
-    """
+    """Use atomic observations, retaining the older bridge fallback on malformed or missing data."""
     try:
         snapshot = client.transport.dispatch(
             "get_combat_snapshot",
             {"radius": radius},
         )
     except Exception as exc:
+        note_corridor_snapshot(client, None, exc)
         logger.debug("Atomic combat snapshot unavailable: %s", exc)
         return None
+    note_corridor_snapshot(client, snapshot)
     if not isinstance(snapshot, dict):
         return None
     if not isinstance(snapshot.get("player"), dict):
@@ -1506,6 +1504,7 @@ def defend_or_flee(
         return False
 
     primary = decision.primary
+    note_corridor_action(client, decision, state)
     print(
         f"DEFENSE: {decision.mode.value} {primary.entity.get('type')} "
         f"at {primary.distance:.1f}m ({decision.reason}; score={primary.score:.1f})"

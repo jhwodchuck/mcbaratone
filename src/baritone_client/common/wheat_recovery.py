@@ -54,7 +54,7 @@ def ripe_plots(client, state, worker, known, limit):
         worker["wheat_cursor"] = (cursor + step + 1) % len(known)
         if not _available(state, worker, plot):
             continue
-        evidence = inspect_plot(client, plot)
+        evidence = inspect_plot(client, plot, check="reserve_scan")
         has_wheat = bool(evidence and evidence.irrigated and "minecraft:wheat" in evidence.crops)
         scan[_key(plot)] = "wheat" if has_wheat else "other"
         if evidence is None:

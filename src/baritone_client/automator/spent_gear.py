@@ -133,6 +133,7 @@ def home_chests_with_room(catalog: Any, anchor) -> List[Tuple[int, int, int]]:
 def home_deposit_targets(client, catalog, anchor, items):
     """Rank eligible destinations. Never offer unrelated items to a reserved chest."""
     from ..common.chest_pairs import chest_partner
+    from ..observability import emit_diagnostic
     from ..common.storage_organizer import _container_category, _metadata, category_for_item
 
     allowed = {}
@@ -143,11 +144,16 @@ def home_deposit_targets(client, catalog, anchor, items):
                 if row.get("dimension") in ("minecraft:overworld", "overworld"):
                     contents.setdefault((row["x"], row["y"], row["z"]), set()).add(item)
     ranked = []
+    skipped = {"player_owned": 0, "category": 0, "paired": 0, "incompatible_pair": 0}
+    evidence = {}
     for pos, row, room in _home_rows(catalog, anchor):
         category = _container_category(row)
         permitted = {item for item in items if not category or category_for_item(item) == category}
         if _metadata(row).get("player_owned") is True:
             permitted.clear()
+            skipped["player_owned"] += 1
+        elif not permitted:
+            skipped["category"] += 1
         allowed[pos] = permitted
         if not permitted:
             continue
@@ -156,20 +162,27 @@ def home_deposit_targets(client, catalog, anchor, items):
         tier = 1 if room is None else 0 if room > 0 else 2
         rank = float(row.get("last_inventory_scan") or 0) if tier == 2 else -(room or 0)
         matching = tier == 0 and bool(permitted.intersection(contents.get(pos, ())))
+        evidence[pos] = {"position": pos, "catalog_free": room,
+                         "category": category, "matching_stock": matching}
         ranked.append((tier, not category, not matching, rank, math.dist(pos, anchor), pos))
 
     targets = []
     seen = set()
     for *_, pos in sorted(ranked)[:2 * MAX_HOME_CHESTS]:
         if pos in seen:
+            skipped["paired"] += 1
             continue
         partner = chest_partner(client, pos)
         seen.update((pos, partner))
         permitted = allowed[pos] & allowed.get(partner, allowed[pos])
         if permitted:
             targets.append((pos, permitted))
+        else:
+            skipped["incompatible_pair"] += 1
         if len(targets) >= MAX_HOME_CHESTS:
             break
+    emit_diagnostic("storage_plan", direction="deposit", candidates=len(ranked),
+               skipped=skipped, ranked_targets=[evidence[pos] for pos, _ in targets])
     return targets
 
 

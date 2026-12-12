@@ -23,6 +23,7 @@ carry the stockpile.
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass, field
 from typing import Any, List, Optional, Tuple
 
 IRON_INGOT = "minecraft:iron_ingot"
@@ -427,8 +428,53 @@ def _schedule(rec: dict, now: float, ok: bool) -> None:
     rec["next_trip"] = now + FAIL_BACKOFF[min(streak - 1, len(FAIL_BACKOFF) - 1)]
 
 
+@dataclass
+class _TripObservation:
+    """One terminal event, including attempts refused before a miner exists."""
+
+    started_at: float = field(default_factory=time.time)
+    started_ns: int = field(default_factory=time.monotonic_ns)
+    kind: Optional[str] = None
+    stats: Any = None
+    mine_stop: str = ""
+    returned: Optional[bool] = None
+
+    @staticmethod
+    def _reason(message: str) -> str:
+        # Bridge and settings errors may append an untrusted exception message.
+        return message.partition(": ")[0][:200]
+
+    def emit(self, success: bool, stop_reason: str, *, interrupted: bool = False) -> None:
+        try:
+            from .. import observability
+
+            ores = dict(self.stats.ores_dug) if self.stats else {}
+            if not interrupted and self.returned is False and stop_reason != "died":
+                stop_reason = self.stats.retreat_reason or "return route not verified"
+            observability.emit_event(
+                "mining_trip", started_at=self.started_at, ended_at=time.time(),
+                duration_ms=round((time.monotonic_ns() - self.started_ns) / 1_000_000, 3),
+                kind=self.kind, success=success, moves=self.stats.moves if self.stats else 0,
+                ores_dug=sum(ores.values()), ores_by_block=ores, stop_reason=self._reason(stop_reason),
+                mining_stop_reason=self._reason(self.mine_stop) or None, returned=self.returned,
+            )
+        except Exception:
+            pass  # Diagnostics must never mask a survival exception or change a result.
+
+
 def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
     """One bounded trip. Returns the scheduler's (success, detail, before, after)."""
+    trip = _TripObservation()
+    try:
+        result = _run_supply_trip(client, state, trip, now=now)
+    except BaseException as exc:
+        trip.emit(False, type(exc).__name__, interrupted=True)
+        raise
+    trip.emit(result[0], trip.mine_stop or result[1])
+    return result
+
+
+def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Optional[float]):
     from ..common.navigation import goto
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..common.tunnel_miner import MineAbort, TunnelMiner, route_travel_seconds
@@ -440,6 +486,7 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
     rec = _record(state)
     rec["last_attempt"] = current
     before = iron_stock(client, state)
+    trip.kind = "gold" if before >= LOW_STOCK else "iron"
     anchor = _home(state)
 
     def done(ok: bool, detail: str, *, retry_after: Optional[float] = None):
@@ -519,6 +566,7 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
         # and only with an iron-tier pickaxe: stone gets nothing from it.
         extra_ores=GOLD_ORES if has_iron_tier_pickaxe(client) and gold_wanted(client, state) else frozenset(),
     )
+    trip.stats = miner.stats
     raw_start = _count(client, RAW_IRON)
     # A gold trip mines a full trip's iron as it searches; a refill stops at
     # the target.
@@ -538,7 +586,9 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None) -> 
         raise
     finally:
         rec["spine"] = [list(c) for c in loop_erase(miner.trail)][-400:]
+    trip.mine_stop = reason or "done"
     returned = reason != "died" and miner.retreat()
+    trip.returned = returned
     mined = max(0, _count(client, RAW_IRON) - raw_start)
     if mined:
         rec["dry_trips"] = 0

@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import platform
+import subprocess
 import threading
 import time
 import uuid
@@ -115,6 +116,14 @@ def emit_event(event: str, **fields: Any) -> None:
         pass
 
 
+def emit_diagnostic(event: str, **fields: Any) -> None:
+    """Keep an unavailable or substituted event sink out of gameplay decisions."""
+    try:
+        emit_event(event, **fields)
+    except Exception:
+        pass
+
+
 def _artifact_hashes(output_dir: Path) -> Dict[str, str]:
     hashes: Dict[str, str] = {}
     mods_dir = output_dir.parent / "game" / "mods"
@@ -130,12 +139,31 @@ def _artifact_hashes(output_dir: Path) -> Dict[str, str]:
     return hashes
 
 
+def _source_revision() -> Optional[str]:
+    """Read this checkout's commit once at startup, never the run directory's."""
+    root = Path(__file__).resolve().parents[2]
+    if not (root / ".git").exists():
+        return None
+    try:
+        revision = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            stderr=subprocess.DEVNULL, timeout=2, text=True,
+            env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+        ).strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    if len(revision) in (40, 64) and all(c in "0123456789abcdef" for c in revision):
+        return revision
+    return None
+
+
 def configure_event_journal(output_dir: str | Path) -> None:
     """Point the journal at a run directory and record runtime identity."""
     global _OUTPUT_DIR
     _OUTPUT_DIR = Path(output_dir).resolve()
-    emit_event(
+    emit_diagnostic(
         "session_start",
+        source_revision=_source_revision(),
         run_dir=str(_OUTPUT_DIR),
         python=platform.python_version(),
         platform=platform.platform(),

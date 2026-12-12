@@ -267,10 +267,6 @@ def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None):
     if not farming.goto(client, x, y + 1, z, timeout=120, tolerance=4, radius=2):
         return False
     if not verified_crop_plot_plane(client, (x, y, z), ripe_crop=ripe_crop):
-        print(
-            "  Refusing native farm harvest: plot plane is unverified at "
-            f"{(x, y, z)}."
-        )
         return False
     original_wheat = _capture_mature_wheat(client, x, y, z)
     target = "minecraft:carrot" if ripe_crop == "minecraft:carrots" else _WHEAT

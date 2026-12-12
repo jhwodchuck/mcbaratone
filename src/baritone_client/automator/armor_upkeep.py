@@ -46,6 +46,8 @@ TARGET_ARMOR_PIECES = 4
 #: still flees and eats first -- but deliberately far below the comfort gate's
 #: 16, because a bot under fire is exactly the one that needs armour.
 ARMOR_MIN_HEALTH = 8.0
+GOLD_TRIP_SCORE = 175
+GOLD_TRIP_REASON = "no golden armour for piglins; an iron-pickaxe mining trip can dig gold ore"
 
 #: The only biomes that generate powder snow, so the only ones that can freeze
 #: a player to death.
@@ -354,8 +356,7 @@ def select_armor_opportunity(
             )
         # Below an iron refill, and far below food (215).
         return LocalOpportunity(
-            OpportunityKind.ARMOR_UPKEEP, 175,
-            "no golden armour for piglins; an iron-pickaxe mining trip can dig gold ore",
+            OpportunityKind.ARMOR_UPKEEP, GOLD_TRIP_SCORE, GOLD_TRIP_REASON,
         )
     # Freezing outranks the iron plan and ignores the "already dressed" exit:
     # a 4/4 iron set is no protection at all against powder snow, so a fully
