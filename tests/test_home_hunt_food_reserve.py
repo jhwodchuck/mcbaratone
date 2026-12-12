@@ -17,6 +17,9 @@ from baritone_client.common import home_respawn
      ({"minecraft:bread": -1, "minecraft:cooked_beef": 9}, False),
      ({"minecraft:bread": "8"}, False),
      ({"minecraft:bread": True, "minecraft:cooked_beef": 7}, False),
+     ({"minecraft:carrot": 14}, True),  # 14 carrots restore 42 hunger: 8 bread
+     ({"minecraft:carrot": 13}, False),
+     ({"minecraft:carrot": "64", "minecraft:bread": 8}, False),
      (None, False)],
 )
 def test_sheep_expedition_requires_observed_prepared_reserve(monkeypatch, inventory, allowed):

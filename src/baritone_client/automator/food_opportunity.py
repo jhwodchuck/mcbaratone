@@ -8,7 +8,7 @@ from typing import Any, Iterable, Mapping
 from ..common.combat import acquire_emergency_food, eat_until_hunger
 from ..common.inventory import get_inventory
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
-from .end_readiness import PREPARED_FOOD_ITEMS
+from .end_readiness import CARROT, prepared_food_reserve
 from .local_opportunity import LocalOpportunity, OpportunityKind
 from .food_recovery_state import _durable_food_search_anchor, recover_food_from_known_sources
 from .phases.iron_age_food import FOOD_ANIMALS
@@ -33,7 +33,7 @@ def balanced_prepared_food_hold_reason(signals: Any) -> str:
     """
     if not getattr(signals, "observed", False):
         return ""
-    prepared = sum(signals.count(item) for item in PREPARED_FOOD_ITEMS)
+    prepared = prepared_food_reserve(signals.count)
     if prepared >= BALANCED_PREPARED_FOOD_TARGET:
         return ""
     return (
@@ -102,7 +102,7 @@ def select_balanced_food_production_opportunity(
     expedition_ready = any(getattr(phase, "name", "") == "FOOD_AND_IRON" for phase in completed)
     if not expedition_ready and "prepared_food_32" not in blocker:
         return None
-    prepared = sum(signals.count(item) for item in PREPARED_FOOD_ITEMS)
+    prepared = prepared_food_reserve(signals.count)
     if prepared >= BALANCED_PREPARED_FOOD_TARGET:
         return None
     return LocalOpportunity(
@@ -189,6 +189,32 @@ def run_village_food_production(
     return bool(cycle.success), str(cycle.detail), before, after
 
 
+def _top_up_carrots(client: Any, state: Any, inventory: Mapping[str, int]) -> bool:
+    """Carry carrots to their carry limit from home storage; True if any moved.
+
+    Home grows carrots when it grows nothing else, and they sit banked while
+    the reserve waits on wheat and livestock that are not there.
+    """
+    from ..common.home_respawn import withdraw_from_home_containers
+    from .armor_recovery import _home
+    from .pack_upkeep import CARRY_LIMITS, home_stock
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    carried = int(inventory.get(CARROT, 0) or 0)
+    limit = CARRY_LIMITS[CARROT]
+    anchor = _home(state)
+    if carried >= limit or anchor is None or home_stock(client, state, anchor, CARROT) <= 0:
+        return False
+    withdraw_from_home_containers(client, state, CARROT, limit, origin=anchor,
+                                  radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True)
+    try:
+        return int(get_inventory(client).get(CARROT, 0) or 0) > carried
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False
+
+
 def run_balanced_food_production(
     client: Any,
     state: Any,
@@ -203,7 +229,7 @@ def run_balanced_food_production(
 
     def observed_inventory() -> tuple[Mapping[str, int], int]:
         inventory = get_inventory(client)
-        return inventory, sum(inventory.get(item, 0) for item in PREPARED_FOOD_ITEMS)
+        return inventory, prepared_food_reserve(lambda item: inventory.get(item, 0))
 
     try:
         inventory, before = observed_inventory()
@@ -211,6 +237,15 @@ def run_balanced_food_production(
         raise
     except Exception:
         return False, "current inventory unavailable; food production deferred", 0, 0
+    if before < BALANCED_PREPARED_FOOD_TARGET and _top_up_carrots(client, state, inventory):
+        try:
+            inventory, topped = observed_inventory()
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception:
+            return False, "could not verify prepared food after the carrot top-up", before, before
+        if topped >= BALANCED_PREPARED_FOOD_TARGET:
+            return True, f"topped up carrots from home storage ({before} -> {topped})", before, topped
     if inventory.get("minecraft:wheat", 0) >= 3:
         try:
             cycle = run_food_cycle(

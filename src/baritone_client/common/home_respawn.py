@@ -275,17 +275,17 @@ def _hunt_ready(state: Any, live: Mapping[str, Any], now: float) -> bool:
 
 def _hunt_food_ready(client: Any) -> bool:
     """A full hunger bar is not food packed for a bounded expedition."""
-    from ..automator.end_readiness import PREPARED_FOOD_ITEMS
+    from ..automator.end_readiness import CARROT, PREPARED_FOOD_ITEMS, prepared_food_reserve
     from .inventory import get_inventory
 
     try:
         inventory = get_inventory(client)
         if not isinstance(inventory, Mapping):
             return False
-        counts = [inventory.get(item, 0) for item in PREPARED_FOOD_ITEMS]
+        counts = [inventory.get(item, 0) for item in (*PREPARED_FOOD_ITEMS, CARROT)]
         if any(not isinstance(n, int) or isinstance(n, bool) or n < 0 for n in counts):
             return False
-        return sum(counts) >= SHEEP_HUNT_PREPARED_RESERVE
+        return prepared_food_reserve(lambda item: inventory.get(item, 0)) >= SHEEP_HUNT_PREPARED_RESERVE
     except Exception:
         return False
 
