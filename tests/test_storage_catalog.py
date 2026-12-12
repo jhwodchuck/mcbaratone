@@ -1,5 +1,8 @@
 import json
 import sqlite3
+from types import SimpleNamespace
+
+import pytest
 
 from baritone_client.common.storage_catalog import (
     SCHEMA_VERSION,
@@ -116,6 +119,113 @@ def test_worlds_do_not_share_inventory_rows(tmp_path):
 
     assert world_a.find_item("minecraft:emerald")[0]["count"] == 9
     assert world_b.find_item("minecraft:emerald") == []
+
+
+@pytest.mark.parametrize("joined", [True, False])
+def test_double_snapshot_requires_reciprocal_chest_states_and_full_screen(tmp_path, joined):
+    state = _State(tmp_path)
+    position, neighbor = (4, 64, 1), (5, 64, 1)
+    dimension = "minecraft:overworld"
+    item = "minecraft:bread"
+
+    def dispatch(route, payload):
+        if route == "get_state":
+            return {"dimension": dimension}
+        assert route == "get_block"
+        side = "left" if payload["x"] == 4 else ("right" if joined else "single")
+        return {"data": {"id": "minecraft:chest", "state": {"type": side, "facing": "north"}}}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    catalog = catalog_for(client, state)
+    catalog.observe_inventory(neighbor, [_slot(1, item, 7)], dimension=dimension, capacity_slots=54)
+    slots = [_slot(0, item, 4)] + [_slot(i) for i in range(1, 90)]
+    with pytest.raises(ValueError, match="Unsuccessful"):
+        observe_open_container(client, position, {"success": False, "data": {"slots": slots}}, state=state)
+    with pytest.raises(ValueError, match="Incomplete"):
+        observe_open_container(client, position, {"total_slots": 90, "slots": slots[1:]}, state=state)
+    assert catalog.item_count(item) == 7
+    observe_open_container(client, position, {"total_slots": 90, "slots": slots}, state=state)
+    assert catalog.inventory_totals() == {item: 4 if joined else 11}
+    assert sum(r["capacity_slots"] or 0 for r in catalog.list_containers()) == (54 if joined else 108)
+    if joined:
+        # Opening the other half is another view of the same inventory.
+        observe_open_container(client, neighbor, {"slots": slots}, state=state)
+        assert catalog.item_count(item) == 4
+        assert len(catalog.find_item(item)) == 1
+        # A split can later be observed as two independent inventories.
+        observe_open_container(client, position, {"slots": slots[:63]}, state=state)
+        observe_open_container(client, neighbor, {"slots": slots[:63]}, state=state)
+        assert catalog.item_count(item) == 8
+
+
+def test_generic_deposit_and_checkpoint_seed_preserve_warehouse_assignment(tmp_path):
+    position = (4, 64, 1)
+    dimension = "minecraft:overworld"
+    catalog = StorageCatalog(tmp_path / "catalog.sqlite", "test")
+    catalog.register_container(position, dimension=dimension, purpose="quartermaster:food",
+                               metadata={"category": "food", "player_owned": True})
+    catalog.observe_inventory(position, [], dimension=dimension, capacity_slots=27, purpose="general_storage")
+    catalog.register_container(position, dimension=dimension, status="known", purpose="checkpointed_storage")
+    catalog.register_container(position, dimension=dimension, label="storehouse", purpose="general_storage",
+                               metadata={"storehouse": True})
+    row, = catalog.list_containers()
+    assert row["purpose"] == "quartermaster:food"
+    assert json.loads(row["metadata_json"]) == {"category": "food", "player_owned": True, "storehouse": True}
+
+
+@pytest.mark.parametrize("bad", [
+    {"id": "minecraft:air"}, _slot(0, count=1), _slot(0, "minecraft:bread", 0),
+    _slot(0, "minecraft:bread", -2), _slot(0, "minecraft:bread", True), _slot(0, 1, 1),
+])
+def test_incomplete_slots_cannot_replace_catalog(bad):
+    from baritone_client.common.chest_pairs import complete_screen
+
+    with pytest.raises(ValueError, match="Incomplete"):
+        complete_screen({"slots": [dict(bad, slot=0)] + [_slot(i) for i in range(1, 63)]})
+
+
+@pytest.mark.parametrize("response", [{}, {"status": "error", "dimension": "minecraft:overworld"}])
+def test_failed_dimension_never_defaults_to_overworld_for_snapshots(tmp_path, response):
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: response))
+    with pytest.raises(ValueError):
+        observe_open_container(client, (2, 64, 0), {"slots": [_slot(i) for i in range(90)]}, state=_State(tmp_path))
+
+
+def test_failed_partner_read_does_not_confirm_a_pair():
+    from baritone_client.common.chest_pairs import chest_partner
+
+    def dispatch(route, payload):
+        assert route == "get_block"
+        side = "left" if payload["x"] == 4 else "right"
+        return {"error": "unavailable" if side == "right" else None,
+                "id": "minecraft:chest", "state": {"type": side, "facing": "north"}}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert chest_partner(client, (4, 64, 1)) is None
+
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_organizer_never_transfers_between_chest_halves(monkeypatch, tmp_path, readable):
+    from baritone_client.common import storage_organizer as organizer
+
+    def dispatch(route, payload):
+        if route == "get_state":
+            return {"dimension": "minecraft:overworld"}
+        assert route == "get_block"
+        if not readable:
+            return {"status": "error"}
+        side = "left" if payload["x"] == 4 else "right"
+        return {"id": "minecraft:chest", "state": {"type": side, "facing": "north"}}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    catalog = StorageCatalog(tmp_path / "catalog.sqlite", "test")
+    slots = [_slot(i) for i in range(90)]
+    monkeypatch.setattr(organizer, "_open_snapshot", lambda *_: ({"slots": slots}, 54))
+    monkeypatch.setattr(organizer, "get_inventory", lambda *_: {})
+    monkeypatch.setattr(organizer.harness_ops, "close_container", lambda *_: None)
+    job = organizer.StorageJob("minecraft:overworld", "food", "sort", source=(5, 64, 1))
+    with pytest.raises(RuntimeError, match="same inventory"):
+        organizer._transfer_category_batch(client, catalog, job, (4, 64, 1))
 
 
 def test_fleet_bots_share_catalog_without_crossing_worlds(tmp_path):

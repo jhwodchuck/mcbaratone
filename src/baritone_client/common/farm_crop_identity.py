@@ -259,21 +259,22 @@ def _restore_converted_wheat(client, positions):
     return restored
 
 
-def run_wheat_farm_harvest(client, x, y, z, range_):
+def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None):
     """Run the bounded native harvest, then reconcile proven crop substitutions."""
     from . import farming
     from .farm_plot_evidence import verified_crop_plot_plane
 
     if not farming.goto(client, x, y + 1, z, timeout=120, tolerance=4, radius=2):
         return False
-    if not verified_crop_plot_plane(client, (x, y, z)):
+    if not verified_crop_plot_plane(client, (x, y, z), ripe_crop=ripe_crop):
         print(
             "  Refusing native farm harvest: plot plane is unverified at "
             f"{(x, y, z)}."
         )
         return False
     original_wheat = _capture_mature_wheat(client, x, y, z)
-    before = farming.count_item(client, _WHEAT)
+    target = "minecraft:carrot" if ripe_crop == "minecraft:carrots" else _WHEAT
+    before = farming.count_item(client, target)
     try:
         client.transport.dispatch("farm", {"range": range_})
     except Exception as exc:
@@ -291,7 +292,7 @@ def run_wheat_farm_harvest(client, x, y, z, range_):
             if not farming.farm_surface_safe(client):
                 safe = False
                 break
-            if farming.count_item(client, _WHEAT) > before:
+            if farming.count_item(client, target) > before:
                 harvested = True
                 break
     finally:

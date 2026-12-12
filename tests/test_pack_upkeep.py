@@ -190,9 +190,11 @@ def home(monkeypatch):
 
     monkeypatch.setattr(inventory, "get_inventory", lambda _client: dict(world.pack))
     monkeypatch.setattr(inventory, "deposit_excess_to_chest", deposit)
-    monkeypatch.setattr(storage_catalog, "catalog_for", lambda *_a: object())
-    monkeypatch.setattr(spent_gear, "home_chests_with_room",
-                        lambda _catalog, _anchor: [c for c, free in world.room.items() if free])
+    world.rows = [dict(x=x, y=y, z=z, dimension="minecraft:overworld", container_type="minecraft:chest",
+                       capacity_slots=27, occupied_slots=27-free)
+                  for (x, y, z), free in world.room.items()]
+    world.catalog = SimpleNamespace(list_containers=lambda: world.rows)
+    monkeypatch.setattr(storage_catalog, "catalog_for", lambda *_a: world.catalog)
     monkeypatch.setattr(home_respawn, "withdraw_from_home_containers", withdraw)
     return world
 
@@ -209,20 +211,20 @@ def test_a1_replay_banks_the_surplus_down_to_the_limits(home):
 
 
 def test_a_full_first_chest_moves_on_to_the_next(home):
-    home.room[(101, 64, 99)] = 1
+    home.room[(99, 64, 101)] = 1
     success, *_ = pack_upkeep.run_pack_upkeep(None, _state(), now=1000.0)
     assert success and len(home.deposits) == 2
     assert pack_upkeep.over_limit(home.pack) == {}
 
 
 def test_a_rejected_chest_moves_on_to_the_next(home):
-    home.reject.add((101, 64, 99))
+    home.reject.add((99, 64, 101))
     success, *_ = pack_upkeep.run_pack_upkeep(None, _state(), now=1000.0)
-    assert success and [d[0] for d in home.deposits] == [(101, 64, 99), (99, 64, 101)]
+    assert success and [d[0] for d in home.deposits] == [(99, 64, 101), (101, 64, 99)]
 
 
 def test_no_room_at_home_backs_off_for_an_hour(home):
-    home.room = {}
+    home.room = dict.fromkeys(home.room, 0)
     state = _state()
     success, detail, before, after = pack_upkeep.run_pack_upkeep(None, state, now=1000.0)
     assert not success and before == after == 179
@@ -242,3 +244,62 @@ def test_a_low_carrot_pack_is_topped_up_from_home(home):
 def test_no_home_anchor_does_nothing(home):
     success, detail, *_ = pack_upkeep.run_pack_upkeep(None, SimpleNamespace(custom_data={}))
     assert not success and "no home anchor" in detail and home.deposits == []
+
+
+def test_unscanned_chest_is_tried_ahead_of_many_full_rows(home, tmp_path):
+    catalog = home.catalog = storage_catalog.StorageCatalog(tmp_path / "catalog.sqlite", "test")
+    dimension = "minecraft:overworld"
+    full = [{"slot": i, "count": 64, "id": "minecraft:dirt"} for i in range(27)]
+    for x in range(101, 109):
+        catalog.observe_inventory((x, 64, 100), full, dimension=dimension, capacity_slots=27)
+        home.room[(x, 64, 100)] = 0
+    empty = (110, 64, 100)
+    catalog.register_container(empty, dimension=dimension, status="known")
+    home.room[empty] = 27
+
+    success, _, _, after = pack_upkeep.run_pack_upkeep(None, _state(), now=1000)
+    assert success and after == 0
+    assert [d[0] for d in home.deposits] == [empty]
+
+
+def test_stale_full_chests_get_a_bounded_oldest_first_probe(home):
+    home.rows = [dict(home.rows[0], x=i, occupied_slots=27, last_inventory_scan=120-i)
+                 for i in range(101, 108)]
+    home.room = {(i, 64, 99): 0 for i in range(101, 108)}
+    assert not pack_upkeep.run_pack_upkeep(None, _state())[0]
+    assert [d[0][0] for d in home.deposits] == [107, 106, 105]
+    assert len(home.deposits) == spent_gear.MAX_HOME_CHESTS
+    home.room[(106, 64, 99)] = 10
+    assert pack_upkeep.run_pack_upkeep(None, _state())[0]
+    assert not pack_upkeep.over_limit(home.pack)
+
+
+def test_category_chests_take_only_their_own_surplus(home):
+    home.rows[0]["purpose"] = "quartermaster:food"
+    home.rows.append(dict(home.rows[0], x=103, metadata_json='{"player_owned": true}'))
+    home.rows.append(dict(home.rows[0], x=100, purpose="quartermaster:ores"))
+    assert pack_upkeep.run_pack_upkeep(None, _state())[0]
+    assert [(p, items) for p, items, _ in home.deposits] == [
+        ((101, 64, 99), {CARROT}), ((99, 64, 101), {COBBLE}),
+    ]
+
+
+def test_matching_stock_is_preferred_over_an_unrelated_stack(home):
+    home.catalog.find_item = lambda item: [home.rows[0]] if item == CARROT else []
+    home.pack = {CARROT: 128}
+    assert pack_upkeep.run_pack_upkeep(None, _state())[0]
+    assert [d[0] for d in home.deposits] == [(101, 64, 99)]
+
+
+def test_joined_chest_consumes_one_visit_even_if_both_halves_are_registered(home):
+    home.rows = [dict(home.rows[0], x=i) for i in range(101, 104)]
+    home.room = {(101, 64, 99): 0, (102, 64, 99): 0, (103, 64, 99): 10}
+
+    def dispatch(route, payload):
+        assert route == "get_block"
+        side = {101: "left", 102: "right"}.get(payload["x"], "single")
+        return {"id": "minecraft:chest", "state": {"facing": "north", "type": side}}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert pack_upkeep.run_pack_upkeep(client, _state())[0]
+    assert [d[0][0] for d in home.deposits] == [101, 103]

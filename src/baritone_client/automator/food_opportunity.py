@@ -190,11 +190,7 @@ def run_village_food_production(
 
 
 def _top_up_carrots(client: Any, state: Any, inventory: Mapping[str, int]) -> bool:
-    """Carry carrots to their carry limit from home storage; True if any moved.
-
-    Home grows carrots when it grows nothing else, and they sit banked while
-    the reserve waits on wheat and livestock that are not there.
-    """
+    """Return whether a withdrawal was attempted and needs reconciliation."""
     from ..common.home_respawn import withdraw_from_home_containers
     from .armor_recovery import _home
     from .pack_upkeep import CARRY_LIMITS, home_stock
@@ -207,12 +203,7 @@ def _top_up_carrots(client: Any, state: Any, inventory: Mapping[str, int]) -> bo
         return False
     withdraw_from_home_containers(client, state, CARROT, limit, origin=anchor,
                                   radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True)
-    try:
-        return int(get_inventory(client).get(CARROT, 0) or 0) > carried
-    except (PlayerDeathDetected, SurvivalRecoveryRequired):
-        raise
-    except Exception:
-        return False
+    return True
 
 
 def run_balanced_food_production(
@@ -237,15 +228,18 @@ def run_balanced_food_production(
         raise
     except Exception:
         return False, "current inventory unavailable; food production deferred", 0, 0
-    if before < BALANCED_PREPARED_FOOD_TARGET and _top_up_carrots(client, state, inventory):
+    if before >= BALANCED_PREPARED_FOOD_TARGET:
+        return False, "expedition food reserve already met", before, before
+    available = before
+    if _top_up_carrots(client, state, inventory):
         try:
-            inventory, topped = observed_inventory()
+            inventory, available = observed_inventory()
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception:
             return False, "could not verify prepared food after the carrot top-up", before, before
-        if topped >= BALANCED_PREPARED_FOOD_TARGET:
-            return True, f"topped up carrots from home storage ({before} -> {topped})", before, topped
+        if available >= BALANCED_PREPARED_FOOD_TARGET:
+            return True, f"topped up carrots from home storage ({before} -> {available})", before, available
     if inventory.get("minecraft:wheat", 0) >= 3:
         try:
             cycle = run_food_cycle(
@@ -262,13 +256,22 @@ def run_balanced_food_production(
     livestock = run_livestock_food_cycle(
         client,
         state,
-        prepared_now=before,
+        prepared_now=available,
         target=BALANCED_PREPARED_FOOD_TARGET,
     )
+    try:
+        _, available = observed_inventory()
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False, "could not verify food before farm travel", before, before
+    if available >= BALANCED_PREPARED_FOOD_TARGET:
+        return True, str(livestock.detail), before, available
     cycle = run_food_cycle(
         client,
         state,
         personal_food_reserve=BALANCED_PREPARED_FOOD_TARGET,
+        reserve_mode=True,
     )
     try:
         _, after = observed_inventory()

@@ -196,6 +196,7 @@ def goto(
     on_defense: Optional[DefenseCallback] = None,
     defense_check_interval: float = 0.5,
     radius: int = 0,
+    route_guard: Optional[Callable[[dict], bool]] = None,
 ) -> bool:
     """Navigate to exact coordinates under fresh-state safety supervision.
 
@@ -205,7 +206,7 @@ def goto(
     return supervised_goto(
         client, x, y, z, timeout=timeout, check_interval=check_interval,
         tolerance=tolerance, on_tick=on_tick, on_defense=on_defense,
-        defense_check_interval=defense_check_interval, radius=radius,
+        defense_check_interval=defense_check_interval, radius=radius, route_guard=route_guard,
     )
 
 
@@ -227,13 +228,14 @@ def goto_xz(
     tolerance: float = 6.0,
     on_defense: Optional[DefenseCallback] = None,
     defense_check_interval: float = 0.5,
+    route_guard: Optional[Callable[[dict], bool]] = None,
 ) -> bool:
     """Navigate to a horizontal column while Baritone chooses loaded terrain Y."""
     from .navigation_supervision import goto_xz as supervised_goto_xz
     return supervised_goto_xz(
         client, x, z, timeout=timeout, check_interval=check_interval,
         tolerance=tolerance, on_defense=on_defense,
-        defense_check_interval=defense_check_interval,
+        defense_check_interval=defense_check_interval, route_guard=route_guard,
     )
 
 

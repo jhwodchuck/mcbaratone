@@ -248,15 +248,21 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
                 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id, dimension, x, y, z) DO UPDATE SET
                     container_type=excluded.container_type,
-                    label=COALESCE(excluded.label, containers.label),
-                    purpose=COALESCE(excluded.purpose, containers.purpose),
+                    label=CASE WHEN excluded.purpose='general_storage' THEN COALESCE(containers.label, excluded.label)
+                               ELSE COALESCE(excluded.label, containers.label) END,
+                    purpose=CASE WHEN (excluded.status='known' OR excluded.purpose='general_storage')
+                                      AND containers.purpose IS NOT NULL
+                                 THEN containers.purpose ELSE COALESCE(excluded.purpose, containers.purpose) END,
                     last_seen=excluded.last_seen,
                     status=CASE
                         WHEN containers.status='missing' AND excluded.status='known'
                         THEN containers.status
                         ELSE excluded.status
                     END,
-                    metadata_json=excluded.metadata_json
+                    metadata_json=CASE WHEN excluded.status='known' THEN containers.metadata_json
+                                       WHEN excluded.purpose='general_storage'
+                                       THEN json_patch(excluded.metadata_json, containers.metadata_json)
+                                       ELSE excluded.metadata_json END
                 """,
                 (
                     self.world_id,
@@ -284,6 +290,7 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
         label: Optional[str] = None,
         purpose: Optional[str] = None,
         observed_at: Optional[float] = None,
+        verified_partner: Optional[Tuple[int, int, int]] = None,
     ) -> Dict[str, int]:
         """Atomically replace one container's last-known slot snapshot."""
         x, y, z = (int(value) for value in position)
@@ -309,6 +316,19 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
 
         capacity = int(capacity_slots or 0) or None
         with self._connect() as db:
+            if capacity == 54 and verified_partner is not None:
+                # A complete double-chest screen supersedes the other half's
+                # snapshot. Keep both landmarks for future split/rebuild scans.
+                other = (self.world_id, dimension, *verified_partner)
+                db.execute(
+                    """UPDATE containers SET capacity_slots=NULL, occupied_slots=NULL,
+                              total_items=NULL, last_inventory_scan=NULL
+                       WHERE world_id=? AND dimension=? AND x=? AND y=? AND z=?""", other,
+                )
+                db.execute(
+                    """DELETE FROM container_items
+                       WHERE world_id=? AND dimension=? AND x=? AND y=? AND z=?""", other,
+                )
             db.execute(
                 """
                 INSERT INTO containers(
@@ -318,8 +338,10 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
                 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'verified')
                 ON CONFLICT(world_id, dimension, x, y, z) DO UPDATE SET
                     container_type=excluded.container_type,
-                    label=COALESCE(excluded.label, containers.label),
-                    purpose=COALESCE(excluded.purpose, containers.purpose),
+                    label=CASE WHEN excluded.label='home_storage' THEN COALESCE(containers.label, excluded.label)
+                               ELSE COALESCE(excluded.label, containers.label) END,
+                    purpose=CASE WHEN excluded.purpose='general_storage' THEN COALESCE(containers.purpose, excluded.purpose)
+                                 ELSE COALESCE(excluded.purpose, containers.purpose) END,
                     capacity_slots=excluded.capacity_slots,
                     occupied_slots=excluded.occupied_slots,
                     total_items=excluded.total_items,
@@ -705,19 +727,18 @@ def observe_open_container(
     purpose: Optional[str] = None,
 ) -> Dict[str, int]:
     """Persist the container-owned portion of a bridge ``get_screen`` result."""
-    data = screen.get("data", screen)
-    slots = list(data.get("slots", []))
-    total_slots = int(data.get("total_slots") or len(slots))
-    container_slots = max(0, total_slots - 36)
-    if container_slots not in (27, 54):
-        raise ValueError(f"Unsupported container layout: {total_slots} total slots")
-    owned_slots = [item for item in slots if int(item.get("slot", -1)) < container_slots]
+    from .chest_pairs import chest_partner, complete_screen, observed_dimension
+
+    slots = complete_screen(screen)["slots"]
+    container_slots = len(slots) - 36
+    owned_slots = [item for item in slots if item["slot"] < container_slots]
     return catalog_for(client, state).observe_inventory(
         position,
         owned_slots,
-        dimension=_dimension(client),
+        dimension=observed_dimension(client),
         container_type=container_type,
         capacity_slots=container_slots,
+        verified_partner=chest_partner(client, position) if container_slots == 54 else None,
         label=label,
         purpose=purpose,
     )

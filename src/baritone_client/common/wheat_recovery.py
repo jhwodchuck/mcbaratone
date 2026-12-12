@@ -1,0 +1,144 @@
+"""Recover wheat production without treating saved plots as current evidence."""
+
+from math import hypot
+import time
+
+from .farm_maintenance import plot_on_cooldown
+from .farm_plot_evidence import inspect_plot
+from .farm_site_travel import approach_candidate, farm_site_fenced
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+
+_RADIUS = 24
+_RECHECK = 15 * 60
+_SOIL = {"minecraft:grass_block", "minecraft:farmland"}
+
+
+def _key(plot):
+    return ",".join(map(str, plot))
+
+
+def _available(state, worker, plot):
+    if plot_on_cooldown(state, plot) or farm_site_fenced(state, plot):
+        return False
+    return worker.get("wheat_recheck", {}).get(_key(plot), 0) <= time.time()
+
+
+def _hold(worker, plot, seconds=_RECHECK):
+    now = time.time()
+    holds = worker.setdefault("wheat_recheck", {})
+    holds[_key(plot)] = now + seconds
+    worker["wheat_recheck"] = {key: until for key, until in holds.items() if until > now}
+
+
+def reserve_count(inventory):
+    from ..automator.end_readiness import prepared_food_reserve
+
+    return prepared_food_reserve(lambda item: inventory.get(item, 0))
+
+
+def ripe_plots(client, state, worker, known, limit):
+    """Prioritize ripe grain, with at most one carrot trip for a short reserve."""
+    ready = []
+    carrots = []
+    # A cycle can outlast the retry timer. Keep rotation coverage independent
+    # of travel cooldowns. This history can defer a build but cannot authorize
+    # any mutation without a new inspection at the site.
+    previous = worker.get("wheat_scan", {})
+    scan = {_key(p): previous[_key(p)] for p in known if _key(p) in previous}
+    worker["wheat_scan"] = scan
+    cursor = int(worker.get("wheat_cursor", 0))
+    checked = 0
+    for step in range(len(known)):
+        plot = known[(cursor + step) % len(known)]
+        worker["wheat_cursor"] = (cursor + step + 1) % len(known)
+        if not _available(state, worker, plot):
+            continue
+        evidence = inspect_plot(client, plot)
+        has_wheat = bool(evidence and evidence.irrigated and "minecraft:wheat" in evidence.crops)
+        scan[_key(plot)] = "wheat" if has_wheat else "other"
+        if evidence is None:
+            _hold(worker, plot, 60)
+        elif evidence.irrigated and "minecraft:wheat" in evidence.ripe:
+            ready.append(plot)
+        elif evidence.irrigated and "minecraft:carrots" in evidence.ripe:
+            carrots.append(plot)
+            if not has_wheat:
+                _hold(worker, plot, 60)
+        elif evidence.irrigated and not evidence.crops and evidence.empty_soil:
+            scan[_key(plot)] = "bare"
+        elif not has_wheat:
+            _hold(worker, plot)
+        checked += 1
+        if checked >= limit:
+            break
+    return (ready, "minecraft:wheat") if ready else (carrots[:1], "minecraft:carrots")
+
+
+def _local_sites(client, state, worker, anchor, known):
+    """Rank exposed soil hints, independently of the exhausted expansion grid."""
+    try:
+        result = client.transport.dispatch("find_blocks", {
+            "blocks": sorted(_SOIL), "center": dict(zip("xyz", anchor)),
+            "radius": _RADIUS, "limit": 4096,
+        })
+        data = result.get("data", result)
+        if any(part.get("error") or part.get("success") is False
+               or part.get("status") in {"error", "failed", "failure"} for part in (result, data)):
+            return []
+        soil = {tuple(int(row[k]) for k in "xyz") for row in data["found"]
+                if row.get("block") in _SOIL}
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return []
+
+    ax, ay, az = anchor
+    ranked = []
+    for x, y, z in soil:
+        distance = hypot(x - ax, z - az)
+        if not 6 <= distance <= _RADIUS or abs(y - ay) > 6:
+            continue
+        if any(max(abs(x - px), abs(z - pz)) <= 4 for px, _, pz in known):
+            continue
+        area = sum((x + dx, y, z + dz) in soil for dx in range(-2, 3) for dz in range(-2, 3))
+        if area >= 5:
+            ranked.append((-area, distance, (x, y, z)))
+    return [plot for _, _, plot in sorted(ranked) if _available(state, worker, plot)]
+
+
+def establish_wheat(client, state, worker, anchor, known):
+    """Try one build, proving irrigation and a new supported wheat crop."""
+    from . import food_supply as api
+
+    inventory = api.get_inventory(client)
+    if api._count(inventory, api.SEEDS) < 1:
+        return None
+    scan = worker.get("wheat_scan", {})
+    eligible = [p for p in known if _available(state, worker, p)]
+    if any(scan.get(_key(p)) in {None, "wheat"} for p in eligible):
+        return None
+    candidates = [p for p in eligible if scan[_key(p)] == "bare"]
+    candidates.extend(_local_sites(client, state, worker, anchor, known))
+    for plot in candidates[:3]:
+        _hold(worker, plot)
+        evidence = inspect_plot(client, plot)
+        if not evidence or evidence.crops or not evidence.empty_soil:
+            continue
+        if not evidence.irrigated and not (
+            evidence.safe_center and evidence.empty_soil >= 4
+            and api._count(inventory, "minecraft:water_bucket")
+        ):
+            continue
+        if not approach_candidate(client, plot) or not api._survival_ready(client):
+            return None
+        if inspect_plot(client, plot) != evidence:
+            return None
+        api.establish_wheat_farm(client, *plot, size=5, state=state)
+        after = inspect_plot(client, plot)
+        if after and after.irrigated and api.WHEAT in after.crops:
+            worker["wheat_recheck"].pop(_key(plot), None)
+            scan[_key(plot)] = "wheat"
+            return plot
+        return None
+    return None

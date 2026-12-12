@@ -5,12 +5,62 @@ from types import SimpleNamespace
 import pytest
 
 from baritone_client.automator import food_opportunity
+from baritone_client.automator.adaptive_scheduler import AdaptiveScheduler
+from baritone_client.automator.local_opportunity import LocalOpportunity, OpportunityKind
+from baritone_client.automator.work_retry import retry_cooldown
 from baritone_client.common import food_supply, livestock_food
 from baritone_client.common.tasks import PlayerDeathDetected
 
 
 def _no_departure(*_args, **_kwargs):
     pytest.fail("carried grain must be prepared before gathering more food")
+
+
+def test_incidental_harvest_cannot_mask_stalled_reserve(monkeypatch):
+    state = SimpleNamespace(custom_data={"food_worker": {"other_edible_crops_harvested": 0}})
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    job = LocalOpportunity(OpportunityKind.FOOD_PRODUCTION, 215, "reserve", assigned_role="balanced")
+    inventory = {}
+    calls = []
+    monkeypatch.setattr(food_opportunity, "get_inventory", lambda _: dict(inventory))
+    monkeypatch.setattr(livestock_food, "run_livestock_food_cycle",
+                        lambda *_a, **_k: SimpleNamespace(detail="no meat"))
+
+    def cycle(_client, _state, **options):
+        calls.append(options)
+        worker = state.custom_data["food_worker"]
+        worker["other_edible_crops_harvested"] += 12
+        worker["crops_replanted"] = len(calls)
+        if len(calls) == 3:
+            inventory[food_supply.BREAD] = 2
+        return SimpleNamespace(success=True, detail="harvested")
+
+    monkeypatch.setattr(food_supply, "run_food_cycle", cycle)
+    for _ in range(2):
+        assert not scheduler.run_local_opportunity(job).success
+    assert calls == [{"personal_food_reserve": 32, "reserve_mode": True}] * 2
+    ledger = state.custom_data["productive_work"]
+    assert ledger["no_progress_streak"] == 2
+    assert retry_cooldown(state, "food_production", 60) == 120
+    assert scheduler.run_local_opportunity(job).success
+    assert ledger["last_delta"] == {"adaptive_scheduler.food_production.verified_delta_total": 2}
+    assert retry_cooldown(state, "food_production", 60) == 60
+
+
+@pytest.mark.parametrize("initial,cooked", [(32, 0), (31, 1)])
+def test_met_reserve_stops_before_farm_travel(monkeypatch, initial, cooked):
+    inventory = {food_supply.BREAD: initial}
+    monkeypatch.setattr(food_opportunity, "get_inventory", lambda _: dict(inventory))
+    monkeypatch.setattr(food_supply, "run_food_cycle", _no_departure)
+
+    def cook(*_args, **_kwargs):
+        assert cooked
+        inventory["minecraft:cooked_beef"] = cooked
+        return SimpleNamespace(detail="cooked food")
+
+    monkeypatch.setattr(livestock_food, "run_livestock_food_cycle", cook)
+    success, _, before, after = food_opportunity.run_balanced_food_production(object(), object())
+    assert (success, before, after) == (bool(cooked), initial, 32)
 
 
 @pytest.mark.parametrize("bread_delta", [0, 3])

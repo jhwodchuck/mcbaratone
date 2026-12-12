@@ -43,7 +43,7 @@ def _hazard(entry: Any) -> Optional[Hazard]:
         if any(isinstance(v, bool) or not math.isfinite(float(v)) for v in values):
             return None
         return tuple(int(v) for v in values)
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, OverflowError):
         return None
 
 
@@ -76,13 +76,28 @@ def record_drowning(state: Any, position: Any, dimension: str = "minecraft:overw
     return point
 
 
-def bind_drowning_hazards(client: Any, state: Any) -> None:
-    """Install checkpointed hazards on the client, as the home anchor is."""
+def drowning_spots(state: Any, *, repeated_only: bool = False) -> tuple[Hazard, ...]:
+    """Return checkpointed Overworld traps, leaving incomplete records alone."""
     custom = getattr(state, "custom_data", {})
     entries = custom.get(HAZARD_KEY, []) if isinstance(custom, dict) else []
-    client._drowning_hazards = tuple(
-        point for point in (_hazard(entry) for entry in entries or []) if point is not None
-    )
+    if not isinstance(entries, (list, tuple)):
+        return ()
+    spots = []
+    for entry in entries:
+        point = _hazard(entry)
+        if point is None:
+            continue
+        deaths = entry.get("deaths")
+        if repeated_only and (type(deaths) is not int or deaths < 2):
+            continue
+        spots.append(point)
+    return tuple(spots)
+
+
+def bind_drowning_hazards(client: Any, state: Any) -> None:
+    """Install checkpointed hazards on the client, as the home anchor is."""
+    client._drowning_hazards = drowning_spots(state)
+    client._repeated_drowning_spots = drowning_spots(state, repeated_only=True)
 
 
 def fenced_hazard(client: Any, x: float, z: float, radius: float = FENCE_RADIUS) -> Optional[Hazard]:

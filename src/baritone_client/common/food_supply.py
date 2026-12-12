@@ -27,8 +27,10 @@ from .navigation import find_nearby_block, find_water_source
 from .survival_farm import fed_enough_for_home_farm, local_farm_wait_reason
 from .farm_site_travel import (
     approach_candidate as _approach_candidate,
+    farm_site_fenced,
     horizontal_distance as _horizontal_distance,
 )
+from .wheat_recovery import establish_wheat, reserve_count, ripe_plots
 from .food_workstation import craft_bread_at_saved_home
 from .house_door_travel import prepare_house_door_for_departure
 from .food_return import return_after_food_cycle
@@ -347,13 +349,7 @@ def _stock_seeds(client: Any, target: int) -> int:
         return 0
 
 
-#: Once the one-shot reset below has already fired for an anchor, keep
-#: reopening its frontier every this-many further exhausted misses instead
-#: of never again. Live A1: anchor (-413,78,-15) exhausted its single reset
-#: weeks into a run, then returned None on every one of 4000+ later calls
-#: over the following week -- the same transient setup failure (no bucket,
-#: no iron) can recur, and a resource that was scarce once can still be
-#: scarce the next time this exact frontier fills up.
+#: Reopen exhausted expansion sites periodically after temporary shortages.
 EXHAUSTED_FRONTIER_RETRY_STREAK = 20
 
 
@@ -471,11 +467,12 @@ def _establish_candidate(client: Any, state: Any, candidate, size: int):
             if natural is not None and not used_water:
                 surface = natural
     if surface is None:
-        if candidate is None:
+        if candidate is None or farm_site_fenced(state, candidate):
             return None
-        _approach_candidate(client, candidate)
+        if _approach_candidate(client, candidate) is False:
+            return None
         surface = find_farm_surface_near(client, *candidate)
-    if surface is None:
+    if surface is None or farm_site_fenced(state, surface):
         return None
     anchor = _base_anchor(state)
     if anchor is not None and abs(surface[1] - anchor[1]) > 8:
@@ -596,16 +593,21 @@ def _waiting_for_crops(client, state, harvested):
     )
 
 
-def _harvest_known_plots(client, state, worker, known, limit, cursor, farm_range):
+def _harvest_known_plots(client, state, worker, known, limit, cursor, farm_range, reserve_mode=False):
     inspected = (
         [known[(cursor + index) % len(known)] for index in range(min(limit, len(known)))]
         if known else []
     )
+    ripe_crop = None
+    if reserve_mode:
+        inspected, ripe_crop = ripe_plots(client, state, worker, known, limit)
     harvested = other_edible = 0
     unreachable = []
     for plot in (plot for plot in inspected if not plot_on_cooldown(state, plot)):
+        if farm_site_fenced(state, plot):
+            continue
         before = get_inventory(client)
-        harvest_wheat_farm(client, *plot, range_=farm_range)
+        harvest_wheat_farm(client, *plot, range_=farm_range, ripe_crop=ripe_crop)
         after = get_inventory(client)
         harvested += max(0, _count(after, WHEAT) - _count(before, WHEAT))
         other_edible += sum(
@@ -616,7 +618,7 @@ def _harvest_known_plots(client, state, worker, known, limit, cursor, farm_range
         if separation == separation and separation > UNREACHED_PLOT_DISTANCE:
             unreachable.append((plot, separation))
 
-    if known:
+    if known and not reserve_mode:
         worker["plot_cursor"] = (cursor + len(inspected)) % len(known)
     if unreachable and len(unreachable) == len(inspected) and harvested == 0:
         worker["unreachable_plots"] = [list(plot) for plot, _ in unreachable]
@@ -654,6 +656,7 @@ def run_food_cycle(
     personal_food_reserve: int = 8,
     seed_reserve: int = 8,
     carried_wheat_only: bool = False,
+    reserve_mode: bool = False,
 ) -> FoodCycleResult:
     """Prepare carried grain first, then take one bounded farm/expansion pass."""
     worker = _worker(state)
@@ -682,13 +685,15 @@ def run_food_cycle(
     if carried_wheat_only and safe_to_work:
         _flush(state, client)
         return _result(worker, False, "no craftable carried wheat remains")
+    if reserve_mode and reserve_count(get_inventory(client)) >= personal_food_reserve:
+        _flush(state, client)
+        return _result(worker, False, "expedition food reserve already met")
     if not safe_to_work or not prepare_house_door_for_departure(
         client, state, _base_anchor(state)
     ):
         _flush(state, client)
         reason = "survival recovery could not restore food before farm travel" if not safe_to_work else "house door blocked"
         return _result(worker, False, reason)
-    known = _plots(state)
     anchor = _base_anchor(state)
     retired = _retire_distant_plots(state, worker, anchor)
     if retired:
@@ -707,12 +712,10 @@ def run_food_cycle(
         )
     known = _plots(state)
     worker["farm_plots"] = [{"origin": list(plot)} for plot in known]
-    harvested = 0
-    other_edible_harvested = 0
     cursor = int(worker.get("plot_cursor", 0) or 0)
     harvested, other_edible_harvested, unreachable_result = _harvest_known_plots(
         client, state, worker, known, max(1, int(max_plots_per_cycle)), cursor,
-        max(1, int(farm_range)),
+        max(1, int(farm_range)), reserve_mode,
     )
     if unreachable_result is not None:
         return unreachable_result
@@ -726,30 +729,32 @@ def run_food_cycle(
     replanted = 0
     seeds_gathered = 0
     waiting_for_crops = _waiting_for_crops(client, state, harvested)
-    if harvested == 0 and not waiting_for_crops:
+    stocked = reserve_mode and reserve_count(get_inventory(client)) >= personal_food_reserve
+    if harvested == 0 and not waiting_for_crops and not stocked:
         anchor = _anchor(state, known)
         # Stock seeds before irrigation/travel failures can prevent collection.
         seeds_gathered = _stock_seeds(client, seed_reserve)
-        home = _home_first(client, state, worker, anchor, known, seeds_gathered)
+        home = _home_first(client, state, worker, anchor, [] if reserve_mode else known, seeds_gathered)
         if home is not None:
             return home
         if anchor is not None:
-            candidate = _next_plot_candidate(
-                anchor,
-                known,
-                worker,
-                max(8, int(max_plot_distance)),
-                max_candidate_slots,
-            )
-            established = _establish_candidate(
-                client, state, candidate, max(3, int(plot_size) | 1)
-            )
+            if reserve_mode:
+                candidate = None
+                established = establish_wheat(client, state, worker, anchor, known)
+            else:
+                candidate = _next_plot_candidate(
+                    anchor, known, worker, max(8, int(max_plot_distance)), max_candidate_slots,
+                )
+                established = _establish_candidate(
+                    client, state, candidate, max(3, int(plot_size) | 1)
+                )
             if established:
                 # The primitive verifies irrigation and at least one planted tile.
-                known.append(tuple(established))
+                if tuple(established) not in known:
+                    known.append(tuple(established))
                 worker["farm_plots"] = [{"origin": list(plot)} for plot in known]
                 custom = getattr(state, "custom_data", {})
-                if isinstance(custom, dict) and not _position(custom.get("wheat_farm")):
+                if isinstance(custom, dict) and (reserve_mode or not _position(custom.get("wheat_farm"))):
                     custom["wheat_farm"] = {"origin": list(established)}
                 new_plots = 1
                 crop_tiles = 1

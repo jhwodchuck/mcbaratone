@@ -14,7 +14,8 @@ from typing import Optional, Tuple
 
 from .base import robust_place
 from .inventory import count_item, craft, select_item
-from .navigation import find_nearby_block, find_water_source, goto
+from .navigation import find_nearby_block, find_water_source
+from .farm_site_travel import farm_goto as goto
 from .water_bucket_actions import use_water_bucket
 from .home_surface import protect_home_route
 from .farm_maintenance import farm_surface_safe, replant_empty_wheat_tiles
@@ -758,8 +759,10 @@ def relocate_wheat_farm(
 
 
 @protect_home_route(surface_work=True)
-def harvest_wheat_farm(client, x: int, y: int, z: int, range_: int = 8) -> bool:
+def harvest_wheat_farm(
+    client, x: int, y: int, z: int, range_: int = 8, *, ripe_crop=None
+) -> bool:
     """Harvest a wheat patch and preserve its observed crop identity."""
     from .farm_crop_identity import run_wheat_farm_harvest
 
-    return run_wheat_farm_harvest(client, x, y, z, range_)
+    return run_wheat_farm_harvest(client, x, y, z, range_, ripe_crop=ripe_crop)

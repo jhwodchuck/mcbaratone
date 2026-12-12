@@ -116,12 +116,13 @@ def _sleep_until(navigation, seconds: float, deadline: float) -> None:
 def goto(client, x: int, y: int, z: int, timeout: int = 120,
          check_interval: float = 2.0, tolerance: float = 3.0,
          on_tick=None, on_defense=None, defense_check_interval: float = 0.5,
-         radius: int = 0) -> bool:
+         radius: int = 0, route_guard=None) -> bool:
     """Navigate to exact coordinates under fresh-state safety supervision.
 
     ``radius`` > 0 asks Baritone for any stand within that many blocks of the
     target (``GoalNear``) instead of the block itself, for targets the player
     cannot occupy, such as a water source raised in a spill.
+    A per-trip route_guard may reject the initial state or any fresh poll.
     """
     from . import navigation
 
@@ -138,6 +139,8 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
         except navigation._UnsafeNavigationTelemetry:
             return False
         if navigation._refuse_critical_long_travel(client, x, y, z, state=initial_state):
+            return False
+        if route_guard and not route_guard(initial_state):
             return False
         home_guard = home_route_floor(client, x, y, z)
         # A player already below home, or underground anywhere, may attempt
@@ -169,6 +172,8 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
             last_state = state
+            if route_guard and not route_guard(state):
+                return _end_navigation(client, cancelled, "route_guard_abort", last_state=state)
             below = below_home_surface(home_guard, state["block_position"], client)
             if below and surface_reached:
                 return _end_navigation(client, cancelled, "home_surface_abort", last_state=state)
@@ -227,7 +232,7 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
 @protect_home_route(horizontal=True, safe_movement=True)
 def goto_xz(client, x: int, z: int, timeout: int = 120,
             check_interval: float = 1.0, tolerance: float = 6.0,
-            on_defense=None, defense_check_interval: float = 0.5) -> bool:
+            on_defense=None, defense_check_interval: float = 0.5, route_guard=None) -> bool:
     """Navigate to a horizontal column while Baritone chooses terrain Y."""
     from . import navigation
 
@@ -245,6 +250,8 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
             return False
         initial_y = round(initial_state["block_position"]["y"])
         if navigation._refuse_critical_long_travel(client, x, initial_y, z, state=initial_state):
+            return False
+        if route_guard and not route_guard(initial_state):
             return False
         anchor = getattr(client, "_protected_home_anchor", None)
         home_guard = home_route_floor(client, x, anchor[1] if anchor else initial_y, z)
@@ -269,6 +276,8 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
             last_state = state
+            if route_guard and not route_guard(state):
+                return _end_navigation(client, cancelled, "route_guard_abort", last_state=state)
             if below_home_surface(home_guard, state["block_position"], client):
                 return _end_navigation(client, cancelled, "home_surface_abort", last_state=state)
             from .combat import survival_tick

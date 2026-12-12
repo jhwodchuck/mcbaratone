@@ -18,10 +18,8 @@ Live A1 2026-12-09: ten iron pieces at 39-62 uses, beside a worn set at
 103-191, held 10 of 29 used slots. Every iron trip was refused for space
 while seven home chests had about 44 free slots.
 
-Only the house-wall chests were offered spent gear at first, and those were
-full; the 10 and 22 free slots were in two other home chests. So
-``bank_spent_gear_at_home`` offers it to the home chests the storage catalog
-last saw with room, the roomiest first.
+Prefer storage with recorded room, then check unscanned or stale destinations
+within the same visit budget. Only the open screen can establish space.
 """
 
 from __future__ import annotations
@@ -107,23 +105,72 @@ def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     return worn, spent_gear(carried, worn)
 
 
-def home_chests_with_room(catalog: Any, anchor) -> List[Tuple[int, int, int]]:
-    """Home chests the catalog last saw with a free slot: roomiest, then nearest, first."""
-    found = []
+def _home_rows(catalog, anchor):
     for row in catalog.list_containers():
         try:
             position = (int(row["x"]), int(row["y"]), int(row["z"]))
-            room = int(row.get("capacity_slots") or 0) - int(row.get("occupied_slots") or 0)
+            capacity, used = row.get("capacity_slots"), row.get("occupied_slots")
+            room = None if capacity is None or used is None else int(capacity) - int(used)
         except (KeyError, TypeError, ValueError):
             continue
         kind = str(row.get("container_type", ""))
-        if ("overworld" not in str(row.get("dimension", ""))
-                or not kind.endswith(("chest", "barrel")) or kind.endswith("ender_chest")
+        if (row.get("dimension") not in ("minecraft:overworld", "overworld")
+                or kind not in ("minecraft:chest", "minecraft:barrel", "minecraft:trapped_chest")
+                or row.get("status") in ("missing", "legacy_empty")
                 or math.hypot(position[0] - anchor[0], position[2] - anchor[2]) > HOME_RADIUS
-                or abs(position[1] - anchor[1]) > HOME_VERTICAL or room <= 0):
+                or abs(position[1] - anchor[1]) > HOME_VERTICAL):
             continue
-        found.append((-room, math.dist(position, anchor), position))
-    return [position for _room, _distance, position in sorted(found)]
+        yield position, row, room
+
+
+def home_chests_with_room(catalog: Any, anchor) -> List[Tuple[int, int, int]]:
+    """Home chests the catalog last saw with a free slot: roomiest, then nearest, first."""
+    found = [(-room, math.dist(pos, anchor), pos)
+             for pos, _, room in _home_rows(catalog, anchor) if room is not None and room > 0]
+    return [position for _, _, position in sorted(found)]
+
+
+def home_deposit_targets(client, catalog, anchor, items):
+    """Rank eligible destinations. Never offer unrelated items to a reserved chest."""
+    from ..common.chest_pairs import chest_partner
+    from ..common.storage_organizer import _container_category, _metadata, category_for_item
+
+    allowed = {}
+    contents = {}
+    if hasattr(catalog, "find_item"):
+        for item in items:
+            for row in catalog.find_item(item):
+                if row.get("dimension") in ("minecraft:overworld", "overworld"):
+                    contents.setdefault((row["x"], row["y"], row["z"]), set()).add(item)
+    ranked = []
+    for pos, row, room in _home_rows(catalog, anchor):
+        category = _container_category(row)
+        permitted = {item for item in items if not category or category_for_item(item) == category}
+        if _metadata(row).get("player_owned") is True:
+            permitted.clear()
+        allowed[pos] = permitted
+        if not permitted:
+            continue
+        # A full chest can take a partial stack, or its last scan can be stale.
+        # Probe unscanned landmarks before revisiting the oldest full snapshots.
+        tier = 1 if room is None else 0 if room > 0 else 2
+        rank = float(row.get("last_inventory_scan") or 0) if tier == 2 else -(room or 0)
+        matching = tier == 0 and bool(permitted.intersection(contents.get(pos, ())))
+        ranked.append((tier, not category, not matching, rank, math.dist(pos, anchor), pos))
+
+    targets = []
+    seen = set()
+    for *_, pos in sorted(ranked)[:2 * MAX_HOME_CHESTS]:
+        if pos in seen:
+            continue
+        partner = chest_partner(client, pos)
+        seen.update((pos, partner))
+        permitted = allowed[pos] & allowed.get(partner, allowed[pos])
+        if permitted:
+            targets.append((pos, permitted))
+        if len(targets) >= MAX_HOME_CHESTS:
+            break
+    return targets
 
 
 def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
@@ -132,19 +179,27 @@ def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
     The catalog only picks where to look: each chest is opened and every
     move is verified, so a stale row costs one visit and moves nothing.
     """
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..core.exceptions import CommandError
 
-    if anchor is None or not _carried_spent(client)[1]:
+    if anchor is None:
+        return 0
+    items = {item for item, _ in _carried_spent(client)[1]}
+    if not items:
         return 0  # the common case: no catalog read, no chest opened
     try:
         from ..common.storage_catalog import catalog_for
 
-        chests = home_chests_with_room(catalog_for(client, state), anchor)
+        chests = home_deposit_targets(client, catalog_for(client, state), anchor, items)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:  # the catalog is a hint; prep goes on without it
         print(f"IRON PREPARATION: spent-gear chest lookup deferred ({exc})")
         return 0
     moved = 0
-    for chest in chests[:MAX_HOME_CHESTS]:
+    for chest, allowed in chests:
+        if allowed != items:
+            continue  # bank_spent_gear acts on every spent stack in the open screen
         try:
             moved += bank_spent_gear(client, chest, state=state)
         except CommandError as exc:
@@ -201,5 +256,5 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
 
 __all__ = [
     "ARROWS", "HOME_RADIUS", "HOME_VERTICAL", "MAX_HOME_CHESTS", "RETIRED_ARMOR",
-    "bank_spent_gear", "bank_spent_gear_at_home", "home_chests_with_room", "spent_gear",
+    "bank_spent_gear", "bank_spent_gear_at_home", "home_chests_with_room", "home_deposit_targets", "spent_gear",
 ]

@@ -149,9 +149,10 @@ def run_pack_upkeep(client: Any, state: Any, *, now: Optional[float] = None) -> 
     from ..common.home_respawn import withdraw_from_home_containers
     from ..common.inventory import deposit_excess_to_chest, get_inventory
     from ..common.storage_catalog import catalog_for
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..core.exceptions import CommandError
     from .armor_recovery import _home
-    from .spent_gear import HOME_RADIUS, HOME_VERTICAL, MAX_HOME_CHESTS, home_chests_with_room
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL, home_deposit_targets
 
     current = time.time() if now is None else float(now)
     record = _record(state)
@@ -163,13 +164,18 @@ def run_pack_upkeep(client: Any, state: Any, *, now: Optional[float] = None) -> 
     over = over_limit(counts)
     if over:
         try:
-            chests = home_chests_with_room(catalog_for(client, state), anchor)[:MAX_HOME_CHESTS]
+            chests = home_deposit_targets(client, catalog_for(client, state), anchor, over)
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             chests = []
             print(f"PACK: home chest lookup deferred ({exc})")
-        for chest in chests:
+        for chest, allowed in chests:
+            deposit = allowed.intersection(over)
+            if not deposit:
+                continue
             try:
-                moved = deposit_excess_to_chest(client, chest, deposit_items=set(over),
+                moved = deposit_excess_to_chest(client, chest, deposit_items=deposit,
                                                 retain_counts=dict(CARRY_LIMITS), state=state)
             except CommandError as exc:
                 moved = 0

@@ -71,8 +71,6 @@ def _footprint(origin):
     return {(ox + dx, oz + dz) for dx in range(storehouse.WIDTH) for dz in range(storehouse.LENGTH)}
 
 
-# --- the building ------------------------------------------------------------------
-
 def test_the_shell_is_a_7x9_floor_three_wall_courses_and_a_roof_with_a_doorway():
     plan = storehouse.shell_plan(WEST_SITE)
     roles = [role for _cell, role in plan]
@@ -127,8 +125,6 @@ def test_six_double_chests_line_the_side_walls_and_leave_the_aisle_open():
     blocked = set(storehouse.TORCHES) | {(3, 1, 1)}  # torches and the entrance cell
     assert not blocked & set(halves)
 
-
-# --- the site ---------------------------------------------------------------------
 
 def test_the_nearest_level_clear_site_beside_the_house_is_chosen():
     site = _site()
@@ -218,8 +214,6 @@ def test_no_site_far_from_home_or_far_below_it():
     assert _site(anchor=(103, 75, 103)) is None
 
 
-# --- when to build ----------------------------------------------------------------
-
 class Catalog:
     def __init__(self, rows=()):
         self.rows = list(rows)
@@ -235,7 +229,7 @@ class Catalog:
         self.observed.append((tuple(position), kwargs["capacity_slots"]))
         self.rows.append({"dimension": "minecraft:overworld", "x": position[0], "y": position[1],
                           "z": position[2], "capacity_slots": kwargs["capacity_slots"],
-                          "occupied_slots": len(slots)})
+                          "occupied_slots": sum(int(slot.get("count", 0)) > 0 for slot in slots)})
 
 
 def _home_chest(dx, dy, dz, used, capacity=27):
@@ -348,8 +342,6 @@ def test_the_upkeep_pass_runs_the_storehouse_when_it_is_wanted(catalog, monkeypa
     assert house_upkeep.run_house_upkeep(SimpleNamespace(), _state()) == (True, f"storehouse at {HOUSE}", 0, 24)
 
 
-# --- building it ------------------------------------------------------------------
-
 #: The bridge's place_block support order: down, north, south, west, east, up.
 SUPPORT_ORDER = ((0, -1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0), (0, 1, 0))
 
@@ -379,10 +371,16 @@ class World:
     def dispatch(self, route, payload=None):
         payload = payload or {}
         if route == "get_block":
-            return {"id": self.block((payload["x"], payload["y"], payload["z"]))}
+            position = (payload["x"], payload["y"], payload["z"])
+            chest = self.chests.get(position)
+            if chest and chest["partner"]:
+                dx, _ = chest["facing"]
+                return {"id": CHEST, "state": {"facing": "east" if dx > 0 else "west",
+                        "type": "left" if chest["partner"][2] - position[2] == dx else "right"}}
+            return {"id": self.block(position)}
         if route == "get_state":
             x, y, z = self.stood
-            return {"block_position": {"x": x, "y": y, "z": z}}
+            return {"dimension": "minecraft:overworld", "block_position": {"x": x, "y": y, "z": z}}
         if route == "get_view":  # a cube of non-air blocks around the player
             r = int(payload.get("radius", 5))
             cx, cy, cz = self.stood
@@ -398,7 +396,8 @@ class World:
             return {"voxels": voxels}
         if route == "get_screen":
             joined = self.chests[self.opened]["partner"] is not None
-            return {"total_slots": 36 + (54 if joined else 27), "slots": []}
+            slots = 36 + (54 if joined else 27)
+            return {"total_slots": slots, "slots": [{"slot": n, "id": AIR, "count": 0} for n in range(slots)]}
         return {}
 
     def take(self, item, count=1):
@@ -588,15 +587,16 @@ def test_no_site_in_view_backs_off_a_day(world, catalog):
     assert record["next_attempt"] == now + storehouse.NO_SITE_RETRY_SECONDS and "origin" not in record
 
 
-def test_a_finished_storehouse_rechecks_and_replaces_a_broken_chest(world, catalog):
+@pytest.mark.parametrize("half", [0, 1])
+def test_a_finished_storehouse_rechecks_and_replaces_a_broken_chest(world, catalog, half):
     w, state = world({ANDESITE: 300, COBBLE: 100, PLANK: 200, "minecraft:torch": 2}), _state()
     _build(w, state)
     ok, detail, before, after = storehouse.run_storehouse(w.client, state, HOUSE)
     assert not ok and "complete" in detail and before == after
-    lost = storehouse._at(WEST_SITE, storehouse.CHEST_PAIRS[0][0])
+    lost = storehouse._at(WEST_SITE, storehouse.CHEST_PAIRS[0][half])
     w.blocks[lost] = AIR
     del w.chests[lost]
-    w.chests[storehouse._at(WEST_SITE, storehouse.CHEST_PAIRS[0][1])]["partner"] = None
+    w.chests[storehouse._at(WEST_SITE, storehouse.CHEST_PAIRS[0][1 - half])]["partner"] = None
     ok, detail, _before, _after = storehouse.run_storehouse(w.client, state, HOUSE)
     assert ok and "6/6" in detail and w.chests[lost]["partner"] is not None
 
@@ -716,3 +716,84 @@ def test_never_beside_the_cell_at_body_height(dx, dz, dy, ok):
     cell = (100, 64, 100)
     stand = (100 + dx, 64 + dy, 100 + dz)  # dy=1: standing on the cell's level; -2: two below
     assert storehouse.works_from(stand, cell) is ok
+
+
+def _roof_job(world, monkeypatch, gaps, outcome="stalled"):
+    w, state = world(), _state(storehouse={"origin": list(WEST_SITE)})
+    for cell, role in storehouse.shell_plan(WEST_SITE):
+        if role in ("wall", "roof") and cell not in gaps:
+            w.blocks[cell] = COBBLE
+    attempts = []
+    original = storehouse._get_in_reach
+
+    def reach(client, cell, *args, **kwargs):
+        if cell in gaps:
+            attempts.append(cell)
+            client._last_navigation_outcome = outcome
+            return False
+        return original(client, cell, *args, **kwargs)
+
+    monkeypatch.setattr(storehouse, "_get_in_reach", reach)
+    return w, state, attempts
+
+
+def test_stalled_outer_roof_allows_enclosed_lit_storage_then_retries_caps(world, catalog, monkeypatch):
+    gaps = [(90, 68, z) for z in range(100, 105)]
+    w, state, attempts = _roof_job(world, monkeypatch, gaps)
+    record = state.custom_data["storehouse"]
+    ok, detail, before, after = storehouse.run_storehouse(w.client, state, HOUSE)
+    assert not ok and "no stand" in detail and before == after
+    assert attempts == gaps[:storehouse.MAX_STAND_MISSES]
+    _build(w, state, passes=2)
+    assert record["door"] and record["lit"] == 2 and not catalog.observed
+    _build(w, state, passes=1)
+    assert len(catalog.observed) == storehouse.PAIRS_PER_PASS
+    _build(w, state, passes=2)
+    assert len(record["pairs"]) == 6 and not record["done"]
+    _build(w, state, passes=1)
+    assert attempts[storehouse.MAX_STAND_MISSES] == gaps[1]
+    w.blocks.update(dict.fromkeys(gaps, COBBLE))
+    _build(w, state, passes=1)
+    assert record["done"] and len(w.chests) == 12 and not w.dug
+
+
+def test_roof_retries_another_cell_but_stops_on_defense(world, monkeypatch):
+    gap, next_cell = (90, 68, 100), (90, 68, 101)
+    w, state, _ = _roof_job(world, monkeypatch, [gap])
+    w.blocks[next_cell] = AIR
+    ok, _, before, after = storehouse.run_storehouse(w.client, state, HOUSE)
+    assert ok and after == before + 1 and w.block(next_cell) == ANDESITE
+    w, state, attempts = _roof_job(world, monkeypatch, [gap, next_cell], "defense_abort")
+    assert not storehouse.run_storehouse(w.client, state, HOUSE)[0] and attempts == [gap]
+
+
+@pytest.mark.parametrize("damage", [AIR, "minecraft:void_air", "minecraft:water", ""])
+def test_stalled_trim_never_bypasses_damaged_or_unverified_ceiling(world, monkeypatch, damage):
+    w, state, _ = _roof_job(world, monkeypatch, [(90, 68, 100), (92, 68, 102)])
+    state.custom_data["storehouse"]["furnish_first"] = True
+    w.blocks[(92, 68, 102)] = damage
+    _build(w, state, passes=2)
+    assert not state.custom_data["storehouse"].get("door") and not w.chests
+
+
+def test_single_open_chest_is_catalogued_without_credit_for_a_whole_pair(world, catalog, monkeypatch):
+    w, state = world(), _state()
+    _build(w, state, passes=9)
+    def unjoined(client, pos, **kwargs):
+        w.chests[pos]["partner"] = None
+        return w.open(client, pos)
+    monkeypatch.setattr(harness_ops, "open_container", unjoined)
+    ok, _, before, after = storehouse.run_storehouse(w.client, state, HOUSE)
+    assert not ok and before == after and not state.custom_data["storehouse"]["pairs"]
+    assert catalog.observed[0][1] == 27 and "paired_coordinates" not in catalog.registered[0][1]["metadata"]
+    assert len(catalog.observed) == 2
+    monkeypatch.setattr(harness_ops, "open_container", w.open)
+    assert storehouse.run_storehouse(w.client, state, HOUSE)[0]
+    assert len(state.custom_data["storehouse"]["pairs"]) == storehouse.PAIRS_PER_PASS
+
+
+def test_occupied_doorway_is_kept(world, monkeypatch):
+    w, state, _ = _roof_job(world, monkeypatch, [])
+    cell = storehouse._at(WEST_SITE, (storehouse.DOOR_DX, 2, 0))
+    w.blocks[cell] = CHEST
+    assert not storehouse.run_storehouse(w.client, state, HOUSE)[0] and w.block(cell) == CHEST

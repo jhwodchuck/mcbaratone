@@ -1,9 +1,12 @@
 """Fresh-world postconditions and scheduling for surface crop maintenance."""
 
+import math
 import time
 from collections.abc import Mapping
 
 from .home_surface import below_home_surface
+from .farm_site_travel import farm_position_fenced, surface_if_wet
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
 _CROP_ITEMS = {
@@ -27,14 +30,24 @@ def plot_on_cooldown(state, plot) -> bool:
 def farm_surface_safe(client) -> bool:
     """Stop native crop work on an observed drop or unverifiable safety."""
     guard = getattr(client, "_protected_surface_work", None)
-    if guard is None:
+    if guard is None and not getattr(client, "_repeated_drowning_spots", ()):
         return True
     try:
         live = client.transport.dispatch("get_state", {})
-        return (not live.get("is_dead") and float(live["health"]) >= 14
-                and int(live["air_supply"]) > 0
-                and not below_home_surface(guard, live["block_position"]))
-    except (KeyError, TypeError, ValueError, RuntimeError):
+        if not isinstance(live, Mapping) or live.get("is_dead"):
+            return False
+        here = live["block_position"]
+        if not all(math.isfinite(here[axis]) for axis in ("x", "y", "z")):
+            return False
+        if farm_position_fenced(client, here["x"], here["z"]):
+            surface_if_wet(client, live)
+            return False
+        health = float(live["health"])
+        return (math.isfinite(health) and health >= 14 and int(live["air_supply"]) > 0
+                and not below_home_surface(guard, here))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except (KeyError, TypeError, ValueError, RuntimeError, OverflowError):
         return False
 
 

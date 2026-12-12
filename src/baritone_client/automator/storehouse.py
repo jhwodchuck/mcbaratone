@@ -1,39 +1,26 @@
 """Build a stone storehouse beside the starter house, lined with double chests.
 
-Home storage filled up inside the house. Live A1 2026-12-10: the 5x5 interior
-held 7 single chests, 6 of them 25-27 of 27 slots full; one more chest sat on
-the roof above the door, and 29 slots were free at home. Everything at home
-(repair, the door, the respawn bed, the home anchor, lighting, interior
-clearing) is keyed to that 7x7 house, so it is not enlarged. A separate
-building is added instead.
-
 Layout, ``WIDTH`` along x by ``LENGTH`` along z by ``HEIGHT``: a floor at y,
 stone walls at y+1..y+3 and a stone roof at y+4, with a door in the north
 wall at x+3. Natural ground counts as floor.
-Inside, six double chests (324 slots) stand against the west and east walls,
-each half placed from the aisle cell beside it so both halves face the aisle
-and join. Two torches on the aisle keep the room too bright for spawns:
-chests must not share a dark room with a creeper.
+Six double chests face the centre aisle after both torches are in place.
 
 The site is a dry, clear footprint found in one ``get_view`` from the house.
 It keeps clear of the house, its door approach and the farm plots, and stays
 close enough that its chests count as home storage for every banking job.
 
-A1's home is a hillside, and live on 2026-12-10 no 7x9 footprint near it was
-level within one block. So a site is levelled by cut and fill: the floor may
+A hillside site is levelled by cut and fill: the floor may
 sit up to ``MAX_CUT`` blocks below the highest ground in the footprint (the
 room is dug out of the slope) and up to ``MAX_FILL`` blocks above the lowest
 (a stone foundation is laid under it). The cheapest earthwork wins, then the
 site nearest the house. The north door stays level with the ground outside.
 
 Work is resumable and bounded: each house-upkeep pass does one stage's batch:
-site, earthwork and shell, door, light, then chests.
+site, earthwork and shell, door, light, then chests. When only the outer
+roof trim stalls, an enclosed room can be furnished before trim repairs.
 
 Before each block is laid or dug the bot walks to a stand chosen from one
 small view: beside the cell, never in its column, and well inside reach.
-Live on A1 2026-12-10 the bot stood in a floor hole it then had to fill; the
-placement helper walked it off on its own, 4.6 blocks away, and the server
-refused the placement as out of reach.
 """
 
 from __future__ import annotations
@@ -52,8 +39,8 @@ DOOR_DX = 3
 #: beside them the player's body can overlap the chest and the game refuses it.
 CHEST_PAIRS = tuple(
     ((wall, 1, dz), (wall, 1, dz + 1), DOOR_DX)
+    for dz in (2, 6, 4)  # fill the ends first so any unjoined singles are isolated
     for wall in (1, 5)
-    for dz in (2, 4, 6)
 )
 TORCHES = ((3, 1, 3), (3, 1, 6))
 #: Start only when home chests have less free room than one double chest.
@@ -76,6 +63,7 @@ HELPER_RANGE = 4.0
 #: Walk near a far cell before looking for a stand, then try this many stands.
 NEAR = 8.0
 STAND_TRIES = 3
+MAX_STAND_MISSES = 2
 #: A stand that also reaches the next cells in the batch saves walking.
 LOOKAHEAD = 8
 #: Keep the storehouse within home storage reach of the base anchor.
@@ -214,8 +202,7 @@ def works_from(stand: Position, cell: Position) -> bool:
     and the placement helper then walks off on its own, up to four blocks.
     Never right beside it at body height either, diagonals included: the
     player is 0.6 wide and need not stand centred, so its body can reach
-    into the cell and the game refuses the block (live A1 2026-12-10, a bare
-    "Placement rejected by Minecraft: Fail" from the next column over).
+    into the cell and the game refuses the block.
     """
     if (stand[0], stand[2]) == (cell[0], cell[2]):
         return False
@@ -431,7 +418,7 @@ def _view(client: Any, radius: int) -> List[Mapping[str, Any]]:
 
 
 def _get_in_reach(client: Any, cell: Position, upcoming: Sequence[Position] = (),
-                  keep_off: Collection[Position] = ()) -> bool:
+                  keep_off: Collection[Position] = (), *, retry: int = 0) -> bool:
     """Stand where ``cell`` can be placed or dug, walking there if need be.
 
     A far cell is approached first; then one small view picks the stands.
@@ -447,7 +434,9 @@ def _get_in_reach(client: Any, cell: Position, upcoming: Sequence[Position] = ()
     if works_from(here, cell) and standing_on not in keep_off:
         return True
     if math.dist(here, cell) > NEAR:
-        goto(client, *cell, timeout=60, tolerance=4.0, radius=3)
+        client._last_navigation_outcome = None  # a refusal may leave an earlier outcome in place
+        if not goto(client, *cell, timeout=60, tolerance=4.0, radius=3) and _unsafe_stop(client):
+            return False
         here = _standing(client)
         if here is None:
             return False
@@ -457,12 +446,23 @@ def _get_in_reach(client: Any, cell: Position, upcoming: Sequence[Position] = ()
     spots = stand_spots(_voxel_map(_view(client, radius)), (here, radius), cell, keep_off)
     ahead = list(upcoming)[:LOOKAHEAD]
     spots.sort(key=lambda spot: (-sum(works_from(spot, c) for c in ahead), math.dist(spot, here), spot))
+    if spots and retry:
+        start = (retry * STAND_TRIES) % len(spots)
+        spots = spots[start:] + spots[:start]
     for spot in spots[:STAND_TRIES]:
+        client._last_navigation_outcome = None
         if goto(client, *spot, timeout=30, tolerance=0.5):
             here = _standing(client)
-            if here is not None and works_from(here, cell):
+            if here is not None and works_from(here, cell) and (here[0], here[1] - 1, here[2]) not in keep_off:
                 return True
+        elif _unsafe_stop(client):
+            return False
     return False
+
+
+def _unsafe_stop(client: Any) -> bool:
+    """A defensive or unverified navigation stop must end the batch."""
+    return getattr(client, "_last_navigation_outcome", None) not in ("arrived", "stalled", "timeout")
 
 
 def shell_tops(origin: Position) -> set:
@@ -479,9 +479,15 @@ def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]],
     from ..common.inventory import get_inventory
     from .stone_house import fetch_stone, spare_stone
 
+    record = _record(state)
+    retry = int(_number(record, "roof_retries")) if all(role == "roof" for _, role in missing) else 0
+    if retry and missing:
+        offset = retry % len(missing)
+        missing = missing[offset:] + missing[:offset]
     batch = missing[:SHELL_BATCH]
     fetch_stone(client, state, sum(role != "dig" for _cell, role in batch))
-    placed = 0
+    placed = misses = 0
+    deferred = ""
     client.transport.dispatch("chat", {"message": "#set allowBreak false"})
     try:
         for index, (cell, role) in enumerate(batch):
@@ -492,25 +498,36 @@ def _build_shell(client: Any, state: Any, missing: List[Tuple[Position, str]],
                 material = next(iter(spare_stone(get_inventory(client))), None)
                 if material is None:
                     return placed, "out of spare stone"
-            if not _get_in_reach(client, cell, [c for c, _role in batch[index + 1:]], keep_off):
-                return placed, f"no stand within reach of {cell}"
+            if not _get_in_reach(client, cell, [c for c, _role in batch[index + 1:]], keep_off, retry=retry):
+                deferred = f"no stand within reach of {cell}"
+                misses += 1
+                if role != "roof" or misses >= MAX_STAND_MISSES or _unsafe_stop(client):
+                    return placed, deferred
+                continue
+            if not has_build_survival_margin(client):
+                return placed, "health or hunger fell below the construction margin"
             current = _block(client, cell)
+            if not current or current == "minecraft:void_air":
+                return placed, f"unverified shell cell at {cell}"
+            if _matches(current, role):
+                continue
             if role == "dig":
                 # One block at a time, top down: the slope is dug out of the room.
                 break_house_block(client, *cell, current)
-                if not _matches(_block(client, cell), "dig"):
+                cleared = _block(client, cell)
+                if not cleared or cleared == "minecraft:void_air" or not _matches(cleared, "dig"):
                     return placed, f"could not dig out {current.split(':')[-1]} at {cell}"
                 placed += 1
                 continue
             if not _soft(current) and "water" not in current:
                 break_house_block(client, *cell, current)
-            if not base.robust_place(client, *cell, material):
+            if not base.robust_place(client, *cell, material) or _block(client, cell) != material:
                 return placed, f"could not place {material.split(':')[-1]} at {cell}"
             placed += 1
     finally:
         client.transport.dispatch("cancel", {})
         client.transport.dispatch("chat", {"message": "#set allowBreak true"})
-    return placed, ""
+    return placed, deferred
 
 
 def _withdraw_planks(client: Any, state: Any, wanted: int) -> None:
@@ -562,7 +579,7 @@ def _light(client: Any, origin: Position) -> Tuple[int, str]:
             continue
         if not _get_in_reach(client, cell, [_at(origin, t) for t in TORCHES], shell_tops(origin)):
             return placed, f"no stand within reach of {cell}"
-        if not base.place_torch(client, *cell):
+        if not base.place_torch(client, *cell) or _block(client, cell) != "minecraft:torch":
             return placed, f"could not place a torch at {cell} (no torch, coal or sticks?)"
         placed += 1
     return placed, ""
@@ -586,54 +603,65 @@ def _place_chest(client: Any, cell: Position, stand: Position) -> bool:
 
     if _block(client, cell) == CHEST:
         return True
-    if not goto(client, *stand, timeout=30, tolerance=0.5):
+    if not goto(client, *stand, timeout=30, tolerance=0.5) or _standing(client) != stand:
         return False
-    return (harness_ops.place_block_exact(client, *cell, CHEST, allow_break=True)
+    return (_block(client, cell) in ("minecraft:air", "minecraft:cave_air")
+            and harness_ops.place_block_exact(client, *cell, CHEST, allow_break=False)
             and _block(client, cell) == CHEST)
 
 
 def _register_pair(client: Any, state: Any, first: Position, second: Position) -> int:
     """Open the pair, record it in the catalog; return the slots it opened with."""
     from ..common import harness_ops
-    from ..common.storage_catalog import catalog_for
+    from ..common.chest_pairs import chest_partner
+    from ..common.storage_catalog import catalog_for, observe_open_container
 
     catalog = catalog_for(client, state)
-    capacity = 0
-    for position in (first, second):
+    single = False
+    for position, other in ((first, second), (second, first)):
         if not harness_ops.open_container(client, position, timeout=5.0, attempts=3):
             continue
-        screen = client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen) if isinstance(screen, Mapping) else {}
-        slots = list(data.get("slots", []))
-        size = int(data.get("total_slots") or len(slots)) - 36
-        harness_ops.close_container(client)
-        if size not in (27, 54):
+        try:
+            screen = client.transport.dispatch("get_screen", {})
+            data = screen.get("data", screen) if isinstance(screen, Mapping) else {}
+            size = int(data.get("total_slots") or len(data.get("slots", []))) - 36
+            if size == 54 and (single or chest_partner(client, position) != other):
+                continue
+            observe_open_container(client, position, screen, state=state, label="storehouse",
+                                   purpose="general_storage")
+        except (AttributeError, TypeError, ValueError):
             continue
+        finally:
+            harness_ops.close_container(client)
         # A joined pair is one container: one catalog row, so its room counts once.
-        catalog.register_container(position, dimension="minecraft:overworld", label="storehouse",
-                                   purpose="general_storage",
-                                   metadata={"storehouse": True, "paired_coordinates": [list(first), list(second)]})
-        catalog.observe_inventory(position, [s for s in slots if int(s.get("slot", -1)) < size],
-                                  dimension="minecraft:overworld", capacity_slots=size,
-                                  label="storehouse", purpose="general_storage")
-        capacity += size
+        metadata = {"storehouse": True}
         if size == 54:
-            break  # one screen shows both halves
-    if capacity == 27:
-        print(f"STOREHOUSE: only one chest at {first}/{second} opened; it stays single")
-    return capacity
+            metadata["paired_coordinates"] = [list(first), list(second)]
+        catalog.register_container(position, dimension="minecraft:overworld", label="storehouse",
+                                   purpose="general_storage", metadata=metadata)
+        if size == 54:
+            return size
+        single = True
+    return 27 if single else 0
 
 
 def _place_pairs(client: Any, state: Any, origin: Position) -> Tuple[int, int, str]:
     """Place up to ``PAIRS_PER_PASS`` double chests: ``(pairs, slots, stop reason)``."""
+    from ..common.chest_pairs import chest_partner
+
     record = _record(state)
     # A recorded pair whose chest is gone (broken, burnt) is placed again.
-    record["pairs"] = [list(p) for p in record.get("pairs", [])
-                       if isinstance(p, (list, tuple)) and len(p) == 3 and _block(client, tuple(p)) == CHEST]
+    record["pairs"] = [list(_at(origin, first)) for first, second, _ in CHEST_PAIRS
+                       if list(_at(origin, first)) in record.get("pairs", [])
+                       and chest_partner(client, _at(origin, first)) == _at(origin, second)]
     done = {tuple(p) for p in record["pairs"]}
-    todo = [pair for pair in CHEST_PAIRS if tuple(_at(origin, pair[0])) not in done]
+    # A blocked or unjoined pair must not starve the remaining wall.
+    start = int(_number(record, "pair_cursor")) % len(CHEST_PAIRS)
+    order = CHEST_PAIRS[start:] + CHEST_PAIRS[:start]
+    todo = [pair for pair in order if _at(origin, pair[0]) not in done]
     pairs = slots = 0
     for first_offset, second_offset, aisle in todo[:PAIRS_PER_PASS]:
+        record["pair_cursor"] = (CHEST_PAIRS.index((first_offset, second_offset, aisle)) + 1) % len(CHEST_PAIRS)
         first, second = _at(origin, first_offset), _at(origin, second_offset)
         missing = sum(_block(client, cell) != CHEST for cell in (first, second))
         if missing and not _ensure_chests(client, state, missing):
@@ -643,8 +671,8 @@ def _place_pairs(client: Any, state: Any, origin: Position) -> Tuple[int, int, s
             if not _place_chest(client, cell, stand):
                 return pairs, slots, f"could not place a chest at {cell}"
         opened = _register_pair(client, state, first, second)
-        if not opened:
-            return pairs, slots, f"the chests at {first} did not open"
+        if opened != 54:
+            return pairs, slots, f"could not verify 54 slots at {first}"
         record.setdefault("pairs", []).append(list(first))
         pairs, slots = pairs + 1, slots + opened
         print(f"STOREHOUSE: chests at {first}/{second} opened with {opened} slots")
@@ -693,22 +721,51 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
         fill = sum(origin[1] - c[2] for c in footing)
         print(f"STOREHOUSE: site chosen at {origin} ({len(footing)} column(s) to found, {fill} block(s) of fill)")
     plan = shell_plan(origin, record.get("footing") or ())
-    missing = [(cell, role) for cell, role in plan if not _matches(_block(client, cell), role)]
+    blocks = {cell: _block(client, cell) for cell, _ in plan}
+    if any(not block or block == "minecraft:void_air" for block in blocks.values()):
+        return finish(False, "could not verify all storehouse cells")
+    missing = [(cell, role) for cell, role in plan if not _matches(blocks[cell], role)]
     record["shell_done"] = len(plan) - len(missing)
     before = _progress(record)  # ground already level counts as found, not built
-    if missing:
-        record["done"] = False
+    record["done"] = False
+    from ..common.build_safety import has_build_survival_margin
+    from ..common.house_clearing import STONE_SHELL_BLOCKS
+
+    if not has_build_survival_margin(client):
+        return finish(False, "health or hunger below the construction margin")
+    # A missing cap directly above a solid perimeter wall leaves no hole
+    # into the room. Recheck the entire enclosure before each furnishing pass.
+    trim = {_at(origin, (dx, HEIGHT, dz)) for dx, dz in _ring()}
+    trim_only = (missing and all(cell in trim for cell, _ in missing)
+                 and all(blocks[cell] in STONE_SHELL_BLOCKS for cell, role in plan
+                         if role == "wall" or role == "roof" and cell not in trim)
+                 and all("water" not in block for block in blocks.values()))
+    if missing and not (trim_only and record.get("furnish_first")):
         placed, reason = _build_shell(client, state, missing, shell_tops(origin))
+        if not placed and all(role == "roof" for _, role in missing):
+            record["roof_retries"] = int(_number(record, "roof_retries")) + 1
+            record["furnish_first"] = bool(trim_only and len(record.get("pairs", [])) < len(CHEST_PAIRS))
+        else:
+            record["roof_retries"] = 0
+            record["furnish_first"] = False
         record["shell_done"] = len(plan) - len(missing) + placed
         detail = f"shell {record['shell_done']}/{len(plan)} ({placed} laid or dug this pass)"
         return finish(placed > 0, detail + (f"; {reason}" if reason else ""))
+    # Each successful stage earns another furnishing pass. If supplies or
+    # access run out, let the roof job try a different approach next time.
+    record["furnish_first"] = False
     door = _at(origin, (DOOR_DX, 1, 0))
-    from ..common.base import _house_door_aligned
+    from ..common.base import _ALL_DOORS, _house_door_aligned
 
     if not _house_door_aligned(client, *door):
         record.update(door=0, done=False)
         before = _progress(record)
+        for cell in (door, _at(origin, (DOOR_DX, 2, 0))):
+            if blocks[cell] not in _ALL_DOORS and blocks[cell] not in ("minecraft:air", "minecraft:cave_air"):
+                return finish(False, f"occupied doorway at {cell}")
         ok, detail = _place_door(client, state, origin)
+        ok = ok and _house_door_aligned(client, *door)
+        record["furnish_first"] = bool(ok and missing)
         record["door"] = int(ok)
         return finish(ok, ("placed " if ok else "could not place ") + detail)
     record["door"] = 1
@@ -717,14 +774,18 @@ def run_storehouse(client: Any, state: Any, house: Position, *, now: Optional[fl
         record.update(lit=lit_before, done=False)
         before = _progress(record)
         placed, reason = _light(client, origin)
+        record["furnish_first"] = bool(placed and missing)
         record["lit"] = lit_before + placed
         return finish(placed > 0 and not reason, f"lit {record['lit']}/{len(TORCHES)}" + (f"; {reason}" if reason else ""))
     record["lit"] = len(TORCHES)
     before = _progress(record)
     pairs, slots, reason = _place_pairs(client, state, origin)
+    record["furnish_first"] = bool(pairs and missing)
     if len(record.get("pairs", [])) >= len(CHEST_PAIRS):
-        record.update(done=True, checked_at=current)
+        record.update(done=not missing, checked_at=current, furnish_first=False)
     detail = f"{len(record.get('pairs', []))}/{len(CHEST_PAIRS)} double chests ({slots} slots added this pass)"
+    if missing:
+        detail += f"; {len(missing)} roof caps pending"
     if record.get("done") and not pairs:
         detail = "storehouse complete: shell, door, light and every double chest verified"
     return finish(pairs > 0, detail + (f"; {reason}" if reason else ""))

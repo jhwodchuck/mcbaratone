@@ -98,6 +98,7 @@ def test_a_reachable_but_barren_farm_still_tries_to_expand(monkeypatch):
         return True
 
     monkeypatch.setattr(food_supply, "harvest_wheat_farm", arrive)
+    monkeypatch.setattr(food_supply, "_approach_candidate", lambda *_args: True)
     monkeypatch.setattr(
         food_supply,
         "find_farm_surface_near",

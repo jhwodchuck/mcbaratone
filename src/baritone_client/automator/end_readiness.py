@@ -60,10 +60,7 @@ PREPARED_FOOD_ITEMS = (
     "minecraft:golden_carrot",
     "minecraft:golden_apple",
 )
-#: A home with no wheat or livestock still grows carrots. Live A1 2026-12-12
-#: had every wheat plot paved or dry and no animals in reach, so the reserve
-#: sat at 0/32 all day beside 4,102 banked carrots, holding gold trips and
-#: End readiness. Carrots count by hunger restored: 3 against bread's 5.
+#: Convert carrots to bread-sized meals by hunger restored.
 CARROT = "minecraft:carrot"
 CARROT_HUNGER = 3
 BREAD_HUNGER = 5

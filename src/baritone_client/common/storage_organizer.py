@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from . import harness_ops
+from .chest_pairs import chest_partner, complete_screen, observed_dimension
 from .inventory import count_item, craft, get_inventory
 from .storage_catalog import StorageCatalog, catalog_for
 from .storage_safety import storage_travel_safe
@@ -373,20 +374,18 @@ def _open_snapshot(client: Any, position: Position) -> tuple[dict[str, Any], int
     if not harness_ops.open_container(client, position, timeout=5.0, attempts=3):
         raise RuntimeError(f"could not open storage at {position}")
     screen = client.transport.dispatch("get_screen", {})
-    data = screen.get("data", screen)
-    data = dict(data)
+    try:
+        data = dict(complete_screen(screen))
+    except ValueError:
+        harness_ops.close_container(client)
+        raise
     if "sync_id" not in data and isinstance(screen, Mapping):
         data["sync_id"] = screen.get("sync_id")
-    slots = list(data.get("slots", []))
-    total = int(data.get("total_slots") or len(slots))
-    container_slots = total - 36
-    if container_slots not in (27, 54):
-        harness_ops.close_container(client)
-        raise RuntimeError(f"unsupported container layout at {position}: {total}")
-    return data, container_slots
+    return data, len(data["slots"]) - 36
 
 
 def _observe(
+    client: Any,
     catalog: StorageCatalog,
     position: Position,
     dimension: str,
@@ -396,11 +395,13 @@ def _observe(
     category: str = "",
 ) -> Dict[str, int]:
     slots = list(data.get("slots", []))
+    partner = chest_partner(client, position) if container_slots == 54 else None
     catalog.observe_inventory(
         position,
         [item for item in slots if int(item.get("slot", -1)) < container_slots],
         dimension=dimension,
         capacity_slots=container_slots,
+        verified_partner=partner if partner and observed_dimension(client) == dimension else None,
         label=f"quartermaster:{category}" if category else None,
         purpose=f"quartermaster:{category}" if category else None,
     )
@@ -526,7 +527,7 @@ def _create_category_storage(
             purpose=f"quartermaster:{category}",
             metadata=metadata,
         )
-    _observe(catalog, first, dimension, data, container_slots, category=category)
+    _observe(client, catalog, first, dimension, data, container_slots, category=category)
     catalog.record_event(
         first,
         "storage_created",
@@ -551,13 +552,12 @@ def _transfer_category_batch(
     job: StorageJob,
     destination: Position,
 ) -> tuple[int, int, bool]:
-    if job.source is None:
+    if job.source is None or job.source == destination:
         return 0, 0, False
     player_before = get_inventory(client)
     destination_data, destination_slots = _open_snapshot(client, destination)
     destination_before = _observe(
-        catalog,
-        destination,
+        client, catalog, destination,
         job.dimension,
         destination_data,
         destination_slots,
@@ -570,12 +570,15 @@ def _transfer_category_batch(
         and int(item.get("count", 0) or 0) > 0
     )
     harness_ops.close_container(client)
+    if destination_slots == 54 and sum(abs(a - b) for a, b in zip(job.source, destination)) == 1:
+        if chest_partner(client, destination) in (None, job.source):
+            raise RuntimeError("source and destination may share the same inventory")
     if destination_free <= 0:
         raise RuntimeError("category destination has no free slots")
 
     source_data, source_slots = _open_snapshot(client, job.source)
     source_before = _observe(
-        catalog, job.source, job.dimension, source_data, source_slots
+        client, catalog, job.source, job.dimension, source_data, source_slots
     )
     candidates = [
         item
@@ -595,13 +598,13 @@ def _transfer_category_batch(
             payload["sync_id"] = sync_id
         client.transport.dispatch("inventory_click", payload)
         time.sleep(0.05)
-    source_final = client.transport.dispatch("get_screen", {})
-    source_final_data = source_final.get("data", source_final)
+    try:
+        source_final_data = complete_screen(client.transport.dispatch("get_screen", {}), source_slots)
+    finally:
+        harness_ops.close_container(client)
     source_after = _observe(
-        catalog, job.source, job.dimension, source_final_data, source_slots
+        client, catalog, job.source, job.dimension, source_final_data, source_slots
     )
-    harness_ops.close_container(client)
-
     destination_data, destination_slots = _open_snapshot(client, destination)
     sync_id = destination_data.get("sync_id")
     for item in destination_data.get("slots", []):
@@ -615,17 +618,17 @@ def _transfer_category_batch(
             payload["sync_id"] = sync_id
         client.transport.dispatch("inventory_click", payload)
         time.sleep(0.05)
-    destination_final = client.transport.dispatch("get_screen", {})
-    destination_final_data = destination_final.get("data", destination_final)
+    try:
+        destination_final_data = complete_screen(client.transport.dispatch("get_screen", {}), destination_slots)
+    finally:
+        harness_ops.close_container(client)
     destination_after = _observe(
-        catalog,
-        destination,
+        client, catalog, destination,
         job.dimension,
         destination_final_data,
         destination_slots,
         category=job.category,
     )
-    harness_ops.close_container(client)
     player_after = get_inventory(client)
 
     for item_id in selected_ids:

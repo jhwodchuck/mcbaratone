@@ -1,9 +1,4 @@
-"""Carrots count toward the expedition food reserve by hunger restored.
-
-Live A1 2026-12-12: every wheat plot was paved or dry and no animals were in
-reach, so the prepared-food reserve sat at 0/32 beside 4,102 banked carrots.
-That held gold trips and End readiness all day.
-"""
+"""Carrots count toward the expedition food reserve by hunger restored."""
 
 from types import SimpleNamespace
 
@@ -46,7 +41,7 @@ def test_a_carried_carrot_reserve_releases_the_expedition_hold():
 @pytest.fixture
 def home(monkeypatch):
     """Inventory, banked carrots and a recording withdraw at a home anchor."""
-    world = SimpleNamespace(pack={}, banked=4102, withdrawals=[], cycles=[])
+    world = SimpleNamespace(pack={}, banked=128, withdrawals=[], cycles=[])
     monkeypatch.setattr(food_opportunity, "get_inventory", lambda _client: dict(world.pack))
     monkeypatch.setattr(armor_recovery, "_home", lambda _state: HOME)
     monkeypatch.setattr(pack_upkeep, "home_stock", lambda _c, _s, _a, item: world.banked if item == CARROT else 0)
@@ -88,6 +83,18 @@ def test_a_short_top_up_still_runs_the_farm_and_livestock_cycle(home):
 
     assert home.pack[CARROT] == 20 and home.cycles == ["livestock", "farm"]
     assert (success, before, after) == (True, 0, 12)
+
+
+def test_unknown_inventory_after_withdrawal_prevents_another_trip(home, monkeypatch):
+    def observe(_client):
+        if home.withdrawals:
+            raise RuntimeError("inventory unavailable")
+        return dict(home.pack)
+
+    monkeypatch.setattr(food_opportunity, "get_inventory", observe)
+    success, _, before, after = food_opportunity.run_balanced_food_production(object(), object())
+    assert not success and before == after == 0
+    assert len(home.withdrawals) == 1 and not home.cycles
 
 
 def test_no_banked_carrots_means_no_storage_walk(home):

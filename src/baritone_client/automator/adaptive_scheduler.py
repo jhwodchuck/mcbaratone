@@ -765,6 +765,7 @@ class AdaptiveScheduler:
             productive_before,
             productive_snapshot(self.state),
             detail=result.detail,
+            assigned_role=opportunity.assigned_role,
         )
         camp_breaker.self_rescue_if_escalated(self.client, self.state, attempt)
         return result

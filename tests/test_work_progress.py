@@ -135,3 +135,17 @@ def test_equipment_and_edible_crop_deltas_are_productive():
         "food_worker.other_edible_crops_harvested": 4,
         "adaptive_scheduler.armor_upkeep.verified_delta_total": 2,
     }
+
+
+def test_reserve_job_credits_grain_and_verified_plots_without_masking_village_work():
+    state = _state()
+    for counter in ("food_worker.plots", "food_worker.wheat_harvested"):
+        attempt = record_productive_attempt(
+            state, "food_production", {}, {counter: 1}, assigned_role="balanced"
+        )
+        assert attempt.progressed and attempt.delta == {counter: 1}
+    crops = {"food_worker.other_edible_crops_harvested": 6}
+    village = record_productive_attempt(
+        state, "food_production", {}, crops, assigned_role="village_food"
+    )
+    assert village.progressed and village.delta == crops

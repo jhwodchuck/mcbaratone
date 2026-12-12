@@ -51,6 +51,14 @@ _COUNTER_KEYS = {
     "hostiles_cleared",
 }
 
+# Balanced production measures the carried reserve before and after a cycle.
+# A verified wheat plot or grain harvest can advance that goal before baking.
+_RESERVE_PROGRESS = {
+    "adaptive_scheduler.food_production.verified_delta_total",
+    "food_worker.plots",
+    "food_worker.wheat_harvested",
+}
+
 _PRODUCTIVE_OPPORTUNITIES = {
     "animal_farm",
     "crop_farm",
@@ -142,6 +150,7 @@ def record_productive_attempt(
     after: Mapping[str, int],
     *,
     detail: str = "",
+    assigned_role: str = "",
     now: float | None = None,
 ) -> ProductiveAttempt:
     """Persist progress or escalate an unchanged action without inventing work."""
@@ -156,6 +165,10 @@ def record_productive_attempt(
 
     timestamp = time.time() if now is None else float(now)
     delta = _positive_delta(before, after)
+    if kind == "food_production" and assigned_role == "balanced":
+        # Keep incidental harvests in the worker's totals, but don't let
+        # them reset the reserve job's retry delay or mask a stalled run.
+        delta = {key: value for key, value in delta.items() if key in _RESERVE_PROGRESS}
     progressed = bool(delta)
     ledger["attempts"] = int(ledger.get("attempts", 0) or 0) + 1
     ledger["last_kind"] = str(kind)
