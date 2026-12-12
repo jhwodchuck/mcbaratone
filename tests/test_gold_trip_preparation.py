@@ -58,7 +58,7 @@ def test_false_craft_success_stays_home_and_retries_without_spending_trip(worn, 
     assert not worn.dug
 
 
-def test_failed_snapshot_does_not_authorize_preparation(monkeypatch):
+def test_failed_snapshot_does_not_authorize_preparation():
     rows = [{"id": trips.IRON_PICKAXE, "count": 1, "slot": 0, "damage": 1, "max_damage": 250}]
     client = SimpleNamespace(transport=SimpleNamespace(
         dispatch=lambda *args: {"snapshot_valid": False, "inventory": rows}))
@@ -68,3 +68,20 @@ def test_failed_snapshot_does_not_authorize_preparation(monkeypatch):
 def test_worn_twin_does_not_hide_a_ready_tool(worn):
     worn.extra.append({"id": trips.IRON_PICKAXE, "count": 1, "damage": 0, "max_damage": 250})
     assert trips._gold_pickaxe_ready(worn) is True
+
+
+@pytest.mark.parametrize("item,count,enough", [
+    ("oak_planks", 1, False), ("oak_planks", 2, True),
+    ("stick", 1, False), ("stick", 2, True),
+    ("warped_stem", 1, False), ("birch_log", 1, True),
+])
+def test_preparation_needs_a_complete_supported_stick_recipe(worn, item, count, enough):
+    worn.extra = [{"id": "minecraft:" + item, "count": count}]
+    assert trips.gold_trip_due(worn, state(), now=1000) is enough
+
+
+def test_wood_lost_during_preparation_cannot_start_a_gather(worn, monkeypatch, crafted):
+    monkeypatch.setattr(trips, "_stock_pickaxe_materials", lambda *args: worn.extra.clear())
+    worn.ingots = 8
+    assert not trips._ensure_iron_pickaxe(worn, state())
+    assert not crafted

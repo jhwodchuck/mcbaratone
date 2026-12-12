@@ -284,11 +284,22 @@ def has_iron_tier_pickaxe(client: Any) -> bool:
 
 
 def _has_stick_wood(client: Any) -> bool:
-    from .weapon_upkeep import _entries
+    """One full stick recipe, using only families the plank crafter accepts."""
+    from ..common.inventory import _PLANK_WOODS
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from ..inventory_evidence import _carried_slots
 
-    entries = _entries(client)
-    sticks = sum(int(i.get("count", 0) or 0) for i in entries if i.get("id") == "minecraft:stick")
-    return sticks >= 2 or any(str(i.get("id", "")).endswith(("_planks", "_log", "_stem")) for i in entries)
+    try:
+        entries = _carried_slots(client.transport.dispatch("get_inventory", {})) or []
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False
+    planks = {f"minecraft:{wood}_planks" for wood in _PLANK_WOODS}
+    logs = {f"minecraft:{wood}_log" for wood in _PLANK_WOODS}
+    return (sum(i["count"] for i in entries if i["id"] == "minecraft:stick") >= 2
+            or sum(i["count"] for i in entries if i["id"] in planks) >= 2
+            or any(i["count"] and i["id"] in logs for i in entries))
 
 
 def _stock_pickaxe_materials(client: Any, state: Any) -> None:
