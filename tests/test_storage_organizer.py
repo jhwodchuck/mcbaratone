@@ -84,7 +84,8 @@ def test_fetch_missing_planks_uses_only_local_managed_stock(tmp_path, monkeypatc
     item = "minecraft:oak_planks"
     home, source = (0, 64, 0), (2, 64, 2)
     player_owned = (4, 64, 3)
-    for pos, count in [(source, 31), (player_owned, 64), ((2, 25, 2), 64)]:
+    possible_other_half = (4, 64, 4)
+    for pos, count in [(source, 31), (player_owned, 64), (possible_other_half, 64), ((2, 25, 2), 64)]:
         catalog.observe_inventory(pos, [{"slot": 0, "id": item, "count": count}],
                                   dimension="minecraft:overworld", capacity_slots=27, purpose="general_storage")
     catalog.register_container(player_owned, dimension="minecraft:overworld", metadata={"player_owned": True})
@@ -378,6 +379,18 @@ def test_planner_never_touches_player_owned_storage(tmp_path):
     )
 
     assert plan_storage_job(catalog) is None
+
+
+def test_planner_skips_adjacent_half_of_private_chest(tmp_path):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    catalog.register_container((1, 64, 1), dimension="minecraft:overworld",
+                               metadata={"player_owned": True})
+    catalog.observe_inventory((1, 64, 2), [{"slot": 0, "id": "minecraft:bread", "count": 7}],
+                              dimension="minecraft:overworld", capacity_slots=54, purpose="legacy_storage")
+    assert plan_storage_job(catalog) is None
+    catalog.observe_inventory((1, 64, 2), [{"slot": 0, "id": "minecraft:bread", "count": 7}],
+                              dimension="minecraft:the_nether", capacity_slots=27, purpose="legacy_storage")
+    assert plan_storage_job(catalog).dimension == "minecraft:the_nether"
 
 
 def test_planner_never_routes_storage_coordinates_across_dimensions(tmp_path):

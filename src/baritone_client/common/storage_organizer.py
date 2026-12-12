@@ -164,6 +164,20 @@ def _near_home(position: Sequence[float], home: Position) -> bool:
     )
 
 
+def _managed_rows(catalog):
+    """Keep both possible halves of a player-owned chest out of every job."""
+    rows = list(catalog.list_containers())
+    protected = set()
+    for row in rows:
+        if _metadata(row).get("player_owned") is True and row.get("container_type") != "minecraft:barrel":
+            x, y, z = _position(row)
+            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                protected.add((row["dimension"], (x + dx, y, z + dz)))
+    return (row for row in rows if _fleet_managed(row)
+            and (row.get("container_type") == "minecraft:barrel"
+                 or (row["dimension"], _position(row)) not in protected))
+
+
 def plan_storage_job(
     catalog: StorageCatalog,
     *,
@@ -175,9 +189,8 @@ def plan_storage_job(
         dimension = "minecraft:overworld"
     records = [
         record
-        for record in catalog.list_containers()
-        if _fleet_managed(record)
-        and (home is None or _near_home(_position(record), home))
+        for record in _managed_rows(catalog)
+        if (home is None or _near_home(_position(record), home))
         and (dimension is None or str(record["dimension"]) == str(dimension))
     ]
     warehouses = catalog.list_warehouses()
@@ -368,9 +381,9 @@ def _fetch_chest_planks(client: Any, catalog: StorageCatalog, home: Position, ne
     if sum(carried.get(item, 0) for item in PLANK_ITEMS) >= needed:
         return
     sources = []
-    for row in catalog.list_containers():
+    for row in _managed_rows(catalog):
         pos = _position(row)
-        if row["dimension"] != "minecraft:overworld" or not _fleet_managed(row) or not _near_home(pos, home):
+        if row["dimension"] != "minecraft:overworld" or not _near_home(pos, home):
             continue
         inventory = catalog.container_inventory(pos, dimension=row["dimension"])
         planks = sum(inventory.get(item, 0) for item in PLANK_ITEMS)
