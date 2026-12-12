@@ -1,0 +1,323 @@
+"""The wall around the base: where it stands, what it places and when.
+
+Placeholder coordinates only.
+"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from baritone_client.automator import base_lighting, base_wall, house_upkeep
+
+GROUND_Y = 64
+AIR, STONE, GRASS = "minecraft:air", "minecraft:stone", "minecraft:grass_block"
+DEEPSLATE, COBBLE = "minecraft:cobbled_deepslate", "minecraft:cobblestone"
+
+
+class World:
+    """Flat grass at y=64 over stone, a carried pack, and a bridge log."""
+
+    def __init__(self, clock=6000):
+        self.blocks = {}
+        self.ground = {}  # (x, z) -> ground y override
+        self.carried = {DEEPSLATE: 512, "minecraft:oak_door": 2}
+        self.clock = clock
+        self.chat = []
+        self.placed = []
+        self.doors = []
+        self.transport = SimpleNamespace(dispatch=self.dispatch)
+
+    def block(self, x, y, z):
+        if (x, y, z) in self.blocks:
+            return self.blocks[(x, y, z)]
+        top = self.ground.get((x, z), GROUND_Y)
+        return GRASS if y == top else STONE if y < top else AIR
+
+    def dispatch(self, route, payload):
+        if route == "get_block":
+            return {"id": self.block(payload["x"], payload["y"], payload["z"])}
+        if route == "get_state":
+            return {"world_time": self.clock}
+        if route == "chat":
+            self.chat.append(payload["message"])
+            return {}
+        raise AssertionError(f"unexpected route {route}")
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = World()
+
+    def place(_client, x, y, z, block, allow_break=True):
+        assert not allow_break, "the wall never breaks what is already there"
+        if w.carried.get(block, 0) < 1:
+            return False
+        w.carried[block] -= 1
+        w.blocks[(x, y, z)] = block
+        w.placed.append((x, y, z))
+        return True
+
+    def door(_client, x, y, z, item):
+        w.carried[item] -= 1
+        w.blocks[(x, y, z)] = w.blocks[(x, y + 1, z)] = item
+        w.doors.append((x, y, z))
+        return True
+
+    def withdraw(_client, _state, item, target, **_kwargs):
+        w.carried[item] = max(w.carried.get(item, 0), target)
+        w.withdrawn = getattr(w, "withdrawn", []) + [item]
+
+    monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", place)
+    monkeypatch.setattr("baritone_client.common.base._place_north_wall_door", door)
+    monkeypatch.setattr("baritone_client.common.base._house_door_aligned",
+                        lambda _c, x, y, z: w.block(x, y, z).endswith("_door"))
+    monkeypatch.setattr("baritone_client.common.inventory.count_item",
+                        lambda _c, item: w.carried.get(item, 0))
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", withdraw)
+    monkeypatch.setattr("baritone_client.common.inventory.craft", lambda *_a, **_k: False)
+    return w
+
+
+def _state(**extra):
+    custom = {
+        "base_location": [0, GROUND_Y, 0],
+        "structures": {"starter_house": {"origin": [-3, GROUND_Y, -3], "door": [0, GROUND_Y + 1, -3]}},
+        "iron_stockpile": {"entrance": [6, GROUND_Y, 10]},
+    }
+    custom.update(extra)
+    return SimpleNamespace(custom_data=custom)
+
+
+def _finish(world, state, passes=40):
+    details = []
+    for _ in range(passes):
+        _placed, _open, detail = base_wall.build_wall(world, state, now=1000.0)
+        details.append(detail)
+        if state.custom_data[base_wall.KEY].get("finished"):
+            break
+    return details
+
+
+# -- where it stands ----------------------------------------------------------
+def test_the_ring_encloses_the_house_the_mine_entrance_and_the_storehouse():
+    state = _state(storehouse={"origin": [8, GROUND_Y, -14]})
+    x0, z0, x1, z1, _y = base_wall.wall_bounds(state)
+
+    for point in base_lighting.base_points(state):
+        assert x0 < point[0] < x1 and z0 < point[2] < z1
+    assert (6, GROUND_Y, 10) in base_lighting.base_points(state)
+    assert (14, GROUND_Y, -6) in base_lighting.base_points(state), "storehouse far corner"
+
+
+def test_the_ring_visits_each_border_column_once():
+    bounds = (0, 0, 9, 6, GROUND_Y)
+    ring = base_wall.ring_columns(bounds)
+
+    assert len(ring) == len(set(ring)) == 2 * 10 + 2 * 5
+    assert all(x in (0, 9) or z in (0, 6) for x, z in ring)
+
+
+def test_no_wall_when_it_would_cut_through_a_spread_out_base():
+    # Both features are real (within the outlier radius) but further apart
+    # than the widest zone, so a ring would cut through one of them.
+    reach = base_lighting.OUTLIER_RADIUS - 2
+    state = _state(homestead_anchor=[-reach, GROUND_Y, 0])
+    state.custom_data["iron_stockpile"]["entrance"] = [reach, GROUND_Y, 0]
+    assert 2 * reach > base_lighting.MAX_SPAN
+
+    assert base_wall.wall_bounds(state) is None
+
+
+def test_gates_face_north_and_south_in_line_with_the_house_door():
+    state = _state()
+    x0, z0, x1, z1, _y = bounds = base_wall.wall_bounds(state)
+
+    assert base_wall.gate_columns(state, bounds) == [(0, z0), (0, z1)]
+
+
+# -- what a pass places --------------------------------------------------------
+def test_a_pass_is_bounded_and_the_next_one_carries_on(world):
+    state = _state()
+
+    placed, still_open, detail = base_wall.build_wall(world, state, now=1000.0)
+
+    assert placed == base_wall.BATCH and still_open == 0
+    assert state.custom_data[base_wall.KEY]["cursor"] > 0
+    assert len(set(world.placed)) == base_wall.BATCH
+    base_wall.build_wall(world, state, now=1001.0)
+    assert len(set(world.placed)) == 2 * base_wall.BATCH, "a second pass never repeats the first"
+
+
+def test_passes_finish_a_two_high_wall_with_a_door_in_each_gate(world):
+    state = _state()
+    x0, z0, x1, z1, _y = bounds = base_wall.wall_bounds(state)
+    ring = base_wall.ring_columns(bounds)
+    gates = base_wall.gate_columns(state, bounds)
+
+    details = _finish(world, state)
+
+    record = state.custom_data[base_wall.KEY]
+    assert record["finished"] and "ring finished" in details[-1]
+    for x, z in ring:
+        if (x, z) in gates:
+            assert world.block(x, GROUND_Y + 1, z).endswith("_door")
+        else:
+            assert world.block(x, GROUND_Y + 1, z) == world.block(x, GROUND_Y + 2, z) == DEEPSLATE
+    assert len(world.doors) == 2
+    assert record["next_check"] == 1000.0 + base_wall.RECHECK_DONE
+    assert not world.block(1, GROUND_Y + 1, 1).startswith("minecraft:cobbled"), "nothing inside the ring"
+
+
+def test_the_wall_follows_a_hillside(world):
+    state = _state()
+    x0, z0, _x1, _z1, _y = base_wall.wall_bounds(state)
+    world.ground[(x0, z0)] = GROUND_Y + 3
+    world.ground[(x0 + 1, z0)] = GROUND_Y - 2
+
+    _finish(world, state)
+
+    assert world.block(x0, GROUND_Y + 4, z0) == world.block(x0, GROUND_Y + 5, z0) == DEEPSLATE
+    assert world.block(x0 + 1, GROUND_Y - 1, z0) == world.block(x0 + 1, GROUND_Y, z0) == DEEPSLATE
+
+
+def test_trees_and_rock_count_as_wall_and_water_or_the_unknown_is_a_gap(world):
+    state = _state()
+    x0, z0, _x1, _z1, _y = base_wall.wall_bounds(state)
+    trunk, rock, pond, unloaded = (x0 + 2, z0), (x0 + 3, z0), (x0 + 4, z0), (x0 + 5, z0)
+    for dy in (1, 2, 3):
+        world.blocks[(trunk[0], GROUND_Y + dy, trunk[1])] = "minecraft:oak_log"
+    world.blocks[(rock[0], GROUND_Y + 1, rock[1])] = STONE
+    world.ground[pond] = GROUND_Y - 1
+    world.blocks[(pond[0], GROUND_Y, pond[1])] = "minecraft:water"
+    world.blocks[(unloaded[0], GROUND_Y + base_wall.MAX_DROP, unloaded[1])] = "minecraft:void_air"
+
+    base_wall.build_wall(world, state, now=1000.0)
+
+    for x, z in (trunk, pond, unloaded):
+        assert not [cell for cell in world.placed if cell[0] == x and cell[2] == z]
+    assert (rock[0], GROUND_Y + 2, rock[1]) in world.placed, "only the open cell above the rock"
+    assert (rock[0], GROUND_Y + 1, rock[1]) not in world.placed
+
+
+def test_gaps_are_counted_for_the_lap(world):
+    state = _state()
+    x0, z0, _x1, _z1, _y = base_wall.wall_bounds(state)
+    world.ground[(x0 + 4, z0)] = GROUND_Y - 1
+    world.blocks[(x0 + 4, GROUND_Y, z0)] = "minecraft:water"
+
+    _finish(world, state)
+
+    record = state.custom_data[base_wall.KEY]
+    assert record["finished"] and record["last_lap_gaps"] == 1
+
+
+def test_stone_is_fetched_from_home_when_the_pack_runs_short(world):
+    world.carried = {"minecraft:oak_door": 2}
+    state = _state()
+
+    placed, _open, _detail = base_wall.build_wall(world, state, now=1000.0)
+
+    assert placed == base_wall.BATCH and world.withdrawn[0] == DEEPSLATE
+
+
+def test_baritone_is_told_to_route_through_the_doors(world):
+    base_wall.build_wall(world, _state(), now=1000.0)
+
+    setting = [message for message in world.chat if "blocksToAvoidBreaking" in message]
+    assert setting, "Baritone must not tunnel through the wall"
+    listed = setting[0].split(" ", 2)[2].split(",")
+    assert {DEEPSLATE, COBBLE, "minecraft:chest", "minecraft:furnace", "minecraft:crafting_table"} <= set(listed)
+
+
+def test_without_a_door_the_gate_stays_open_and_is_retried_soon(world, monkeypatch):
+    world.carried = {DEEPSLATE: 512}
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers",
+                        lambda *_a, **_k: None)  # no door banked at home either
+    state = _state()
+
+    while "finished" not in state.custom_data.get(base_wall.KEY, {}):  # one lap
+        base_wall.build_wall(world, state, now=1000.0)
+
+    record = state.custom_data[base_wall.KEY]
+    assert not record.get("finished") and "open" in record["gates"].values()
+    assert record["next_check"] == 1000.0 + base_wall.RECHECK_PENDING
+
+
+def test_a_lap_that_places_nothing_backs_off_so_other_upkeep_gets_a_turn(world, monkeypatch):
+    world.carried = {DEEPSLATE: 512}
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers",
+                        lambda *_a, **_k: None)
+    state = _state()
+    _finish(world, state)  # the stone is laid; both gates still lack a door
+    ring = len(base_wall.ring_columns(base_wall.wall_bounds(state)))
+
+    for _ in range(ring // base_wall.SEGMENT + 2):
+        _placed, _open, detail = base_wall.build_wall(world, state, now=1000.0)
+        if state.custom_data[base_wall.KEY].get("stalled"):
+            break
+
+    record = state.custom_data[base_wall.KEY]
+    assert record["stalled"] and not record["finished"] and "backing off" in detail
+    assert not [cell for cell in world.placed if cell[1] > GROUND_Y + base_wall.HEIGHT], \
+        "later laps must not stack the wall on itself"
+    assert record["next_check"] == 1000.0 + base_wall.RECHECK_DONE
+
+
+# -- when it runs -------------------------------------------------------------
+@pytest.mark.parametrize("clock,due", [(6000, True), (10999, True), (11000, False), (18000, False),
+                                       (24000 * 2 + 3000, True), (None, True), ("13000", True)])
+def test_the_wall_is_built_only_by_day(clock, due):
+    assert base_wall.wall_due(_state(), SimpleNamespace(world_time=clock), now=1000.0) is due
+
+
+def test_a_finished_wall_waits_for_its_recheck():
+    state = _state(base_wall={"next_check": 5000.0})
+    signals = SimpleNamespace(world_time=6000)
+
+    assert not base_wall.wall_due(state, signals, now=1000.0)
+    assert base_wall.wall_due(state, signals, now=6000.0)
+
+
+def _upkeep_signals(**overrides):
+    values = dict(health=20.0, food=20, nearby_hostiles=0, world_time=6000, observed=True,
+                  entities_observed=True, safe_for_local_work=True)
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _repaired_state(**extra):
+    import time
+
+    state = _state(**extra)
+    house = state.custom_data["structures"]["starter_house"]
+    house.update(repaired=True, structure_checked_at=time.time())
+    state.custom_data["base_lighting"] = {"next_check": 4102444800.0}
+    return state
+
+
+def test_house_upkeep_offers_the_wall_once_the_base_is_lit(monkeypatch):
+    monkeypatch.setattr(house_upkeep, "house_upkeep_allowed", lambda _s: True)
+    offered = house_upkeep.select_house_upkeep_opportunity(_repaired_state(), _upkeep_signals(), True)
+
+    assert offered is not None and offered.score == base_wall.SCORE and "wall" in offered.reason
+
+
+def test_house_upkeep_runs_the_wall_by_day_and_skips_it_at_night(world, monkeypatch):
+    monkeypatch.setattr("baritone_client.automator.storehouse.storehouse_wanted", lambda *_a: False)
+    monkeypatch.setattr("baritone_client.automator.stone_house.reclad_wanted", lambda *_a: False)
+    monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda _c: {})
+    monkeypatch.setattr("baritone_client.automator.base_lighting.light_base", lambda *_a: (0, 0, "lit"))
+
+    ok, detail, before, after = house_upkeep.run_house_upkeep(world, _repaired_state())
+    assert ok and "base wall placed" in detail and after - before == base_wall.BATCH
+
+    world.clock = 15000
+    world.placed.clear()
+    _ok, detail, *_ = house_upkeep.run_house_upkeep(world, _repaired_state())
+    assert world.placed == [] and "base wall" not in detail
+
+
+def test_lighting_searches_for_torches_past_the_corners_of_the_widest_zone():
+    half_diagonal = base_lighting.MAX_SPAN / 2 * 2 ** 0.5
+
+    assert base_lighting.TORCH_SEARCH > half_diagonal

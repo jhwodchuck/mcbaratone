@@ -12,6 +12,13 @@ from baritone_client.common import (
     storage_catalog,
 )
 
+
+@pytest.fixture(autouse=True)
+def _wall_finished(monkeypatch):
+    """These cases cover work offered once the base wall is finished."""
+    monkeypatch.setattr("baritone_client.automator.base_wall.wall_due", lambda *_a, **_k: False)
+
+
 ORIGIN = (100, 64, 100)  # placeholder house origin
 PLANK, COBBLE = "minecraft:oak_planks", "minecraft:cobblestone"
 ANDESITE, GRANITE, DIORITE = "minecraft:andesite", "minecraft:granite", "minecraft:diorite"

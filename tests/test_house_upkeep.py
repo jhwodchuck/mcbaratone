@@ -64,6 +64,7 @@ def test_repaired_house_offers_lighting_only_when_due():
     assert offered is not None and "dark spots" in offered.reason
 
     state.custom_data["base_lighting"] = {"next_check": 4102444800.0}  # far future
+    state.custom_data["base_wall"] = {"next_check": 4102444800.0}
     assert house_upkeep.select_house_upkeep_opportunity(
         state, _signals(), cooldown_ready=True
     ) is None

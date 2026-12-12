@@ -13,6 +13,13 @@ from baritone_client.common import (
     storage_catalog,
 )
 
+
+@pytest.fixture(autouse=True)
+def _wall_finished(monkeypatch):
+    """These cases cover work offered once the base wall is finished."""
+    monkeypatch.setattr("baritone_client.automator.base_wall.wall_due", lambda *_a, **_k: False)
+
+
 HOUSE = (100, 64, 100)  # placeholder starter house origin
 ANCHOR = (103, 65, 103)  # placeholder base_location inside the house
 GROUND_Y = 64
