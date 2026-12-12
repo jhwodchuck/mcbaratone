@@ -148,6 +148,20 @@ def iron_stock(client: Any, state: Any) -> int:
     return _count(client, IRON_INGOT) + _count(client, RAW_IRON) + banked_iron(client, state)
 
 
+#: Mobs spawn in the open from dusk; the walk to the mine starts in daylight.
+DEPARTURE_DAY_END = 12000
+
+
+def _night(live) -> bool:
+    """Only a reported night holds a trip: an unknown clock keeps the old behaviour.
+
+    Live A1 2026-12-12: three gold trips in a row were driven back by
+    creepers, zombies and skeletons on the walk out at night.
+    """
+    value = live.get("world_time")
+    return type(value) is int and value >= 0 and value % 24000 >= DEPARTURE_DAY_END
+
+
 def _departure_stock(client, state, signals):
     """One validated snapshot for both equipment and carried stock."""
     from ..common.tunnel_miner import TunnelMiner, IRON_TIER_PICKAXES
@@ -170,6 +184,7 @@ def _departure_stock(client, state, signals):
             or live.get("dimension") not in ("minecraft:overworld", "overworld")
             or live["health"] < HEALTH_MIN
             or int(live.get("food_level", live.get("food", 0)) or 0) < FOOD_MIN
+            or _night(live)
             or (signals is None and guard.hostiles(live))
         ):
             return None
@@ -590,8 +605,7 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None,
 def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Optional[float], stock=None):
     from ..common.navigation import goto
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
-    from ..common.tunnel_miner import MineAbort, TunnelMiner, route_travel_seconds
-    from ..common.tunnel_planner import loop_erase
+    from ..common.tunnel_miner import MineAbort, TunnelMiner, route_travel_seconds, saved_route
     from .armor_recovery import _home, _smelt_raw_iron
     from .mining_checkpoint import checkpoint_progress
 
@@ -654,9 +668,17 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         return done(False, "saved-house doorway is not safe for mine travel", retry_after=600.0)
     rec["entrance"] = list(entrance)
     spine: List[Tuple[int, int, int]] = [tuple(c) for c in rec.get("spine", [])] or [entrance]
+    if spine[0] != entrance:
+        # Reaching an underground first step means an overland walk, often
+        # through a cave. A route must begin where the bot can walk in.
+        print(f"IRON SUPPLY: saved route starts at {spine[0]}, not the entrance {entrance}; "
+              "digging a fresh descent from the entrance")
+        rec["route_resets"] = int(rec.get("route_resets", 0) or 0) + 1
+        spine = [entrance]
     from ..common.tunnel_travel_defense import intact_route_start
 
     start = intact_route_start(spine, lambda cell: _block(client, *cell))
+    skipped = spine[:start]  # kept in the saved route: the entrance stays its start
     if start:
         # Walk to the intact part; the entrance height still anchors the miner.
         print(f"IRON SUPPLY: saved route lost its floor near the entrance; starting at step {start} {spine[start]}")
@@ -706,7 +728,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     finally:
-        rec["spine"] = [list(c) for c in loop_erase(miner.trail)][-400:]
+        rec["spine"] = saved_route(skipped + list(miner.trail))
     trip.mine_stop = reason or "done"
     returned = reason != "died" and miner.retreat()
     trip.returned = returned

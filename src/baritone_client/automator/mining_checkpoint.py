@@ -15,7 +15,9 @@ def checkpoint_progress(client, state, record, *, interval=60.0):
         writer = getattr(state, "save_checkpoint", None)
         if now - last < interval or not callable(writer):
             return
-        record["spine"] = [list(cell) for cell in trail][-400:]
+        from ..common.tunnel_miner import saved_route
+
+        record["spine"] = saved_route(trail)
         writer(get_inventory(client))
         last = now
 

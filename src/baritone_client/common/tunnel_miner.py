@@ -47,6 +47,7 @@ DIGGING_JUNK = frozenset(
 TORCH_EVERY = 7
 #: Kept inside the planner's window: a cell more than 6 blocks from the bot is unplannable.
 PLAN_MOVES = 5
+#: Cells of route kept between trips, counted from the surface entrance.
 MAX_TRAIL = 400
 #: Steps a trip may back up its own tunnel when no ore plans from the cell it is in.
 BACKTRACK_STEPS = 6
@@ -398,7 +399,8 @@ class TunnelMiner:
         self.step(move.to)
         self.own.update(move.required)
         self._protected_floor_cells.add((move.to[0], move.to[1] - 1, move.to[2]))
-        self.trail = loop_erase(self.trail + [move.to])[-MAX_TRAIL:]
+        # Never trimmed in a trip: retreat needs the whole way back.
+        self.trail = loop_erase(self.trail + [move.to])
         self.stats.moves += 1
         self._since_torch += 1
         self.torch(move.frm, move.to)
@@ -731,7 +733,19 @@ class TunnelMiner:
             self.execute(path[:PLAN_MOVES])
 
 
+def saved_route(trail: Sequence[Cell]) -> List[List[int]]:
+    """The route kept between trips: entrance first, trimmed at the far end.
+
+    A saved route is only usable from its first cell, the surface entrance.
+    Live A1 2026-12-12: routes were trimmed to their newest 400 cells, so a
+    long tunnel lost its entrance. The saved route then began 12 blocks
+    underground, 37 m from the entrance, and every trip walked overland to
+    reach it, past a cave, and was stopped by mobs at night.
+    """
+    return [list(cell) for cell in loop_erase([tuple(cell) for cell in trail])[:MAX_TRAIL]]
+
+
 __all__ = [
     "DIGGING_JUNK", "HOSTILES", "IRON_TIER_PICKAXES", "MineAbort", "RouteBroken", "TripStats", "TunnelMiner", "free_slots",
-    "own_cells_of",
+    "own_cells_of", "saved_route",
 ]
