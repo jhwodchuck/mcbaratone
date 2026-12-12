@@ -174,13 +174,49 @@ def supply_due(client: Any, state: Any, signals: Any = None, *, now: Optional[fl
 
 
 def gold_trip_due(client: Any, state: Any, *, now: Optional[float] = None) -> bool:
-    """A trip for gold alone: rested, with an iron-tier pickaxe and no ward."""
+    """Allow home preparation before requiring the tool needed for departure."""
     from ..common.piglin_ward import gold_wanted
+    from .armor_recovery import _home
 
     current = time.time() if now is None else float(now)
     if current < float(_record(state).get("gold_next", 0) or 0):
         return False
-    return has_iron_tier_pickaxe(client) and gold_wanted(client, state)
+    ready = _gold_pickaxe_ready(client)
+    if ready is None:
+        return False
+    if not ready:
+        # Preparation already knows how to smelt and craft a replacement.
+        # A usable stone tool can satisfy routine kit checks indefinitely.
+        if (_home(state) is None or not _has_stick_wood(client)
+                or _count(client, IRON_INGOT) + _count(client, RAW_IRON) < IRON_PICKAXE_MIN_INGOTS):
+            return False
+    return gold_wanted(client, state)
+
+
+def _gold_pickaxe_ready(client: Any) -> Optional[bool]:
+    """Unknown durability cannot authorize a trip or a speculative duplicate."""
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from ..common.tunnel_miner import IRON_TIER_PICKAXES, PICKAXE_RETURN_RESERVE
+    from ..inventory_evidence import _carried_slots
+
+    try:
+        slots = _carried_slots(client.transport.dispatch("get_inventory", {}))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return None
+    if not slots:
+        return None
+    unknown = False
+    for item in slots:
+        if item["id"] not in IRON_TIER_PICKAXES or not item["count"]:
+            continue
+        maximum, damage = item.get("max_damage"), item.get("damage")
+        if type(maximum) is not int or type(damage) is not int or not 0 <= damage < maximum:
+            unknown = True
+        elif maximum - damage > PICKAXE_RETURN_RESERVE:
+            return True
+    return None if unknown else False
 
 
 # -- entrance ---------------------------------------------------------------
@@ -506,6 +542,8 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
 
     if reason := prepare_iron_inventory(client, state):
         return done(False, reason, retry_after=600.0)
+    if trip.kind == "gold" and _gold_pickaxe_ready(client) is None:
+        return done(False, "gold trip pickaxe durability unverified", retry_after=600.0)
     if made := _ensure_iron_pickaxe(client, state):
         print(f"IRON SUPPLY: {made}")
     if _count(client, TORCH) < MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
@@ -518,6 +556,8 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
             raise
         except Exception as exc:
             print(f"IRON SUPPLY: could not make torches ({exc})")
+    if trip.kind == "gold" and not _gold_pickaxe_ready(client):
+        return done(False, "gold requires a durable iron-tier pickaxe", retry_after=600.0)
     lit = _count(client, TORCH) >= MIN_TORCHES
     saved_spine = rec.get("spine", [])
     if not lit and saved_spine and min(c[1] for c in saved_spine) < saved_spine[0][1] - 12:
