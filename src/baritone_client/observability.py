@@ -60,6 +60,7 @@ _HISTORY_FIELDS = {
     "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
     "job_outcome": "kind outcome detail duration_ms before after",
     "tunnel_corridor_refused": "reason position deviation_m",
+    "tunnel_waypoint": "reason outcome position target beyond returning",
     "tunnel_defense_start": "defense_id entity_type distance_m position deviation_m",
     "tunnel_defense_end": "defense_id entity_type position deviation_m abort_reason",
     "farm_plot_rejected": "origin reason check water farmland crops unread",
@@ -151,7 +152,7 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
             value = value[:200]
         elif key in ("items", "delta") and isinstance(value, dict):
             value = {k[:96]: v for k, v in value.items() if type(v) is int}
-        elif key in ("chest", "position", "origin") and isinstance(value, list):
+        elif key in ("chest", "position", "origin", "target", "beyond") and isinstance(value, list):
             if len(value) != 3 or any(type(n) not in (int, float) for n in value):
                 continue
         elif value is not None and not isinstance(value, (bool, int, float)):

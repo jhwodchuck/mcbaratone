@@ -73,6 +73,20 @@ def test_stock_and_cooldown_are_independent(bot):
     assert trace.mining_stock is None
 
 
+def test_resumed_empty_trip_reports_effective_retry_and_no_stale_rest(bot):
+    stock = {"last_attempt": 500, "gold_failures": 3,
+             "gold_retry": 1100, "gold_next": 500 + trips.GOLD_TRIP_REST}
+    trace = decide(bot, state({trips.KEY: stock}))
+    gate = gates(trace)["gold_trip"]
+    assert gate["not_before"] == gate["gold_retry"] == 1100
+    assert "gold_next" not in gate
+    later = trace._gates(1101, None, {"gold_trip": 1150}, stock, 32)["gold_trip"]
+    assert later["not_before"] == 1150
+    assert "gold_next" not in later and "gold_retry" not in later
+    stock["last_attempt"] = 300
+    assert gates(trace)["gold_trip"]["not_before"] == stock["gold_next"]
+
+
 def test_signals_can_block_before_observation(bot, monkeypatch):
     monkeypatch.setattr(bot, "dispatch", lambda *args: pytest.fail("extra read"))
     result = gates(decide(bot, state(), health=14))
