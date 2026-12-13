@@ -111,3 +111,43 @@ def test_airborne_recenter_is_not_an_arrival(world, monkeypatch):
     with pytest.raises(tunnel_miner.MineAbort, match="blocked while recovering"):
         miner.descend(STAIRS)
     assert len(calls) == 2 and not visits and events[-1][1]["outcome"] == "missed"
+
+
+@pytest.mark.parametrize("failure", [None, "no_floor", "blocked_head", "no_motion"])
+def test_turn_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure):
+    _open_spine(world, STAIRS)
+    for y in range(67, 70):
+        world.blocks.pop((-3, y, 0), None)
+    if failure == "no_floor":
+        world.blocks.pop((-3, 66, 0))
+    if failure == "blocked_head":
+        world.blocks[-3, 69, 0] = "minecraft:stone"
+    miner = make_miner(world, spine=STAIRS)
+    goals, visits, events = [], [], []
+    monkeypatch.setattr(miner, "_record_passage", lambda live, _: visits.append(live["cell"]))
+    monkeypatch.setattr(tunnel_waypoint.observability, "emit_diagnostic",
+                        lambda kind, **fields: events.append(fields))
+
+    def walk(client, *target, **kwargs):
+        assert world.allow_break == "false" and kwargs["on_defense"]
+        goals.append(target)
+        if target == STAIRS[2] and (len(goals) == 2 or failure == "no_motion"):
+            world.pos = (-3, 68, 0)
+            world.state_extra = dict(lip(), position=dict(x=-2.17, y=68, z=0.5))
+            return True
+        x, y, z = target
+        world.state_extra = dict(lip(), position=dict(x=x + 0.5, y=y, z=z + 0.5))
+        return world.goto(client, *target, **kwargs)
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    if failure:
+        with pytest.raises(tunnel_miner.MineAbort):
+            miner.descend(STAIRS)
+        assert goals == STAIRS[1:3] + ([STAIRS[2]] if failure == "no_motion" else [])
+        assert visits == [STAIRS[1]]
+    else:
+        miner.descend(STAIRS)
+        assert goals == [STAIRS[1], STAIRS[2], STAIRS[2], STAIRS[3]]
+        assert visits == STAIRS[1:]
+        assert events[-1]["reason"] == "recenter_turn" and events[-1]["outcome"] == "verified"
+    assert not world.dug and world.allow_break == "true"
