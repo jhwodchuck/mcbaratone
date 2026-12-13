@@ -35,6 +35,7 @@ public class GetScreenCommandHandler extends AsyncCommandHandler {
 
                 JsonObject data = new JsonObject();
                 data.addProperty("sync_id", handler.containerId);
+                data.addProperty("cursor_empty", handler.getCarried().isEmpty());
                 data.addProperty("type", handler.getClass().getSimpleName());
 
                 JsonArray slots = new JsonArray();

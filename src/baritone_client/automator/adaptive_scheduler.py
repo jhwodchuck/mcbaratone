@@ -19,7 +19,7 @@ from ..common.navigation import find_nearby_block, goto
 from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
-from . import iron_stockpile, mining_prep
+from . import gear_recycling, iron_stockpile, mining_prep
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
     role_focused_candidates,
@@ -35,6 +35,7 @@ from .local_opportunity import (
     local_work_blockers,
     local_work_hold_reason,
     record_opportunity_result,
+    JOB_COOLDOWNS, scheduler_runtime,
 )
 from .safety_recovery import run_self_defense
 from .objective import Objective
@@ -432,30 +433,7 @@ def score_phase(phase: Phase, signals: GameSignals) -> PhaseScore:
 class AdaptiveScheduler:
     """Select explainable live objectives and recurring local farm work."""
 
-    _COOLDOWNS = {
-        OpportunityKind.ANIMAL_FARM: 300.0,
-        OpportunityKind.CROP_FARM: 180.0,
-        OpportunityKind.WOOD_FARM: 60.0,
-        OpportunityKind.IRON_MINE: 120.0,
-        OpportunityKind.IRON_REFILL: 120.0,
-        OpportunityKind.GOLD_TRIP: 120.0,
-        OpportunityKind.MINING_PREP: 300.0,
-        OpportunityKind.FOOD_RECOVERY: 60.0,
-        OpportunityKind.FOOD_PRODUCTION: 120.0,
-        OpportunityKind.END_SUPPLY: 600.0,
-        OpportunityKind.NETHER_SUPPLY: 300.0,
-        OpportunityKind.ENCHANTING_XP: 300.0,
-        OpportunityKind.DIMENSION_ENTRY: 120.0,
-        OpportunityKind.ENCHANTING_MATERIAL: 180.0,
-        OpportunityKind.END_FRONTIER: 600.0,
-        OpportunityKind.END_CITY_ROUTE: 300.0,
-        OpportunityKind.STORAGE_MAINTENANCE: 120.0,
-        OpportunityKind.ARMOR_UPKEEP: 120.0,
-        # A full survey is 168 get_block round-trips; unlike armour this is
-        # not urgent survival work, so it can wait far longer between checks.
-        OpportunityKind.HOUSE_UPKEEP: 600.0,
-        OpportunityKind.PACK_UPKEEP: 300.0,
-    }
+    _COOLDOWNS = JOB_COOLDOWNS
     _BORROWED_SPECIALTY_COOLDOWN = 300.0
 
     def __init__(self, client: Any, resources: Any, state: Any):
@@ -610,6 +588,8 @@ class AdaptiveScheduler:
             iron_stockpile.select_mining_job(self.client, self.state, signals, current_time, self._cooldown_ready, trace),
             mining_prep.select_mining_prep(self.client, self.state, signals, current_time, self._cooldown_ready, trace),
             house_upkeep.select_house_upkeep_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.HOUSE_UPKEEP, current_time)),
+            house_upkeep.select_wall_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.BASE_WALL, current_time)),
+            gear_recycling.select_gear_recycling(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.GEAR_RECYCLING, current_time)),
             pack_upkeep.select_pack_opportunity(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.PACK_UPKEEP, current_time)),
         ):
             if upkeep is not None:
@@ -732,8 +712,13 @@ class AdaptiveScheduler:
                     self.client, self.state, opportunity.kind, self._cooldown_ready))
             elif opportunity.kind is OpportunityKind.ARMOR_UPKEEP:
                 result = OpportunityResult(opportunity, *armor_upkeep.run_armor_upkeep(self.client, self.state))
+            elif opportunity.kind is OpportunityKind.BASE_WALL:
+                result = OpportunityResult(opportunity, *house_upkeep.run_wall_upkeep(self.client, self.state))
+            elif opportunity.kind is OpportunityKind.GEAR_RECYCLING:
+                result = OpportunityResult(opportunity, *gear_recycling.run_gear_recycling(self.client, self.state))
             elif opportunity.kind is OpportunityKind.HOUSE_UPKEEP:
-                result = OpportunityResult(opportunity, *house_upkeep.run_house_upkeep(self.client, self.state))
+                options = {"lighting": True} if opportunity.target_item == "minecraft:torch" else {}
+                result = OpportunityResult(opportunity, *house_upkeep.run_house_upkeep(self.client, self.state, **options))
             elif opportunity.kind is OpportunityKind.PACK_UPKEEP:
                 result = OpportunityResult(opportunity, *pack_upkeep.run_pack_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.SELF_DEFENSE:
@@ -774,15 +759,8 @@ class AdaptiveScheduler:
         return result
 
     def _runtime(self) -> Dict[str, Any]:
-        custom = getattr(self.state, "custom_data", None)
-        if not isinstance(custom, dict):
-            custom = {}
-            self.state.custom_data = custom
-        runtime = custom.setdefault("adaptive_scheduler", {})
-        if not isinstance(runtime, dict):
-            runtime = {}
-            custom["adaptive_scheduler"] = runtime
-        return runtime
+        return scheduler_runtime(self.state)
+
     def _cooldown_ready(self, kind: OpportunityKind, now: float) -> bool:
         return food_opportunity.cooldown_ready(self._runtime(), kind, now, {kind: retry_cooldown(self.state, kind.value, self._COOLDOWNS[kind])})
 

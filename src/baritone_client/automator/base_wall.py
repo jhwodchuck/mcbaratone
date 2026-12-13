@@ -42,8 +42,9 @@ DOORS = ("minecraft:oak_door", "minecraft:spruce_door", "minecraft:birch_door",
 BATCH = 24
 #: Ring columns read per pass, about 12 block reads each.
 SEGMENT = 32
-#: Below base lighting (150), above house repair (110) and the storehouse.
-SCORE = 140
+#: Close the perimeter before optional gold mining. Yield to kit and food work.
+SCORE = 180
+MAINTENANCE_SCORE = 140
 #: Ground more than this far from the base's level is a cliff, not a wall site.
 MAX_DROP = 10
 #: The wall is laid only in daylight: it stands on the dark edge of the base.
@@ -54,7 +55,6 @@ RECHECK_DONE = 1800.0
 GATE_INSET = 2
 
 Column = Tuple[int, int]
-_LIQUIDS = ("water", "lava", "bubble_column")
 #: Already a barrier: trees and anything a mob cannot walk through.
 _STANDING = ("log", "wood", "leaves", "stem")
 
@@ -105,6 +105,27 @@ def gate_columns(state: Any, bounds: Sequence[int]) -> List[Column]:
     return [(x, z0), (x, z1)]
 
 
+def _lap_start(state, bounds, ring):
+    """Begin near the mine. Freeze the offset for the entire survey."""
+    mine = _custom(state).get("iron_stockpile")
+    entrance = mine.get("entrance") if isinstance(mine, Mapping) else None
+    if not isinstance(entrance, (list, tuple)) or len(entrance) != 3:
+        return 0
+    x, _, z = entrance
+    x0, z0, x1, z1 = bounds[:4]
+    if type(x) is not int or type(z) is not int or not (x0 < x < x1 and z0 < z < z1):
+        return 0
+    nearest = min(range(len(ring)), key=lambda i: (ring[i][0] - x)**2 + (ring[i][1] - z)**2)
+    return (nearest - BATCH // (2 * HEIGHT)) % len(ring)
+
+
+def _barrier(block: str) -> bool:
+    from ..common.tunnel_planner import is_support
+
+    return (block in MATERIALS or is_support(block)
+            or block.endswith(("_log", "_wood", "_leaves", "_stem", "_planks")))
+
+
 def _block(client: Any, x: int, y: int, z: int) -> str:
     try:
         return str(client.transport.dispatch("get_block", {"x": x, "y": y, "z": z}).get("id", ""))
@@ -121,14 +142,12 @@ def column_ground(client: Any, column: Column, y_hint: int) -> Optional[int]:
             return None  # unloaded or unknown: never guess
         if block in _AIRLIKE or any(token in block for token in _STANDING):
             continue
-        if any(token in block for token in _LIQUIDS):
-            return None  # a wall cannot stand on water or lava
-        return y
+        return y if _barrier(block) else None
     return None  # a cliff or a pit deeper than the base's level allows
 
 
 def wall_cells(client: Any, column: Column, y_hint: int,
-               ground: Optional[int] = None) -> Optional[List[Tuple[int, int, int]]]:
+               ground: Optional[int] = None, height: int = HEIGHT) -> Optional[List[Tuple[int, int, int]]]:
     """The open cells this column still needs, lowest first; None if unbuildable.
 
     Pass the column's saved ``ground`` once a wall may stand on it: measured
@@ -140,14 +159,52 @@ def wall_cells(client: Any, column: Column, y_hint: int,
         ground = column_ground(client, column, y_hint)
         if ground is None:
             return None
+    if not _barrier(_block(client, x, ground, z)):
+        return None  # saved ground can be lost or become fluid
     needed = []
-    for y in range(ground + 1, ground + 1 + HEIGHT):
+    for y in range(ground + 1, ground + 1 + height):
         block = _block(client, x, y, z)
         if not block or block == "minecraft:void_air":
             return None
-        if block in _AIRLIKE or any(token in block for token in _LIQUIDS):
+        if block in _AIRLIKE:
             needed.append((x, y, z))
+        elif not _barrier(block):
+            return None
     return needed
+
+
+def _outer_height(client, column, bounds, ground):
+    """An uphill approach must still face a two-block rise. Flag cliffs."""
+    x, z = column
+    x0, z0, x1, z1 = bounds[:4]
+    outside = []
+    if x in (x0, x1):
+        outside.append((x - 1 if x == x0 else x + 1, z))
+    if z in (z0, z1):
+        outside.append((x, z - 1 if z == z0 else z + 1))
+    height = HEIGHT
+    for ox, oz in outside:
+        for dy in (1, 2, 3):
+            block = _block(client, ox, ground + dy, oz)
+            if block in _AIRLIKE:
+                continue
+            if not _barrier(block) or dy == 3:
+                return None
+            height = max(height, HEIGHT + dy)
+    return height
+
+
+def _safe_to_place(client):
+    """Preparing materials can take a long time. Refresh before placement."""
+    try:
+        live = client.transport.dispatch("get_state", {})
+        clock = live.get("world_time")
+        return (type(clock) is int and clock >= 0 and clock % 24000 < DAY_END
+                and live.get("dimension") == "minecraft:overworld"
+                and live.get("is_dead") is False and live.get("health", 0) >= 16
+                and live.get("food_level", 0) >= 14)
+    except Exception:
+        return False
 
 
 def wall_due(state: Any, signals: Any, *, now: Optional[float] = None) -> bool:
@@ -158,8 +215,8 @@ def wall_due(state: Any, signals: Any, *, now: Optional[float] = None) -> bool:
     except (TypeError, ValueError):
         next_check = 0.0
     clock = getattr(signals, "world_time", None)
-    night = type(clock) is int and clock > 0 and clock % 24000 >= DAY_END
-    return (not night and (time.time() if now is None else float(now)) >= next_check
+    daylight = type(clock) is int and clock >= 0 and clock % 24000 < DAY_END
+    return (daylight and (time.time() if now is None else float(now)) >= next_check
             and wall_bounds(state) is not None)
 
 
@@ -222,31 +279,56 @@ def _avoid_breaking_the_wall(client: Any) -> None:
         print(f"BASE WALL: could not protect the wall from Baritone ({exc})")
 
 
-def _hang_gate(client: Any, state: Any, column: Column, y_hint: int) -> str:
-    """'done', 'open' (no door yet, still passable) or 'gap' (unbuildable)."""
-    from ..common.base import _house_door_aligned, _place_north_wall_door
+def _gate_closed(client, x, y, z):
+    """Prove both halves exist and the gate actually closes the passage."""
+    try:
+        for dy, half in enumerate(("lower", "upper")):
+            block = client.transport.dispatch("get_block", {"x": x, "y": y + dy, "z": z})
+            props = block.get("state", {})
+            if (block.get("id") not in DOORS or props.get("half") != half
+                    or props.get("facing") not in ("north", "south")
+                    or str(props.get("open")).lower() != "false"):
+                return False
+            if dy == 0:
+                lower = block["id"], props["facing"]
+            elif lower != (block["id"], props["facing"]):
+                return False
+    except Exception:
+        return False
+    return _barrier(_block(client, x, y - 1, z))
+
+
+def _hang_gate(client: Any, state: Any, column: Column, bounds: Sequence[int]) -> str:
+    """A gate cannot grow taller to compensate for an outside ledge."""
+    from ..common.base import _place_north_wall_door
 
     x, z = column
+    y_hint = bounds[4]
     for y in range(y_hint + MAX_DROP, y_hint - MAX_DROP - 1, -1):
         block = _block(client, x, y, z)
         if not block or block == "minecraft:void_air":
             return "gap"
         if block.endswith("_door"):
             lower = y - 1 if _block(client, x, y - 1, z).endswith("_door") else y
-            return "done" if _house_door_aligned(client, x, lower, z) else "open"
+            if _outer_height(client, column, bounds, lower - 1) != HEIGHT:
+                return "exterior_unsafe"
+            return "done" if _gate_closed(client, x, lower, z) else "open"
         if block in _AIRLIKE or any(token in block for token in _STANDING):
             continue
-        if any(token in block for token in _LIQUIDS):
+        if not _barrier(block) or any(_block(client, x, y + dy, z) not in (
+                "minecraft:air", "minecraft:cave_air") for dy in (1, 2)):
             return "gap"
+        if _outer_height(client, column, bounds, y) != HEIGHT:
+            return "exterior_unsafe"
         door = _door_item(client, state)
-        if door is None:
+        if door is None or not _safe_to_place(client):
             return "open"
         try:
             placed = _place_north_wall_door(client, x, y + 1, z, door)
         except Exception as exc:
             print(f"BASE WALL: gate door at {(x, y + 1, z)} failed ({exc})")
             placed = False
-        return "done" if placed else "open"
+        return "done" if placed and _gate_closed(client, x, y + 1, z) else "open"
     return "gap"
 
 
@@ -258,83 +340,110 @@ def build_wall(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
     lap that finds nothing open and both doors hung is a finished wall.
     """
     from ..common import harness_ops
+    from ..observability import emit_diagnostic
 
     current = time.time() if now is None else float(now)
     record: Dict[str, Any] = _custom(state).setdefault(KEY, {})
     bounds = wall_bounds(state)
     if bounds is None:
-        record["next_check"] = current + RECHECK_DONE
+        record.update(next_check=current + RECHECK_DONE, finished=False)
         return 0, 0, "base wall: no ring that leaves every base feature inside"
     y_hint = bounds[4]
     ring = ring_columns(bounds)
     gates = gate_columns(state, bounds)
-    if record.get("ring") != list(bounds[:4]):  # the base grew: start a new lap
-        record.update(ring=list(bounds[:4]), cursor=0, lap_open=0, lap_gaps=0, lap_placed=0, gates={})
+    if record.get("ring") != list(bounds[:4]) or "offset" not in record:
+        # Recheck legacy laps from the mine, retaining previously measured ground.
+        record.update(ring=list(bounds[:4]), cursor=0, lap_open=0, lap_gaps=0, lap_placed=0,
+                      gates={}, issues={}, offset=_lap_start(state, bounds, ring))
+        record.pop("finished", None)
+        record.pop("stalled", None)
     cursor = int(record.get("cursor", 0) or 0) % len(ring)
-    gate_states = dict(record.get("gates") or {})
+    offset = int(record["offset"]) % len(ring)
+    ring = ring[offset:] + ring[:offset]
+    gate_states = dict(record.get("gates") or {}) if cursor else {}
+    issues = dict(record.get("issues") or {})
     #: Ground under each wall column, kept across laps and ring changes.
     grounds: Dict[str, Any] = record.setdefault("grounds", {})
     needed: List[Tuple[int, int, int]] = []
     gaps = scanned = 0
-    while scanned < SEGMENT and len(needed) < BATCH:
-        column = ring[(cursor + scanned) % len(ring)]
+    while cursor + scanned < len(ring) and scanned < SEGMENT and len(needed) < BATCH:
+        column = ring[cursor + scanned]
         scanned += 1
-        if column in gates:
-            gate_states[f"{column[0]},{column[1]}"] = _hang_gate(client, state, column, y_hint)
-            continue
         key = f"{column[0]},{column[1]}"
+        issues.pop(key, None)
+        if column in gates:
+            gate_states[key] = _hang_gate(client, state, column, bounds)
+            if gate_states[key] != "done":
+                issues[key] = "gate_" + gate_states[key]
+            continue
         ground = grounds.get(key)
         if not isinstance(ground, int):
             ground = column_ground(client, column, y_hint)  # before any wall stands on it
             if ground is not None:
                 grounds[key] = ground
-        cells = None if ground is None else wall_cells(client, column, y_hint, ground)
+        height = None if ground is None else _outer_height(client, column, bounds, ground)
+        cells = None if height is None else wall_cells(client, column, y_hint, ground, height)
         if cells is None:
             gaps += 1
+            issues[key] = "ground_or_barrier_unverified"
         else:
             needed.extend(cells)
-        if cursor + scanned >= len(ring):
-            break  # a lap ends here, so the verdict below covers the whole ring
     placed = 0
+    pending = set(needed)
     if needed:
         _avoid_breaking_the_wall(client)
-        material = _material(client, state, len(needed))
-        for cell in needed:
+        material = _material(client, state, min(BATCH, len(needed)))
+        for cell in needed[:BATCH]:
             if material is None or _count(client, material) < 1:
                 material = _material(client, state, 1)
                 if material is None:
                     break
+            if not _safe_to_place(client):
+                break
             try:
-                if harness_ops.place_block_exact(client, *cell, material, allow_break=False):
+                if (harness_ops.place_block_exact(client, *cell, material, allow_break=False)
+                        and _block(client, *cell) == material):
                     placed += 1
+                    pending.discard(cell)
             except Exception as exc:
                 print(f"BASE WALL: block at {cell} failed ({exc})")
-    still_open = len(needed) - placed
+    for x, _, z in sorted(pending):
+        issues[f"{x},{z}"] = "open_cell"
+    still_open = len(pending)
     lap_open = int(record.get("lap_open", 0) or 0) + still_open
     lap_gaps = int(record.get("lap_gaps", 0) or 0) + gaps
     lap_placed = int(record.get("lap_placed", 0) or 0) + placed
     cursor += scanned
     lap_done = cursor >= len(ring)
-    finished = lap_done and lap_open == 0 and set(gate_states.values()) <= {"done", "gap"}
+    finished = (lap_done and lap_open == 0 and lap_gaps == 0 and not issues
+                and all(gate_states.get(f"{x},{z}") == "done" for x, z in gates))
     # A whole lap that placed nothing cannot be finished now (no door to be
     # had, cells that refuse placement): wait the long re-check, so the
     # storehouse and re-clad behind it still get their turn.
     stalled = lap_done and not finished and lap_placed == 0
     record.update(
-        gates=gate_states, last_run=current,
+        gates=gate_states, issues=issues, last_run=current,
         built_total=int(record.get("built_total", 0) or 0) + placed,
         cursor=0 if lap_done else cursor,
         lap_open=0 if lap_done else lap_open, lap_gaps=0 if lap_done else lap_gaps,
         lap_placed=0 if lap_done else lap_placed,
         next_check=current + (RECHECK_DONE if finished or stalled else RECHECK_PENDING),
     )
+    if not lap_done and "finished" in record:
+        record["finished"] = False
     if lap_done:
         record.update(last_lap_open=lap_open, last_lap_gaps=lap_gaps, last_lap_placed=lap_placed,
                       finished=finished, stalled=stalled)
-    x0, z0, x1, z1 = bounds[:4]
     gates_text = "/".join(gate_states.get(f"{x},{z}", "unchecked") for x, z in gates)
+    first = next(iter(issues), None)
+    emit_diagnostic("base_wall_pass", scanned=scanned, checked=cursor, total=len(ring),
+                    placed=placed, open_cells=still_open, gaps=gaps, unresolved=len(issues),
+                    gates=gates_text, lap_done=lap_done, finished=finished, stalled=stalled,
+                    first_issue=first, reason=issues.get(first))
     detail = (f"base wall placed {placed} block(s), {still_open} left open, {gaps} gap column(s) "
               f"in columns {cursor - scanned}-{cursor - 1} of {len(ring)}; gates {gates_text}"
+              f"; {len(issues)} unresolved, {len(ring) - cursor} unchecked"
+              f"{'; first ' + first + ' ' + issues[first] if first else ''}"
               f"{'; ring finished' if finished else ''}{'; lap stalled, backing off' if stalled else ''}")
     print(f"BASE WALL: {detail}")
     return placed, still_open, detail
@@ -350,6 +459,7 @@ def wall_due_now(client: Any, state: Any, *, now: Optional[float] = None) -> boo
 
 
 __all__ = [
-    "KEY", "SCORE", "build_wall", "column_ground", "gate_columns", "ring_columns", "wall_bounds", "wall_cells", "wall_due",
+    "KEY", "SCORE", "MAINTENANCE_SCORE", "build_wall", "column_ground", "gate_columns",
+    "ring_columns", "wall_bounds", "wall_cells", "wall_due",
     "wall_due_now",
 ]

@@ -74,6 +74,8 @@ _PRODUCTIVE_OPPORTUNITIES = {
     "storage_maintenance",
     "armor_upkeep",
     "house_upkeep",
+    "base_wall",
+    "gear_recycling",
     "pack_upkeep",
     "gold_trip",
     "mining_prep",

@@ -40,6 +40,7 @@ public class GetBlockCommandHandler extends AbstractBaseCommandHandler {
                     data.add("state", properties);
                 }
                 data.addProperty("id", id);
+                BlockLightEvidence.append(data, client.level, pos);
                 return CommandResult.success(data);
             });
         } catch (Exception e) {

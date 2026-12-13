@@ -61,6 +61,10 @@ _HISTORY_FIELDS = {
     "job_outcome": "kind outcome detail duration_ms before after",
     "tunnel_corridor_refused": "reason position deviation_m",
     "tunnel_waypoint": "reason outcome position target beyond returning",
+    "base_wall_pass": "scanned checked total placed open_cells gaps unresolved gates lap_done finished stalled first_issue reason",
+    "base_light_audit": "checked total unverified remaining placed pending_columns entrance approach coverage measured inferred dark entrance_light",
+    "path_light_check": "position visits threshold outcome reserve block_light coverage outbound",
+    "gear_recycling": "item outcome before after reason",
     "tunnel_defense_start": "defense_id entity_type distance_m position deviation_m",
     "tunnel_defense_end": "defense_id entity_type position deviation_m abort_reason",
     "farm_plot_rejected": "origin reason check water farmland crops unread",
@@ -140,7 +144,7 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
         if key not in record:
             continue
         value = record[key]
-        if key == "gates":
+        if event == "scheduler_decision" and key == "gates":
             value = _mining_gates(value) if isinstance(value, dict) else {}
             if not value:
                 continue
