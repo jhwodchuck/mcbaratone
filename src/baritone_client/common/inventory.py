@@ -1106,15 +1106,8 @@ def craft(client, item_id: str, count: int = 1) -> bool:
                         )
                         found_tables = nearby.get("found")
                         if found_tables:
-                            local_table = _nearest_local_crafting_table(
-                                client,
-                                found_tables,
-                            )
-                            if local_table is not None:
-                                table_open = harness_ops.ensure_crafting_table_open(
-                                    client,
-                                    table_pos=local_table,
-                                )
+                            from .crafting_workstation import open_local_table
+                            table_open = open_local_table(client, found_tables)
                         elif found_tables is None:
                             # Compatibility for transports without block search.
                             table_open = harness_ops.ensure_crafting_table_open(client)

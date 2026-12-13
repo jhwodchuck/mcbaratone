@@ -321,7 +321,10 @@ def ensure_torches(client: Any, state: Any, wanted: int, anchor) -> int:
                 )
             except Exception as exc:
                 print(f"BASE LIGHTING: charcoal smelting failed ({exc})")
-    if _count(client, "minecraft:stick") < math.ceil(wanted / 4):
+    # Sticks for the torches still missing, as retrieve_torch_supplies
+    # counted them: asking for a stick per four of ``wanted`` made a doomed
+    # stick craft whenever torches were already carried and no planks were.
+    if _count(client, "minecraft:stick") < math.ceil(max(0, wanted - torches()) / 4):
         planks, plank_item = _planks(client)
         if planks < 2 and (pair := _carried_log(client)) is not None:
             craft(client, pair[1], 4)
