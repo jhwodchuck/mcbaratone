@@ -48,19 +48,16 @@ TORCH_RETRY_SECONDS = 3600.0
 ROOM_WANTED = 10
 STORAGE_FOOD_RESERVE = 64
 #: Clutter worth banking before a trip. Never tools, food, torches or armour.
-CLUTTER = frozenset(
-    "minecraft:" + name
-    for name in (
-        "dirt", "coarse_dirt", "netherrack", "cobblestone_slab", "feather",
-        "rabbit_hide", "andesite", "diorite", "granite", "tuff", "gravel", "sand",
-        "bone", "rotten_flesh", "spider_eye", "string", "gunpowder", "flint",
-        "poisonous_potato", "cobbled_deepslate", "moss_block", "wildflowers",
-        "oak_sapling", "birch_sapling", "acacia_sapling", "spruce_sapling",
-        "amethyst_shard", "amethyst_block",  # no phase uses either; 2 of 27 A1 slots
-        # Nether spoil carried home; no phase builds with it (3 A1 slots 12-09).
-        "nether_bricks", "nether_brick_fence", "soul_soil", "soul_sand", "basalt",
-    )
-)
+CLUTTER = frozenset("minecraft:" + name for name in (
+    "dirt", "coarse_dirt", "netherrack", "cobblestone_slab", "feather",
+    "rabbit_hide", "andesite", "diorite", "granite", "tuff", "gravel", "sand",
+    "bone", "rotten_flesh", "spider_eye", "string", "gunpowder", "flint",
+    "poisonous_potato", "cobbled_deepslate", "moss_block", "wildflowers",
+    "oak_sapling", "birch_sapling", "acacia_sapling", "spruce_sapling",
+    "amethyst_shard", "amethyst_block", "polished_diorite", "polished_andesite",
+    "polished_granite", "nether_wart_block", "weeping_vines",
+    "nether_bricks", "nether_brick_fence", "soul_soil", "soul_sand", "basalt",
+))
 MIN_Y = 12
 MIN_TORCHES = 4
 WANT_TORCHES = 12

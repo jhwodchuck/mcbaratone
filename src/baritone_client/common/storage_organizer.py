@@ -28,6 +28,7 @@ from .warehouse_planner import (
     warehouse_row_status,
 )
 from .warehouse_placement import create_double_chest_at
+from .warehouse_recovery import recovery_job, storage_failure, verify_recovery
 
 
 Position = Tuple[int, int, int]
@@ -54,6 +55,7 @@ class StorageJob:
     capacity_only: bool = False
     retire_source_when_empty: bool = False
     corrects_misfiled_items: bool = False
+    recover_single: bool = False
 
 
 @dataclass(frozen=True)
@@ -253,6 +255,8 @@ def plan_storage_job(
         ]
         if not eligible:
             continue
+        if home is not None:
+            eligible = [key for key in eligible if destinations.get((dimension, key))] or eligible
         category = max(eligible, key=movable.get)
         destination = next(
             (
@@ -272,11 +276,13 @@ def plan_storage_job(
             retire_source_when_empty=purpose in {"legacy", "legacy_storage"},
             corrects_misfiled_items=bool(source_category and source_category != category),
         )
+        if home is not None and destination is not None:
+            priority += 100
         candidates.append((priority + min(50, movable[category] // 16), job))
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
 
 
-def _home_job(client: Any, catalog: StorageCatalog, home: Position) -> Optional[StorageJob]:
+def _home_job(client: Any, catalog: StorageCatalog, home: Position, state=None) -> Optional[StorageJob]:
     from .food_workstation import _fresh_safe_position, _near_home as at_base
 
     here = _fresh_safe_position(client, require_grounded=True)
@@ -287,6 +293,8 @@ def _home_job(client: Any, catalog: StorageCatalog, home: Position) -> Optional[
         # A new warehouse is anchored near the player. Start it at the base.
         if not at_base(here, home):
             return None
+    if state is not None and (job is None or job.destination is None):
+        return recovery_job(catalog, state, home) or job
     return job
 
 
@@ -294,7 +302,7 @@ def quartermaster_work_available(client: Any, state: Any, *, home: Optional[Posi
     """Return whether the shared catalog currently advertises useful work."""
     try:
         if home is not None:
-            return _home_job(client, catalog_for(client, state), home) is not None
+            return _home_job(client, catalog_for(client, state), home, state) is not None
         live = client.transport.dispatch("get_state", {})
         dimension = str(live.get("dimension") or "minecraft:overworld")
         return plan_storage_job(
@@ -681,7 +689,9 @@ def run_quartermaster_cycle(client: Any, state: Any, *, home: Optional[Position]
             live = client.transport.dispatch("get_state", {})
             job = plan_storage_job(catalog, dimension=str(live.get("dimension") or "minecraft:overworld"))
         else:
-            job = _home_job(client, catalog, home)
+            job = _home_job(client, catalog, home, state)
+        if home is not None and job and job.recover_single:
+            return verify_recovery(client, catalog, state, home, job, owner)
         if home is not None and job and job.source and job.destination is None:
             # Reopen the pressure source before spending materials on expansion.
             data, slots = _open_snapshot(client, job.source)
@@ -689,7 +699,7 @@ def run_quartermaster_cycle(client: Any, state: Any, *, home: Optional[Position]
                 _observe(client, catalog, job.source, job.dimension, data, slots)
             finally:
                 harness_ops.close_container(client)
-            refreshed = _home_job(client, catalog, home)
+            refreshed = _home_job(client, catalog, home, state)
             if refreshed != job:
                 return QuartermasterCycleResult(False, "storage pressure changed after inspection")
 
@@ -774,7 +784,7 @@ def run_quartermaster_cycle(client: Any, state: Any, *, home: Optional[Position]
     except Exception as exc:
         harness_ops.close_container(client)
         _add(metrics, "migration_failures")
-        return QuartermasterCycleResult(False, f"{type(exc).__name__}: {exc}")
+        return QuartermasterCycleResult(False, storage_failure(exc))
     finally:
         catalog.release_lease("quartermaster:cycle", owner)
 

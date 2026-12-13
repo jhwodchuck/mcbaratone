@@ -789,9 +789,7 @@ _MANUAL_GRID_RECIPES: Dict[str, Dict] = {
     },
     **{
         f"minecraft:iron_{piece}": {
-            "placements": [
-                ("minecraft:iron_ingot", slot) for slot in slots
-            ],
+            "placements": [("minecraft:iron_ingot", slot) for slot in slots],
         }
         for piece, slots in (
             ("helmet", (1, 2, 3, 4, 6)),
@@ -800,6 +798,8 @@ _MANUAL_GRID_RECIPES: Dict[str, Dict] = {
             ("boots", (4, 6, 7, 9)),
         )
     },
+    # Avoid the legacy armor driver's unconditional click on an empty output.
+    "minecraft:golden_helmet": {"placements": [("minecraft:gold_ingot", s) for s in (1, 2, 3, 4, 6)]},
     "minecraft:bucket": {
         "placements": [
             ("minecraft:iron_ingot", 1),
