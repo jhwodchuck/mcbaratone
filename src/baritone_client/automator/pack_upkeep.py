@@ -23,6 +23,9 @@ import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 CARROT = "minecraft:carrot"
+BANKABLE_PICKUPS = frozenset({
+    "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
+})
 #: Most an item may be carried before the surplus is banked at home.
 CARRY_LIMITS: Mapping[str, int] = {
     CARROT: 64,  # the iron prep's STORAGE_FOOD_RESERVE
@@ -226,9 +229,7 @@ def _room_items(raw):
     from ..common.resources import LOG_BLOCKS, PLANK_ITEMS
     from .iron_stockpile import CLUTTER, WANT_TORCHES
 
-    items = set(CLUTTER | DIGGING_JUNK) | set(PLANK_ITEMS) | {
-        "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
-    }
+    items = set(CLUTTER | DIGGING_JUNK | BANKABLE_PICKUPS) | set(PLANK_ITEMS)
     totals = {}
     for slot in unwrap_inventory(raw)["inventory"]:
         item = slot["id"]
