@@ -34,7 +34,17 @@ def test_refusal_before_descent_reaches_the_journal_once(bot, monkeypatch, summa
     event = summary()
     assert event["kind"] == kind and event["stop_reason"] == reason
     assert event["moves"] == event["ores_dug"] == 0 and event["ores_by_block"] == {}
+    assert event["torches_placed"] == 0 and event["path_light_checks"] == {}
     assert event["returned"] is None and not event["success"]
+
+
+def test_path_lighting_is_separate_from_new_dig_progress(summary):
+    stats = tm.TripStats(torches=1, path_light_checks={"covered": 3, "placed": 1})
+    trips._TripObservation(stats=stats).emit(False, "time")
+    event = summary()
+    assert event["torches_placed"] == 1
+    assert event["path_light_checks"] == {"covered": 3, "placed": 1}
+    assert event["moves"] == event["ores_dug"] == 0 and not event["success"]
 
 
 def test_completed_trip_counts_only_observed_ore_blocks(bot, summary, monkeypatch):

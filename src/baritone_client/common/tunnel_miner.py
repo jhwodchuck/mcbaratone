@@ -93,6 +93,7 @@ class TripStats:
     #: Verified ore blocks, including incidental digs along the planned path.
     ores_dug: Dict[str, int] = field(default_factory=dict)
     retreat_reason: str = ""
+    path_light_checks: Dict[str, int] = field(default_factory=dict)
 
 
 def _unwrap(value: Any) -> Dict[str, Any]:
@@ -485,6 +486,7 @@ class TunnelMiner:
                 if not arrived:
                     raise MineAbort("blocked while following the tunnel")
                 here = target
+                self._record_passage(arrival, returning)
                 self._note_progress()
         finally:
             # Navigation must have stopped before restoring a setting that
@@ -509,6 +511,21 @@ class TunnelMiner:
                 except Exception as exc:
                     _owe(self.client, {"allowBreak": "true"})
                     raise MineAbort(f"could not restore allowBreak after tunnel travel: {exc}") from exc
+
+    def _record_passage(self, arrival, returning):
+        from .path_traffic import observe_walk
+
+        observe_walk(self.client, arrival)
+        checks = self.stats.path_light_checks
+        if returning or sum(checks.values()) >= 8 or time.monotonic() >= self.deadline:
+            return
+        from .path_lighting import check_path_light
+
+        result = check_path_light(self.client, arrival)
+        if result:
+            checks[result] = checks.get(result, 0) + 1
+        if result == "placed":
+            self.stats.torches += 1
 
     def _rejoin(self, off: Cell, cell: Cell, return_deadline: Optional[float]) -> None:
         """Walk back onto the recorded corridor after a defence moved the bot.

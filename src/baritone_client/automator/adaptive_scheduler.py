@@ -470,6 +470,9 @@ class AdaptiveScheduler:
     @job_attempt
     def next_step(self, planner: Any) -> SchedulingDecision:
         """Observe once, run useful local work, or choose a runnable objective."""
+        from ..common.path_lighting import check_path_light
+
+        check_path_light(self.client)
         signals = self.observe()
         completed = tuple(planner.completed_phases())
         role = fleet_role(self.state)
