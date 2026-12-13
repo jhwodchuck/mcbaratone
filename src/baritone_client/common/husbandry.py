@@ -10,7 +10,7 @@ received the newer bridge JAR yet.
 
 import logging
 import time
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from .combat import entity_position, get_nearby_entities, hunt_mobs
 from .inventory import count_item, select_item
@@ -193,7 +193,7 @@ def discover_herd(
     return None
 
 
-def feed_animal(client, animal: dict, food_item: str) -> bool:
+def feed_animal(client, animal: dict, food_item: str, max_distance: float = 6.0) -> bool:
     """Right-click ``food_item`` onto a specific animal by entity id.
 
     Returns True only when a food item was verifiably consumed, so a missed
@@ -212,7 +212,7 @@ def feed_animal(client, animal: dict, food_item: str) -> bool:
     try:
         result = client.transport.dispatch(
             "entity_interact",
-            {"action": "feed", "entity_id": int(entity_id), "max_distance": 6.0},
+            {"action": "feed", "entity_id": int(entity_id), "max_distance": float(max_distance)},
         )
         if not isinstance(result, dict) or not result.get("accepted", False):
             return False
@@ -246,43 +246,95 @@ def feed_animal(client, animal: dict, food_item: str) -> bool:
     return count_item(client, food_item) < before
 
 
-def breed_pair(client, animal_type: str, radius: int = 8) -> bool:
-    """Feed two nearby adults so they breed, verified by the herd growing.
+#: The server only accepts a right-click on an entity within about three
+#: blocks. Live A1 2026-09-27..11-26: every breeding attempt (sheep, pigs,
+#: cows) fed from where the bot stood, up to 16 m away, and none ever bred.
+FEED_REACH = 3.0
+#: Love mode lasts 30 s, and the parents have to walk to each other first.
+CALF_WAIT = 30.0
+#: Parents farther apart than this rarely find each other in time.
+PAIR_SPREAD = 8.0
 
-    Requires the player to already be near the herd and to carry at least two
-    breeding items. Returns True only when a new animal (the calf) is
-    detected, never on feed-attempts alone -- an animal already in love mode
-    or a missed second target must not be miscounted as success.
+
+def _distance(a, b) -> float:
+    return sum((float(a[i]) - float(b[i])) ** 2 for i in range(3)) ** 0.5
+
+
+def _closest_pair(adults: List[dict]) -> Optional[Tuple[dict, dict, float]]:
+    placed = [(animal, entity_position(animal)) for animal in adults]
+    placed = [(animal, pos) for animal, pos in placed if pos is not None and animal.get("id") is not None]
+    best = None
+    for i, (first, a) in enumerate(placed):
+        for second, b in placed[i + 1:]:
+            gap = _distance(a, b)
+            if best is None or gap < best[2]:
+                best = (first, second, gap)
+    return best
+
+
+def _approach_and_feed(client, animal: dict, food: str, radius: int) -> Tuple[bool, str]:
+    """Walk within feeding reach of ``animal`` (it may wander) and feed it."""
+    entity_id = animal.get("id")
+    walks = 0
+    for _attempt in range(4):
+        current = next((e for e in get_nearby_entities(client, radius + 8) if e.get("id") == entity_id), None)
+        if current is None:
+            return False, "it wandered out of range"
+        position = entity_position(current)
+        if position is None:
+            return False, "its position is unknown"
+        if float(current.get("distance", FEED_REACH + 1)) > FEED_REACH - 0.5:
+            if walks >= 2:
+                return False, "could not get within reach of it"
+            walks += 1
+            goto(client, int(round(position[0])), int(round(position[1])), int(round(position[2])),
+                 timeout=20, check_interval=0.25, tolerance=1.5)
+            continue  # look again: it may have moved while we walked
+        if feed_animal(client, current, food, max_distance=FEED_REACH):
+            return True, ""
+    return False, "the food was not taken (breeding cooldown or already in love)"
+
+
+def breed_nearby(client, animal_type: str, radius: int = 8) -> Tuple[bool, str]:
+    """Feed the two closest adults and wait for a calf; ``(bred, reason)``.
+
+    Succeeds only when the herd is seen to grow, never on feeding alone.
     """
     food = breeding_food_for(animal_type)
     if food is None:
-        logger.warning("No breeding food known for %s", animal_type)
-        return False
-    if count_item(client, food) < 2:
-        return False
-
+        return False, f"no breeding food known for {animal_type}"
+    carried = count_item(client, food)
+    if carried < 2:
+        return False, f"carrying {carried} {food.split(':')[-1]}, need 2"
     adults = _animals_of_type(client, animal_type, radius, adults_only=True)
     if len(adults) < 2:
-        return False
+        return False, f"only {len(adults)} adult {animal_type} within {radius} m"
+    pair = _closest_pair(adults)
+    if pair is None:
+        return False, f"no {animal_type} positions reported"
+    first, second, gap = pair
+    if gap > PAIR_SPREAD:
+        return False, f"the closest two adult {animal_type} are {gap:.0f} m apart"
 
     herd_before = count_herd(client, animal_type, radius=max(radius, 16))
+    for number, animal in enumerate((first, second), start=1):
+        fed, why = _approach_and_feed(client, animal, food, radius)
+        if not fed:
+            return False, f"could not feed {animal_type} {number} of 2: {why}"
 
-    fed = 0
-    for animal in adults:
-        if fed >= 2:
-            break
-        if feed_animal(client, animal, food):
-            fed += 1
-    if fed < 2:
-        return False
-
-    # The calf spawns a moment after both parents enter love mode.
-    deadline = time.monotonic() + 4.0
+    deadline = time.monotonic() + CALF_WAIT
     while time.monotonic() < deadline:
-        time.sleep(0.4)
+        time.sleep(0.5)
         if count_herd(client, animal_type, radius=max(radius, 16)) > herd_before:
-            return True
-    return count_herd(client, animal_type, radius=max(radius, 16)) > herd_before
+            return True, f"a {animal_type} calf was born"
+    if count_herd(client, animal_type, radius=max(radius, 16)) > herd_before:
+        return True, f"a {animal_type} calf was born"
+    return False, f"both {animal_type} were fed but no calf appeared within {CALF_WAIT:.0f} s"
+
+
+def breed_pair(client, animal_type: str, radius: int = 8) -> bool:
+    """``breed_nearby`` for callers that only need whether a calf was born."""
+    return breed_nearby(client, animal_type, radius)[0]
 
 
 def breed_herd(

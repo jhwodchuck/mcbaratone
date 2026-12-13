@@ -735,7 +735,7 @@ def test_animal_opportunity_records_verified_herd_growth(monkeypatch):
         ]
     )
     monkeypatch.setattr(scheduler, "observe", lambda: next(observations))
-    monkeypatch.setattr(adaptive, "breed_pair", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(adaptive, "breed_nearby", lambda *_args, **_kwargs: (True, "a cow calf was born"))
     opportunity = LocalOpportunity(
         OpportunityKind.ANIMAL_FARM,
         100,
@@ -755,6 +755,32 @@ def test_animal_opportunity_records_verified_herd_growth(monkeypatch):
     ledger = state.custom_data["productive_work"]
     assert ledger["progress_events"] == 1
     assert ledger["no_progress_streak"] == 0
+
+
+def test_a_failed_breeding_says_why(monkeypatch):
+    """Live A1 2026-09-27..11-26: every attempt logged only "herd did not grow"."""
+    state = _state()
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    observations = iter([_signals(adult_animals={"pig": 3}), _signals(adult_animals={"pig": 3})])
+    monkeypatch.setattr(scheduler, "observe", lambda: next(observations))
+    monkeypatch.setattr(adaptive, "breed_nearby",
+                        lambda *_a, **_k: (False, "the closest two adult pig are 12 m apart"))
+    result = scheduler.run_local_opportunity(
+        LocalOpportunity(OpportunityKind.ANIMAL_FARM, 100, "test herd", animal_type="pig"))
+    assert not result.success
+    assert result.detail == "herd did not grow (the closest two adult pig are 12 m apart)"
+
+
+def test_a_reported_calf_counts_only_when_the_herd_is_seen_to_grow(monkeypatch):
+    state = _state()
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    observations = iter([_signals(adult_animals={"cow": 2}), _signals(adult_animals={"cow": 2})])
+    monkeypatch.setattr(scheduler, "observe", lambda: next(observations))
+    monkeypatch.setattr(adaptive, "breed_nearby", lambda *_a, **_k: (True, "a cow calf was born"))
+    result = scheduler.run_local_opportunity(
+        LocalOpportunity(OpportunityKind.ANIMAL_FARM, 100, "test herd", animal_type="cow"))
+    assert not result.success
+    assert result.detail == "herd did not grow (a calf was reported but the herd count did not rise)"
 
 
 def test_crop_opportunity_verifies_produce_increase(monkeypatch):

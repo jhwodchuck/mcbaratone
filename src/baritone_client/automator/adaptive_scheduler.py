@@ -12,7 +12,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 from ..common.combat import _threat_can_reach_player, get_nearby_entities
 from ..common.defense import assess_threats
-from ..common.husbandry import BREEDING_FOOD, breed_pair
+from ..common.husbandry import BREEDING_FOOD, breed_nearby
 from ..common.forestry import run_wood_cycle
 from ..common.inventory import get_inventory
 from ..common.navigation import find_nearby_block, goto
@@ -660,11 +660,7 @@ class AdaptiveScheduler:
                         before_signals.adult_animals.get(opportunity.animal_type, 0),
                     )
                 )
-                success = breed_pair(
-                    self.client,
-                    opportunity.animal_type,
-                    radius=16,
-                )
+                success, why = breed_nearby(self.client, opportunity.animal_type, radius=16)
                 after_signals = self.observe()
                 after = int(
                     after_signals.animals.get(
@@ -672,12 +668,10 @@ class AdaptiveScheduler:
                         after_signals.adult_animals.get(opportunity.animal_type, 0),
                     )
                 )
+                grew = bool(success and after > before)
+                why = why if not success else "a calf was reported but the herd count did not rise"
                 result = OpportunityResult(
-                    opportunity,
-                    bool(success and after > before),
-                    "new offspring observed" if success and after > before else "herd did not grow",
-                    before,
-                    after,
+                    opportunity, grew, "new offspring observed" if grew else f"herd did not grow ({why})", before, after,
                 )
             elif opportunity.kind is OpportunityKind.CROP_FARM:
                 result = OpportunityResult(
