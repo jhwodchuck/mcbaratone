@@ -972,6 +972,53 @@ def test_tunnel_travel_refuses_unverified_stop_and_keeps_digging_disabled(world)
 GOLD = "minecraft:deepslate_gold_ore"
 
 
+@pytest.mark.parametrize("block", sorted(tm.GOLD_ORES))
+def test_gold_trip_passes_nearby_iron_to_reach_distant_gold_and_returns(world, block):
+    world.pick_id = "minecraft:iron_pickaxe"
+    world.blocks[(-1, 70, 0)] = IRON
+    world.blocks[(6, 55, 3)] = block
+    miner = make_miner(world, gold_trip=True)
+    assert miner.mine(1, lambda: sum(b == block for _, b in world.dug)) == "quota"
+    assert world.raw_iron == 0 and miner.stats.extra_ores == 1
+    assert miner.retreat() and world.pos == ENTRANCE
+
+
+def test_gold_trip_avoids_unsafe_gold_and_does_not_fall_back_to_iron(world):
+    world.pick_id = "minecraft:iron_pickaxe"
+    world.blocks[(-1, 70, 0)] = IRON
+    world.blocks[(2, 65, 0)] = GOLD
+    world.blocks[(3, 65, 0)] = "minecraft:lava"
+    miner = make_miner(world, gold_trip=True)
+    assert miner.mine(1, lambda: 0) == "no reachable gold"
+    assert not world.dug
+
+
+def test_gold_scan_reaches_mining_floor_without_aiming_below_it(world):
+    miner = make_miner(world, gold_trip=True)
+
+    def scan(route, payload):
+        assert route == "find_blocks" and set(payload["blocks"]) == tm.GOLD_ORES
+        assert payload["center"]["y"] - payload["radius"] == miner.min_y
+        return {"found": [{"x": 1, "y": 11, "z": 0}, {"x": 9, "y": 12, "z": 0}]}
+
+    world.transport.dispatch = scan
+    assert miner.pick_target(ENTRANCE) == (9, 12, 0)
+
+
+def test_excavating_a_route_cannot_break_gold_with_stone(world):
+    ore = (1, 70, 0)
+    world.blocks[ore] = GOLD
+    with pytest.raises(tm.MineAbort, match="pickaxe"):
+        make_miner(world).dig(ore)
+    assert not world.dug
+
+
+def test_failed_gold_scan_is_not_evidence_of_depletion(world):
+    world.transport.dispatch = lambda *_: {"success": False, "error": "scan timed out"}
+    with pytest.raises(tm.MineAbort, match="ore scan unavailable"):
+        make_miner(world, gold_trip=True).pick_target(ENTRANCE)
+
+
 @pytest.mark.parametrize("wanted", [True, False])
 def test_gold_ore_beside_the_tunnel_is_dug_only_while_the_ward_wants_gold(world, wanted):
     # Live A1 2026-12-10: no gold anywhere, so every Nether trip went without

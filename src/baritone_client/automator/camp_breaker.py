@@ -12,11 +12,10 @@ by anything, and ``record_productive_attempt`` only fires when an attempt
 actually runs -- so a bot that holds never increments a no-progress streak at
 all. Camping was not merely tolerated, it was unmeasured.
 
-The rule here: a hold is a decision to do nothing, and repeated decisions to
-do nothing are a failure. After enough of them, leave. Relocation may end
-badly -- the new ground may be worse, the trip may kill the bot -- but a bot
-that dies resolves, while a bot that camps produces nothing and reports
-nothing anyone can act on.
+Automatic relocation is for workers without an established home. A blocked
+job or a persistent hold alone cannot establish that leaving supplies and
+shelter behind is safer. Explicit site moves and survival recovery remain
+independent of these two scheduler triggers.
 
 Movement runs as recovery navigation on purpose. The critical-health travel
 gate refuses long routes below the regeneration floor, and a starving camped
@@ -27,8 +26,10 @@ escape relieves is the deadlock this module exists to break.
 from __future__ import annotations
 
 import time
-from math import hypot
+from math import hypot, isfinite
 from typing import Any, Mapping, Tuple
+
+from .. import observability
 
 #: Consecutive holds tolerated before the bot must move. At roughly one
 #: scheduling tick per 30s this is a few minutes of genuine waiting, which
@@ -89,9 +90,27 @@ def hold_streak(state: Any) -> int:
         return 0
 
 
+def _has_home(state: Any) -> bool:
+    """Use a saved anchor only to veto speculative travel, never to route."""
+    custom = getattr(state, "custom_data", None)
+    if not isinstance(custom, Mapping):
+        return False
+    structures = custom.get("structures")
+    house = structures.get("starter_house") if isinstance(structures, Mapping) else None
+    origin = house.get("origin") if isinstance(house, Mapping) else None
+    for anchor in (custom.get("base_location"), origin):
+        if isinstance(anchor, (list, tuple)) and len(anchor) == 3:
+            try:
+                if all(not isinstance(v, bool) and isfinite(float(v)) for v in anchor):
+                    return True
+            except (TypeError, ValueError, OverflowError):
+                continue
+    return False
+
+
 def should_break_camp(state: Any, *, limit: int = CAMP_HOLD_LIMIT) -> bool:
-    """True once the bot has refused to act too many times in a row."""
-    return hold_streak(state) >= max(1, int(limit))
+    """Repeated holds justify speculative relocation only without a home."""
+    return hold_streak(state) >= max(1, int(limit)) and not _has_home(state)
 
 
 def next_heading(state: Any) -> Tuple[int, int]:
@@ -159,6 +178,8 @@ def break_camp(
     *,
     distance: int = CAMP_BREAK_DISTANCE,
     goto: Any = None,
+    trigger: str = "explicit",
+    detail: str = "",
 ) -> bool:
     """Relocate away from a spot the bot has proven it cannot work in.
 
@@ -197,9 +218,12 @@ def break_camp(
     if target is None:
         print("  BREAK CAMP: every heading ends at a known drowning spot; staying put")
         return False
-    reason = str(_ledger(state).get("reason", "unknown"))
+    observability.emit_event(
+        "camp_relocation", trigger=trigger, detail=detail[:160], decision="started",
+        origin_column=(x, z), target_column=target,
+    )
     print(
-        f"  BREAK CAMP: held {hold_streak(state)}x on '{reason}'; "
+        f"  BREAK CAMP: {detail or trigger}; "
         f"relocating {distance} blocks to column {target}"
     )
 
@@ -251,10 +275,15 @@ def break_camp(
 
 def note_hold(client: Any, state: Any, reason: str) -> bool:
     """Record one hold and break camp if the bot has held too many times."""
-    record_hold(state, reason)
+    streak = record_hold(state, reason)
     if not should_break_camp(state):
+        if streak == CAMP_HOLD_LIMIT:
+            observability.emit_event(
+                "camp_relocation", trigger="hold", decision="suppressed",
+                reason="established_home", blocker=reason[:160], hold_streak=streak,
+            )
         return False
-    return break_camp(client, state)
+    return break_camp(client, state, trigger="hold", detail=f"held {streak}x on '{reason}'")
 
 
 #: mutual_aid.py raises a fleet-aid request at this same threshold; a solo
@@ -284,6 +313,15 @@ def self_rescue_if_escalated(
     if level < ESCALATION_SELF_RESCUE_THRESHOLD:
         return False
     ledger = _ledger(state)
+    work = state.custom_data.get("productive_work")
+    kind = str(work.get("last_kind", "unknown"))[:80] if isinstance(work, Mapping) else "unknown"
+    if _has_home(state):
+        observability.emit_event(
+            "camp_relocation", trigger="escalation", decision="suppressed",
+            reason="established_home", job_kind=kind, escalation_level=level,
+            no_progress_streak=getattr(attempt, "no_progress_streak", None),
+        )
+        return False
     timestamp = time.time() if now is None else float(now)
     try:
         elapsed = timestamp - float(ledger["last_self_rescue_at"])
@@ -294,7 +332,9 @@ def self_rescue_if_escalated(
     # Stamped before moving: a relocation that fails is spaced out as well.
     ledger["last_self_rescue_at"] = timestamp
     try:
-        return break_camp(client, state, goto=goto)
+        return break_camp(
+            client, state, goto=goto, trigger="escalation", detail=f"{kind} escalation {level}",
+        )
     except Exception as exc:  # best-effort; never kill the scheduler
         print(f"  Escalation self-rescue failed: {exc}")
         return False

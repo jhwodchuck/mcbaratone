@@ -16,6 +16,7 @@ class OpportunityKind(str, Enum):
     IRON_MINE = "iron_mine"
     IRON_REFILL = "iron_refill"
     GOLD_TRIP = "gold_trip"
+    MINING_PREP = "mining_prep"
     FOOD_RECOVERY = "food_recovery"
     FOOD_PRODUCTION = "food_production"
     END_SUPPLY = "end_supply"

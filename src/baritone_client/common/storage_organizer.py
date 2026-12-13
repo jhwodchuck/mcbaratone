@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import time
 from dataclasses import dataclass
@@ -18,10 +17,15 @@ from .storage_catalog import StorageCatalog, catalog_for
 from .storage_safety import storage_travel_safe
 from .warehouse_planner import (
     _active_warehouse,
+    _metadata,
+    _player_sites,
+    _position,
     ensure_warehouse_layout,
     mark_slot_blocked,
     planned_slot_is_obstructed,
     reserve_category_slot,
+    slot_obstruction,
+    warehouse_row_status,
 )
 from .warehouse_placement import create_double_chest_at
 
@@ -104,21 +108,6 @@ def category_for_item(item_id: str) -> str:
     return "misc"
 
 
-def _metadata(record: Mapping[str, Any]) -> Dict[str, Any]:
-    raw = record.get("metadata_json", {})
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    try:
-        value = json.loads(str(raw or "{}"))
-    except (TypeError, ValueError):
-        return {}
-    return dict(value) if isinstance(value, Mapping) else {}
-
-
-def _position(record: Mapping[str, Any]) -> Position:
-    return tuple(int(record[axis]) for axis in ("x", "y", "z"))
-
-
 def _container_category(record: Mapping[str, Any]) -> str:
     metadata = _metadata(record)
     category = str(metadata.get("category", "")).strip().lower()
@@ -165,14 +154,8 @@ def _near_home(position: Sequence[float], home: Position) -> bool:
 
 
 def _managed_rows(catalog):
-    """Keep both possible halves of a player-owned chest out of every job."""
     rows = list(catalog.list_containers())
-    protected = set()
-    for row in rows:
-        if _metadata(row).get("player_owned") is True and row.get("container_type") != "minecraft:barrel":
-            x, y, z = _position(row)
-            for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                protected.add((row["dimension"], (x + dx, y, z + dz)))
+    protected = _player_sites(rows)
     return (row for row in rows if _fleet_managed(row)
             and (row.get("container_type") == "minecraft:barrel"
                  or (row["dimension"], _position(row)) not in protected))
@@ -194,6 +177,7 @@ def plan_storage_job(
         and (dimension is None or str(record["dimension"]) == str(dimension))
     ]
     warehouses = catalog.list_warehouses()
+    exhausted = set()
     record_dimensions = tuple(dict.fromkeys(str(record["dimension"]) for record in records))
     for dimension in record_dimensions:
         matching_warehouses = [
@@ -219,16 +203,9 @@ def plan_storage_job(
                 capacity_only=True,
             )
         warehouse = matching_warehouses[0]
-        intake = [
-            reservation
-            for reservation in catalog.list_slot_reservations(
-                str(warehouse["warehouse_id"])
-            )
-            if reservation["zone"] == "intake"
-            and reservation["category"] == "intake"
-            and reservation["slot_index"] == 0
-        ]
-        if not intake or intake[0]["state"] in {"planned", "building"}:
+        unavailable, needs_intake = warehouse_row_status(catalog, str(warehouse["warehouse_id"]))
+        exhausted.update((dimension, key) for key in unavailable)
+        if needs_intake:
             return StorageJob(
                 str(warehouse["dimension"]),
                 "intake",
@@ -259,7 +236,9 @@ def plan_storage_job(
         if not movable:
             # An empty expansion pair already provides the category's reserve.
             room = destinations.get((dimension, source_category), [])
-            if source_category and source_category != "intake" and not any(
+            if source_category and source_category != "intake" and (
+                dimension, source_category
+            ) not in exhausted and not any(
                 _free_slots(other) * 5 > other["capacity_slots"] for other in room
             ):
                 candidates.append((120, StorageJob(
@@ -268,7 +247,13 @@ def plan_storage_job(
                 )))
             continue
 
-        category = max(movable, key=movable.get)
+        eligible = [
+            key for key in movable
+            if (dimension, key) not in exhausted or destinations.get((dimension, key))
+        ]
+        if not eligible:
+            continue
+        category = max(eligible, key=movable.get)
         destination = next(
             (
                 _position(candidate)
@@ -416,6 +401,10 @@ def _create_category_storage(
     first, second = tuple(reservation["paired_coordinates"])
     if home is not None and not all(_near_home(pos, home) for pos in (first, second)):
         raise RuntimeError("planned storage lies outside the home area")
+    protected = _player_sites(catalog.list_containers())
+    if any((dimension, pos) in protected for pos in (first, second)):
+        mark_slot_blocked(catalog, warehouse, reservation, "protected player storage")
+        raise RuntimeError("the planned warehouse site overlaps protected player storage")
     reservation_metadata = dict(reservation["metadata"])
     confirmed = {
         tuple(position)
@@ -437,9 +426,12 @@ def _create_category_storage(
                 metadata=reservation_metadata,
             )
             raise RuntimeError("the confirmed partial warehouse chest is not empty")
-    if planned_slot_is_obstructed(
+    obstruction = slot_obstruction(
         client, (first, second), allowed_existing=tuple(confirmed)
-    ):
+    )
+    if obstruction is None:
+        raise RuntimeError("could not verify the planned warehouse site and its neighbors")
+    if obstruction:
         mark_slot_blocked(
             catalog, warehouse, reservation,
             "obstructed or unsupported exact coordinates",

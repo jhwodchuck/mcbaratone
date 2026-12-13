@@ -19,7 +19,7 @@ from ..common.navigation import find_nearby_block, goto
 from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
-from . import iron_stockpile
+from . import iron_stockpile, mining_prep
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
     role_focused_candidates,
@@ -439,6 +439,7 @@ class AdaptiveScheduler:
         OpportunityKind.IRON_MINE: 120.0,
         OpportunityKind.IRON_REFILL: 120.0,
         OpportunityKind.GOLD_TRIP: 120.0,
+        OpportunityKind.MINING_PREP: 300.0,
         OpportunityKind.FOOD_RECOVERY: 60.0,
         OpportunityKind.FOOD_PRODUCTION: 120.0,
         OpportunityKind.END_SUPPLY: 600.0,
@@ -606,7 +607,8 @@ class AdaptiveScheduler:
         if (armor := armor_upkeep.select_armor_opportunity(self.client, signals, self._cooldown_ready(OpportunityKind.ARMOR_UPKEEP, current_time), self.state)) is not None:
             specialty_candidates.append(armor)
         for upkeep in (
-            iron_stockpile.select_mining_job(self.client, self.state, signals, current_time, self._cooldown_ready),
+            iron_stockpile.select_mining_job(self.client, self.state, signals, current_time, self._cooldown_ready, trace),
+            mining_prep.select_mining_prep(self.client, self.state, signals, current_time, self._cooldown_ready, trace),
             house_upkeep.select_house_upkeep_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.HOUSE_UPKEEP, current_time)),
             pack_upkeep.select_pack_opportunity(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.PACK_UPKEEP, current_time)),
         ):
@@ -723,6 +725,8 @@ class AdaptiveScheduler:
                 after_total = max(before_total, int(cycle.total_items_moved or 0))
                 self._runtime()["quartermaster_items_moved"] = after_total
                 result = OpportunityResult(opportunity, cycle.success, cycle.detail, before_total, after_total)
+            elif opportunity.kind is OpportunityKind.MINING_PREP:
+                result = OpportunityResult(opportunity, *mining_prep.run_mining_prep(self.client, self.state))
             elif opportunity.kind in (OpportunityKind.IRON_REFILL, OpportunityKind.GOLD_TRIP):
                 result = OpportunityResult(opportunity, *iron_stockpile.run_mining_job(
                     self.client, self.state, opportunity.kind, self._cooldown_ready))
@@ -788,8 +792,7 @@ class AdaptiveScheduler:
 __all__ = [
     "AdaptiveScheduler",
     "GameSignals",
-    "LocalOpportunity", "OpportunityKind",
-    "OpportunityResult",
+    "LocalOpportunity", "OpportunityKind", "OpportunityResult",
     "PhaseScore",
     "SchedulingDecision",
     "collect_game_signals",

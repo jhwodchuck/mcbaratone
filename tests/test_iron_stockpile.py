@@ -48,6 +48,7 @@ def bot(monkeypatch):
         "minecraft:torch": lambda: w.torches,
         "minecraft:raw_iron": lambda: w.raw_iron,
         "minecraft:raw_gold": lambda: getattr(w, "raw_gold", 0),
+        "minecraft:gold_ingot": lambda: getattr(w, "gold_ingots", 0),
         "minecraft:iron_ingot": lambda: w.ingots,
     }
     monkeypatch.setattr(
@@ -816,8 +817,11 @@ def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
     def mine(miner, goal, _count):
         goals.append(goal)
         miner.stats.extra_ores = dug_gold
-        bot.raw_gold = dug_gold
+        bot.raw_gold = getattr(bot, "raw_gold", 0) + dug_gold
         bot.raw_iron += mined_iron
+        if bot.banked >= iron_stockpile.LOW_STOCK:
+            assert miner.ores == tm.GOLD_ORES
+            assert _count() == bot.raw_gold
         return "deadline"
 
     monkeypatch.setattr(tm.TunnelMiner, "descend", lambda _miner, _spine: None)
@@ -827,10 +831,11 @@ def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
     return ok, detail, goals, st.custom_data[iron_stockpile.KEY]
 
 
-def test_a_gold_trip_searches_a_full_trip_and_then_rests(bot, gold, monkeypatch):
+def test_a_gold_trip_targets_only_the_missing_ward_gold_and_then_rests(bot, gold, monkeypatch):
+    bot.gold_ingots, bot.raw_gold = 1, 1
     ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=3, mined_iron=0)
-    # Stock 61 is near TARGET_STOCK: a refill would stop after 3 raw iron.
-    assert goals == [iron_stockpile.MAX_RAW_PER_TRIP]
+    assert goals == [4]
+    assert "raw gold 1->4 (goal 4)" in detail
     assert ok and "dug 3 gold ore" in detail  # gold alone is a successful trip
     assert rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
 
@@ -838,6 +843,12 @@ def test_a_gold_trip_searches_a_full_trip_and_then_rests(bot, gold, monkeypatch)
 def test_a_gold_trip_that_finds_nothing_is_not_a_success(bot, gold, monkeypatch):
     ok, _detail, _goals, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=0)
     assert not ok and rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_gold_quota_accounts_for_ingots_near_home(bot, gold, monkeypatch):
+    monkeypatch.setattr("baritone_client.common.piglin_ward._banked_near_home", lambda *_: 3)
+    ok, _, goals, _ = _gold_trip(bot, monkeypatch, dug_gold=2, mined_iron=0)
+    assert ok and goals == [2]
 
 
 def test_an_iron_refill_keeps_its_target_and_sets_no_gold_rest(bot, gold, monkeypatch):

@@ -744,3 +744,88 @@ def test_an_unreadable_position_never_marks_a_slot_blocked(monkeypatch):
     assert organizer.planned_slot_is_obstructed(
         SimpleNamespace(), ((5, 64, 5), (6, 64, 5))
     ) is False
+
+
+def test_blocked_intake_then_food_recover_without_reusing_old_sites(tmp_path, monkeypatch):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    dimension = "minecraft:overworld"
+    catalog.observe_inventory(
+        (2, 64, 2), [{"slot": 0, "id": "minecraft:bread", "count": 12}],
+        dimension=dimension, capacity_slots=27, purpose="general_storage",
+    )
+    _register_verified_intake(catalog)
+    warehouse, layout = organizer.ensure_warehouse_layout(None, catalog, dimension)
+    intake = catalog.get_slot_reservation("warehouse_01", "intake", "intake", 0)
+    organizer.mark_slot_blocked(catalog, warehouse, intake, "failed 54-slot verification")
+    food = organizer.reserve_category_slot(catalog, warehouse, layout, "food")
+    organizer.mark_slot_blocked(catalog, warehouse, food, "unsupported")
+    placed = []
+    monkeypatch.setattr(organizer.harness_ops, "_block_at", lambda _, x, y, z:
+                        "minecraft:stone" if y == 63 else "minecraft:air")
+    monkeypatch.setattr(organizer, "count_item", lambda *_: 2)
+    monkeypatch.setattr(organizer, "create_double_chest_at",
+                        lambda _, a, b, **kw: placed.append((a, b)) or (a, b))
+    monkeypatch.setattr(organizer, "_open_snapshot", lambda *_: (_screen(54), 54))
+    monkeypatch.setattr(organizer.harness_ops, "close_container", lambda *_: None)
+    for category in ("intake", "food"):
+        assert plan_storage_job(catalog).category == category
+        slot = layout.slot(category, 1)
+        organizer._create_category_storage(None, SimpleNamespace(), catalog, category, dimension)
+        assert placed[-1] == slot.coordinates
+        assert catalog.get_slot_reservation("warehouse_01", slot.zone, category, 0)["state"] == "blocked"
+        assert catalog.get_slot_reservation("warehouse_01", slot.zone, category, 1)["state"] == "verified"
+    assert plan_storage_job(catalog).destination == layout.slot("food", 1).canonical_coordinate
+
+
+def test_exhausted_rows_do_not_starve_other_categories(tmp_path):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    dimension = "minecraft:overworld"
+    _register_verified_intake(catalog)
+    warehouse, layout = organizer.ensure_warehouse_layout(None, catalog, dimension)
+    catalog.observe_inventory(
+        (2, 64, 2), [{"slot": 0, "id": "minecraft:bread", "count": 50},
+                     {"slot": 1, "id": "minecraft:raw_iron", "count": 1}],
+        dimension=dimension, capacity_slots=27, purpose="general_storage",
+    )
+    for index in range(3):
+        slot = organizer.reserve_category_slot(catalog, warehouse, layout, "food")
+        assert slot["slot_index"] == index
+        organizer.mark_slot_blocked(catalog, warehouse, slot, "occupied")
+    with pytest.raises(RuntimeError, match="blocked"):
+        organizer.reserve_category_slot(catalog, warehouse, layout, "food")
+    assert plan_storage_job(catalog).category == "ores"
+
+
+@pytest.mark.parametrize("neighbor, expected", [
+    ("minecraft:chest", "blocked"), ("minecraft:void_air", "planned"),
+])
+def test_uncertain_or_occupied_neighbor_prevents_expansion(tmp_path, monkeypatch, neighbor, expected):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    dimension = "minecraft:overworld"
+    _register_verified_intake(catalog)
+    _, layout = organizer.ensure_warehouse_layout(None, catalog, dimension)
+    x, y, z = layout.slot("food", 0).canonical_coordinate
+    def read(_, a, b, c):
+        if (a, b, c) == (x - 1, y, z):
+            return neighbor
+        return "minecraft:stone" if b == y - 1 else "minecraft:air"
+    monkeypatch.setattr(organizer.harness_ops, "_block_at", read)
+    monkeypatch.setattr(organizer, "count_item", lambda *_: pytest.fail("no crafting"))
+    with pytest.raises(RuntimeError, match="planned warehouse"):
+        organizer._create_category_storage(None, SimpleNamespace(), catalog, "food", dimension)
+    assert catalog.get_slot_reservation("warehouse_01", "category", "food", 0)["state"] == expected
+
+
+def test_retry_never_uses_a_players_possible_other_half(tmp_path, monkeypatch):
+    catalog = StorageCatalog(tmp_path / "catalog.db", "world")
+    dimension = "minecraft:overworld"
+    _register_verified_intake(catalog)
+    warehouse, layout = organizer.ensure_warehouse_layout(None, catalog, dimension)
+    food = organizer.reserve_category_slot(catalog, warehouse, layout, "food")
+    organizer.mark_slot_blocked(catalog, warehouse, food, "unsupported")
+    x, y, z = layout.slot("food", 1).canonical_coordinate
+    catalog.register_container((x - 1, y, z), dimension=dimension, metadata={"player_owned": True})
+    monkeypatch.setattr(organizer.harness_ops, "_block_at", lambda *_: pytest.fail("no probing"))
+    with pytest.raises(RuntimeError, match="protected"):
+        organizer._create_category_storage(None, SimpleNamespace(), catalog, "food", dimension)
+    assert catalog.get_slot_reservation("warehouse_01", "category", "food", 1)["state"] == "blocked"

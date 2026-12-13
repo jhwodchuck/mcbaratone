@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
+from .piglin_ward import GOLD_ORES
 from .tunnel_planner import (
     FLUIDS, GRAVITY, HAZARDS, IRON_ORES, PLANTS, STONE, Cell, Move, View,
     approach_cells, coarse_waypoint, is_ore, loop_erase, ore_is_safe, plan,
@@ -134,11 +135,14 @@ class TunnelMiner:
         patience: float = HOSTILE_PATIENCE,
         on_progress: Optional[Callable[[Sequence[Cell]], None]] = None,
         extra_ores: FrozenSet[str] = frozenset(),
+        gold_trip: bool = False,
     ) -> None:
         self.client = client
-        #: Ores dug when seen. Iron always; ``extra_ores`` too (gold while the
-        #: piglin ward is short). Only iron is searched for beyond the view.
-        self.ores: FrozenSet[str] = IRON_ORES | frozenset(extra_ores)
+        # Iron refills may collect incidental gold. Dedicated gold trips
+        # must not divert to nearby iron or fill the long-range scan with it.
+        self.metal = "gold" if gold_trip else "iron"
+        self.targets = GOLD_ORES if gold_trip else IRON_ORES
+        self.ores = self.targets | frozenset(extra_ores)
         self.surface_y = int(surface_y)
         self.deadline = float(deadline)
         self.min_y = int(min_y)
@@ -319,7 +323,8 @@ class TunnelMiner:
         ):
             raise MineAbort(f"unexpected block {block}")
         for attempt in range(2):
-            self.equip()  # Recheck the held tool before every block/retry.
+            # Path excavation and retries must also preserve gold drops.
+            self.equip(IRON_TIER_PICKAXES if block in GOLD_ORES else MINING_PICKAXES)
             self._call("dig_block", {"x": cell[0], "y": cell[1], "z": cell[2], "max_ticks": 160})
             deadline = time.monotonic() + 9.0
             while time.monotonic() < deadline:
@@ -328,6 +333,8 @@ class TunnelMiner:
                     self.stats.dug += 1
                     if is_ore(block):
                         self.stats.ores_dug[block] = self.stats.ores_dug.get(block, 0) + 1
+                    if block in GOLD_ORES:
+                        self.stats.extra_ores += 1
                     self.own.add(cell)  # what we dug is our tunnel, not a cave
                     return
         raise MineAbort(f"could not dig {block}")
@@ -597,11 +604,18 @@ class TunnelMiner:
 
     # -- the mining loop ----------------------------------------------------
     def pick_target(self, here: Cell) -> Optional[Cell]:
-        found = self._call(
-            "find_blocks", {"blocks": sorted(IRON_ORES), "radius": 48, "limit": 400}
-        ).get("found", [])
+        radius = 48
+        query: Dict[str, Any] = {"blocks": sorted(self.targets), "radius": radius, "limit": 400}
+        if self.metal == "gold":
+            # Include the permitted mining floor even from a high entrance.
+            query["center"] = {"x": here[0], "y": min(here[1], self.min_y + radius), "z": here[2]}
+        found = self._call("find_blocks", query).get("found")
+        if not isinstance(found, list):
+            raise MineAbort("ore scan unavailable")
         best: Optional[Tuple[float, Cell]] = None
         for entry in found:
+            if "block" in entry and entry["block"] not in self.targets:
+                continue
             ore = (int(entry["x"]), int(entry["y"]), int(entry["z"]))
             if ore in self.skip or ore[1] < self.min_y or ore[1] > self.surface_y - 3:
                 continue
@@ -641,7 +655,6 @@ class TunnelMiner:
             time.sleep(1.2)  # the drop pops out and is picked up from the next cell
             self.skip.add(ore)
             if not iron:
-                self.stats.extra_ores += 1
                 print(f"TUNNEL MINER: dug {view.voxels.get(ore, 'ore').split(':')[-1]} at {ore}")
             elif raw_now() <= before:
                 print(f"TUNNEL MINER: {ore} dug but no raw iron arrived")
@@ -681,12 +694,13 @@ class TunnelMiner:
         }
 
     def mine(self, raw_goal: int, raw_now: Callable[[], int]) -> str:
-        """Dig toward iron until the goal, the clock or a safety limit."""
+        """Dig toward the requested ore until the goal, the clock or a safety limit."""
         misses = 0
         backtracks = 0
         while True:
             self.check()
-            if raw_now() >= raw_goal:
+            collected = raw_now()
+            if collected >= raw_goal:
                 return "quota"
             if self.free_slots() < MIN_FREE_SLOTS:
                 self.make_room()
@@ -697,7 +711,7 @@ class TunnelMiner:
             print(
                 f"TUNNEL MINER: at {here}, {self.surface_y - here[1]} below the entrance; "
                 f"{self.stats.moves} moves, {self.stats.dug} dug, {self.stats.torches} torches, "
-                f"{raw_now()} raw iron"
+                f"{collected}/{raw_goal} raw {self.metal}"
             )
             if self.mine_adjacent(view, here, raw_now):
                 continue
@@ -723,7 +737,7 @@ class TunnelMiner:
             if not path:
                 target = self.pick_target(here)
                 if target is None:
-                    return "no reachable iron"
+                    return f"no reachable {self.metal}"
                 if self._count("minecraft:torch") <= 0 and here[1] < self.surface_y - 12:
                     return "out of torches"
                 for steps, prefer_z in ((PLAN_MOVES, False), (PLAN_MOVES, True), (3, False)):

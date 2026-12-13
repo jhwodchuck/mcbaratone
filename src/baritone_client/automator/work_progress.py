@@ -76,6 +76,7 @@ _PRODUCTIVE_OPPORTUNITIES = {
     "house_upkeep",
     "pack_upkeep",
     "gold_trip",
+    "mining_prep",
     "iron_refill",
 }
 
