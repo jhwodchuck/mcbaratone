@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .. import observability
-from . import food_opportunity, iron_stockpile
+from . import food_opportunity, iron_stockpile, mining_prep
 from .end_readiness import FleetRole, prepared_food_reserve
 from .local_opportunity import LocalOpportunity, OpportunityKind, local_work_blockers, survival_work_allowed
 from .state_manager import Phase
@@ -66,6 +66,9 @@ class DecisionTrace:
     phases: list = field(default_factory=list)
     now: float | None = None
     ward_gate: str = "not_evaluated"
+    mining_reasons: dict[str, str] = field(default_factory=dict)
+    mining_stock: int | None = None
+    mining_blocker: str = ""
 
     def _clocks(self, custom, now):
         runtime = custom.get("adaptive_scheduler")
@@ -87,10 +90,12 @@ class DecisionTrace:
         s = self.signals
         gold = {"policy_score": iron_stockpile.GOLD_TRIP_SCORE}
         iron = {"policy_score": iron_stockpile.IRON_REFILL_SCORE}
+        prep = {"policy_score": mining_prep.MINING_PREP_SCORE}
         food = {"policy_score": food_opportunity.BALANCED_FOOD_SCORE}
         offered = {o.kind.value for o in self.offers}
         for job, gate, names in (("gold_trip", gold, ("gold_next", "gold_retry")),
-                                 ("iron_refill", iron, ("next_trip",))):
+                                 ("iron_refill", iron, ("next_trip",)),
+                                 ("mining_prep", prep, ())):
             for name in names:
                 if (stamp := _timestamp(stock.get(name))) is not None and stamp > now:
                     gate[name] = stamp
@@ -102,18 +107,14 @@ class DecisionTrace:
                 gate["reason"] = "offered"
             elif "not_before" in gate:
                 gate["reason"] = "cooldown"
-            elif not s.observed or not s.entities_observed:
-                gate["reason"] = "signals_unavailable"
-            elif s.health < iron_stockpile.HEALTH_MIN or s.nearby_hostiles > 0:
-                gate["reason"] = "mining_safety_gate"
             else:
-                gate["reason"] = "not_offered"
+                gate["reason"] = self.mining_reasons.get(job, "not_evaluated")
         if "food_production" in cooldowns:
             food["not_before"] = cooldowns["food_production"]
         if Phase.SPAWN_BOOTSTRAP not in self.completed:
-            food["reason"] = gold["reason"] = iron["reason"] = "bootstrap_pending"
+            food["reason"] = gold["reason"] = iron["reason"] = prep["reason"] = "bootstrap_pending"
         elif local and local.kind in (OpportunityKind.FOOD_RECOVERY, OpportunityKind.SELF_DEFENSE):
-            food["reason"] = gold["reason"] = iron["reason"] = "urgent_work_first"
+            food["reason"] = gold["reason"] = iron["reason"] = prep["reason"] = "urgent_work_first"
         else:
             if self.role is not FleetRole.BALANCED:
                 food["reason"] = "not_primary_role"
@@ -132,7 +133,7 @@ class DecisionTrace:
                 food["reason"] = "bootstrap_pending"
             else:
                 food["reason"] = "not_offered"
-        return {"balanced_food": food, "gold_trip": gold, "iron_refill": iron}
+        return {"balanced_food": food, "gold_trip": gold, "iron_refill": iron, "mining_prep": prep}
 
     def emit(self, *, local=None, objective=None, hold="", focus=""):
         try:
@@ -153,6 +154,7 @@ class DecisionTrace:
                 hold_reason=hold or None, focus_reason=focus or None, nether_ward_gate=self.ward_gate,
                 candidates=candidates, candidate_count=max(1, len(self.offers)) if local else len(self.phases),
                 local_blockers=list(local_work_blockers(s)), cooldown_until=clocks,
+                mining_stock=self.mining_stock,
                 gates=self._gates(now, local, clocks, stock, reserve),
                 signals_observed=s.observed, dimension=s.dimension, health=s.health, hunger=s.food,
                 reserve_before=reserve, reserve_target=food_opportunity.BALANCED_PREPARED_FOOD_TARGET,

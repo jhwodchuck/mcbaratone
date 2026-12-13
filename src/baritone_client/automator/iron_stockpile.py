@@ -162,53 +162,24 @@ def _night(live) -> bool:
     return type(value) is int and value >= 0 and value % 24000 >= DEPARTURE_DAY_END
 
 
-def _departure_stock(client, state, signals):
-    """One validated snapshot for both equipment and carried stock."""
-    from ..common.tunnel_miner import TunnelMiner, IRON_TIER_PICKAXES
-    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
-    from ..inventory_evidence import _carried_slots
-    from .weapon_upkeep import has_usable
-
-    if signals is not None:
-        if not getattr(signals, "observed", True) or not getattr(signals, "entities_observed", True):
-            return None
-        if float(getattr(signals, "health", 0.0) or 0.0) < HEALTH_MIN:
-            return None
-        if int(getattr(signals, "nearby_hostiles", 0) or 0) > 0:
-            return None
-    try:
-        guard = TunnelMiner(client, surface_y=0, deadline=time.monotonic())
-        live = guard.state()
-        if (
-            live["is_dead"]
-            or live.get("dimension") not in ("minecraft:overworld", "overworld")
-            or live["health"] < HEALTH_MIN
-            or int(live.get("food_level", live.get("food", 0)) or 0) < FOOD_MIN
-            or _night(live)
-            or (signals is None and guard.hostiles(live))
-        ):
-            return None
-        slots = _carried_slots(client.transport.dispatch("get_inventory", {})) or []
-        tools = [i for i in slots if i["count"] and type(i.get("max_damage")) is int
-                 and type(i.get("damage")) is int and 0 <= i["damage"] < i["max_damage"]]
-        picks = [i for i in tools if i["id"] in IRON_TIER_PICKAXES or i["id"] == "minecraft:stone_pickaxe"]
-        if not has_usable(tools, "weapon") or not has_usable(picks, "pickaxe"):
-            return None
-        return sum(i["count"] for i in slots if i["id"] in (IRON_INGOT, RAW_IRON)) + banked_iron(client, state)
-    except (PlayerDeathDetected, SurvivalRecoveryRequired):
-        raise
-    except Exception:
-        return None
-
-
-def select_mining_job(client, state, signals, current, cooldown_ready=None):
+def select_mining_job(client, state, signals, current, cooldown_ready=None, trace=None):
     """Choose by stock and verify the selected job's own clocks and departure gates."""
+    from .mining_gates import departure_stock
+
+    reasons = trace.mining_reasons if trace is not None else {}
     if state is None:
+        reasons.update(iron_refill="state_unavailable", gold_trip="state_unavailable")
         return None
-    return _mining_offer(client, state, current, cooldown_ready, _departure_stock(client, state, signals))
+    stock, blocker = departure_stock(client, state, signals)
+    if trace is not None:
+        trace.mining_stock = stock
+        trace.mining_blocker = blocker
+    if blocker:
+        reasons.update(iron_refill=blocker, gold_trip=blocker)
+    return _mining_offer(client, state, current, cooldown_ready, stock, reasons)
 
 
-def _mining_offer(client, state, current, cooldown_ready, stock):
+def _mining_offer(client, state, current, cooldown_ready, stock, reasons):
     rec = _record(state)
     iron = OpportunityKind.IRON_REFILL
     gold = OpportunityKind.GOLD_TRIP
@@ -216,16 +187,27 @@ def _mining_offer(client, state, current, cooldown_ready, stock):
         cooldown_ready is None or cooldown_ready(iron, current))
     gold_ready = current >= max(float(rec.get(k, 0) or 0) for k in ("gold_retry", "gold_next")) and (
         cooldown_ready is None or cooldown_ready(gold, current))
-    if not (iron_ready or gold_ready):
-        return None
+    if not iron_ready:
+        reasons[iron.value] = "cooldown"
+    if not gold_ready:
+        reasons[gold.value] = "cooldown"
     if stock is None:
         return None
     if stock < LOW_STOCK:
+        if gold_ready:
+            reasons[gold.value] = "iron_refill_required"
         if iron_ready:
             return LocalOpportunity(iron, IRON_REFILL_SCORE, f"iron stock {stock} is below {LOW_STOCK}",
                                     target_item=RAW_IRON)
-    elif gold_ready and gold_trip_due(client, state, now=current):
-        return LocalOpportunity(gold, GOLD_TRIP_SCORE, GOLD_TRIP_REASON, target_item="minecraft:raw_gold")
+    else:
+        if iron_ready:
+            reasons[iron.value] = "stock_met"
+        if gold_ready:
+            blocker = _gold_blocker(client, state)
+            if blocker:
+                reasons[gold.value] = blocker
+            else:
+                return LocalOpportunity(gold, GOLD_TRIP_SCORE, GOLD_TRIP_REASON, target_item="minecraft:raw_gold")
     return None
 
 
@@ -235,35 +217,43 @@ def supply_due(client: Any, state: Any, signals: Any = None, *, now: Optional[fl
 
 def run_mining_job(client, state, kind, cooldown_ready):
     """Recheck the same job at dispatch. Never redirect one job into another."""
+    from .mining_gates import departure_stock
+
     now = time.time()
-    stock = _departure_stock(client, state, None)
+    stock, blocker = departure_stock(client, state, None)
     if stock is None:
-        return False, "mining departure unsafe or unverified", 0, 0
-    offer = _mining_offer(client, state, now, cooldown_ready, stock)
+        return False, f"mining departure unsafe or unverified ({blocker})", 0, 0
+    reasons = {}
+    offer = _mining_offer(client, state, now, cooldown_ready, stock, reasons)
     if offer is None or offer.kind is not kind:
-        return False, "mining job is no longer eligible", 0, 0
+        return False, f"mining job is no longer eligible ({reasons.get(kind.value, 'job_changed')})", 0, 0
     return run_supply_trip(client, state, now=now, expected=kind, stock=stock)
 
 
 def gold_trip_due(client: Any, state: Any, *, now: Optional[float] = None) -> bool:
     """Allow home preparation before requiring the tool needed for departure."""
-    from ..common.piglin_ward import gold_wanted
-    from .armor_recovery import _home
-
     current = time.time() if now is None else float(now)
     rec = _record(state)
     if current < max(float(rec.get(k, 0) or 0) for k in ("gold_next", "gold_retry")):
         return False
+    return not _gold_blocker(client, state)
+
+
+def _gold_blocker(client, state):
+    from ..common.piglin_ward import gold_wanted
+    from .armor_recovery import _home
+
     ready = _gold_pickaxe_ready(client)
     if ready is None:
-        return False
+        return "iron_pickaxe_unverified"
     if not ready:
-        # Preparation already knows how to smelt and craft a replacement.
-        # A usable stone tool can satisfy routine kit checks indefinitely.
-        if (_home(state) is None or not _has_stick_wood(client)
-                or _count(client, IRON_INGOT) + _count(client, RAW_IRON) < IRON_PICKAXE_MIN_INGOTS):
-            return False
-    return gold_wanted(client, state)
+        if _home(state) is None:
+            return "home_unknown"
+        if not _has_stick_wood(client):
+            return "missing_carried_stick_materials"
+        if _count(client, IRON_INGOT) + _count(client, RAW_IRON) < IRON_PICKAXE_MIN_INGOTS:
+            return "insufficient_carried_iron"
+    return "" if gold_wanted(client, state) else "gold_not_requested"
 
 
 def _gold_pickaxe_ready(client: Any) -> Optional[bool]:
@@ -728,36 +718,34 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         entrance = _settle_into_pit(client, rec, entrance)
         spine = [entrance]
 
-    from ..common.piglin_ward import GOLD_ORES, gold_wanted, stock_ward
+    from ..common.inventory import count_item
+    from ..common.piglin_ward import GOLD, GOLD_ORES, RAW_GOLD, WARD_GOLD, _banked_near_home, gold_wanted, stock_ward
 
+    gold_trip = trip.kind == "gold"
+    incidental = not gold_trip and has_iron_tier_pickaxe(client) and gold_wanted(client, state)
     miner = TunnelMiner(
         client, surface_y=entrance[1],
         deadline=time.monotonic() + route_travel_seconds(spine),
         spine=spine, entrance=entrance, min_y=MIN_Y,
         patience=12.0 if lit else DARK_PATIENCE,
         on_progress=checkpoint_progress(client, state, rec),
-        # Gold ore seen on the way is dug while the piglin ward is short,
-        # and only with an iron-tier pickaxe: stone gets nothing from it.
-        extra_ores=GOLD_ORES if has_iron_tier_pickaxe(client) and gold_wanted(client, state) else frozenset(),
+        gold_trip=gold_trip, extra_ores=GOLD_ORES if incidental else frozenset(),
     )
     trip.stats = miner.stats
-    from ..common.inventory import count_item
-    from ..common.piglin_ward import RAW_GOLD
-
     raw_start = count_item(client, RAW_IRON)
-    # A gold trip mines a full trip's iron as it searches; a refill stops at
-    # the target.
-    gold_trip = before >= LOW_STOCK
+    target_item = RAW_GOLD if gold_trip else RAW_IRON
     trip.raw_before = count_item(client, RAW_GOLD) if gold_trip else raw_start
     if gold_trip:
         rec["gold_next"] = current + GOLD_TRIP_REST
-    goal = raw_start + (MAX_RAW_PER_TRIP if gold_trip else max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before)))
+        goal = max(0, WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
+    else:
+        goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
     reason = ""
     try:
         miner.descend(spine)
         miner.check()  # expired/unsafe travel cannot renew the work deadline
         miner.deadline = time.monotonic() + (TRIP_SECONDS if lit else DARK_TRIP_SECONDS)
-        reason = miner.mine(goal, lambda: _count(client, RAW_IRON))
+        reason = miner.mine(goal, lambda: _count(client, target_item))
     except MineAbort as abort:
         reason = abort.reason
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -784,8 +772,10 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     smelted = _smelt_raw_iron(client, state) if mined and returned else 0
     banked = _bank(client, state) if smelted else 0
     ward = stock_ward(client, state) if returned else ""
-    return_detail = "" if returned else "; return route not verified, raw iron retained"
+    return_detail = "" if returned else f"; return route not verified, raw {trip.kind} retained"
     gold_detail = f"; dug {miner.stats.extra_ores} gold ore" if miner.stats.extra_ores else ""
+    if gold_trip:
+        gold_detail += f"; raw gold {trip.raw_before}->{trip.raw_after} (goal {goal})"
     detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
               f"{miner.stats.moves} tunnel moves{gold_detail}{'; ' + ward if ward else ''}{return_detail}")
     return done(trip.raw_after > trip.raw_before and returned, detail,

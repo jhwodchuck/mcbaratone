@@ -1,4 +1,4 @@
-"""A blocked bot must eventually leave rather than camp forever.
+"""A blocked bot without a home must eventually leave rather than camp forever.
 
 Bot18, the fleet's food worker, stood healthy and well fed inside a nest of 26
 hostiles for hours. It could not satisfy ``nearby_hostiles == 0`` and had no
@@ -79,6 +79,57 @@ def test_camp_breaks_only_after_the_limit():
     assert not camp_breaker.should_break_camp(state)
     camp_breaker.record_hold(state, "8 hostile(s) near")
     assert camp_breaker.should_break_camp(state)
+
+
+def test_home_holds_keep_aid_evidence_without_relocation(monkeypatch):
+    state = _state()
+    state.custom_data["base_location"] = [2, 65, 6]
+    events = []
+    monkeypatch.setattr(camp_breaker.observability, "emit_event",
+                        lambda event, **fields: events.append((event, fields)))
+    for _ in range(camp_breaker.CAMP_HOLD_LIMIT + 3):
+        assert not camp_breaker.note_hold(_client(), state, "hostiles nearby")
+    assert not camp_breaker.should_break_camp(state)
+    assert camp_breaker.hold_streak(state) == camp_breaker.CAMP_HOLD_LIMIT + 3
+    assert "heading_index" not in state.custom_data["camp_holds"]
+    assert events == [("camp_relocation", dict(
+        trigger="hold", decision="suppressed", reason="established_home",
+        blocker="hostiles nearby", hold_streak=camp_breaker.CAMP_HOLD_LIMIT,
+    ))]
+
+
+@pytest.mark.parametrize("kind", ["house_upkeep", "gold_trip", "storage_maintenance"])
+@pytest.mark.parametrize("home", [
+    {"base_location": (2, 65, 6)},
+    {"structures": {"starter_house": {"origin": [2, 65, 6]}}},
+])
+def test_stalled_home_job_keeps_supplies_in_reach(monkeypatch, kind, home):
+    state = _state()
+    state.custom_data.update(home, productive_work={"last_kind": kind})
+    events = []
+    monkeypatch.setattr(camp_breaker.observability, "emit_event",
+                        lambda event, **fields: events.append(fields))
+    assert not camp_breaker.self_rescue_if_escalated(
+        _client(), state, _escalated(), goto=lambda *_a, **_k: pytest.fail("moved"),
+    )
+    assert "last_self_rescue_at" not in state.custom_data["camp_holds"]
+    assert events[0]["reason"] == "established_home"
+    assert events[0]["job_kind"] == kind
+    assert events[0]["trigger"] == "escalation"
+
+
+@pytest.mark.parametrize("anchor", [[1, None, 3], [1, 2], [1, float("nan"), 3], [False, 2, 3]])
+def test_invalid_home_does_not_disable_rescue(anchor):
+    state = _state()
+    state.custom_data["base_location"] = anchor
+    camp_breaker.record_hold(state, "blocked")
+    assert camp_breaker.should_break_camp(state, limit=1)
+
+
+def test_explicit_relocation_still_available_with_home():
+    state = _state()
+    state.custom_data["base_location"] = [2, 65, 6]
+    assert camp_breaker.break_camp(_client(), state, goto=lambda *_a, **_k: True)
 
 
 def test_break_camp_relocates_a_bounded_distance():

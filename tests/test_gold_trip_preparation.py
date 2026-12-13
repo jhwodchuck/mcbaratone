@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from baritone_client.automator import iron_stockpile as trips
-from baritone_client.common import tunnel_miner as tm
+from baritone_client.common import piglin_ward, tunnel_miner as tm
 from tests.test_iron_stockpile import bot, gold, home, crafted, state, PLANKS, _gold_trip
 
 
@@ -22,7 +22,7 @@ def test_scheduler_can_reach_home_preparation_then_mine(worn, home, crafted, mon
     assert trips.supply_due(worn, state(), signals, now=1000)
     assert not crafted
     ok, _, goals, record = _gold_trip(worn, monkeypatch, dug_gold=1, mined_iron=0)
-    assert ok and goals == [trips.MAX_RAW_PER_TRIP]
+    assert ok and goals == [piglin_ward.WARD_GOLD]
     assert crafted == [(trips.IRON_PICKAXE, 1)]
     assert record["gold_next"] == 1000 + trips.GOLD_TRIP_REST
 

@@ -53,7 +53,7 @@ _EVENT_BACKUPS = max(1, int(os.environ.get("MC_EVENT_JOURNAL_BACKUPS", "3")))
 _HISTORY_BYTES = 2 * 1024 * 1024
 _HISTORY_FIELDS = {
     "session_start": "source_revision",
-    "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target",
+    "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target gates",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
     "storage_access": "chest outcome duration_ms recovery_allowed",
     "storage_transfer": "chest outcome items direction free_before free_after capacity",
@@ -110,6 +110,24 @@ def _safe(value: Any, depth: int = 0) -> Any:
     return _safe(str(value), depth + 1)
 
 
+def _mining_gates(gates):
+    """Retain bounded reason codes and scheduling numbers only."""
+    result = {}
+    for job in ("gold_trip", "iron_refill", "mining_prep"):
+        gate = gates.get(job)
+        reason = gate.get("reason") if isinstance(gate, dict) else None
+        if not isinstance(reason, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", reason):
+            continue
+        if any(token in reason for token in _SECRET_TOKENS):
+            continue
+        result[job] = {"reason": reason}
+        for name in ("policy_score", "not_before"):
+            value = gate.get(name)
+            if type(value) in (int, float) and 0 <= value < 1e12:
+                result[job][name] = value
+    return result
+
+
 def _append_history(directory: Path, record: Dict[str, Any]) -> None:
     """Keep compact decision evidence independent of high-volume movement logs."""
     event = record["event"]
@@ -121,7 +139,11 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
         if key not in record:
             continue
         value = record[key]
-        if isinstance(value, str):
+        if key == "gates":
+            value = _mining_gates(value) if isinstance(value, dict) else {}
+            if not value:
+                continue
+        elif isinstance(value, str):
             if re.search(r"(?i)authorization|password|secret|token|api[_-]?key|bearer ", value):
                 value = "<redacted>"
             elif key == "detail" and re.match(r"^[\w.]+: ", value):
