@@ -19,7 +19,7 @@ from ..common.navigation import find_nearby_block, goto
 from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
-from . import gear_recycling, iron_stockpile, mining_prep
+from . import gear_recycling, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
     role_focused_candidates,
@@ -727,7 +727,8 @@ class AdaptiveScheduler:
             elif opportunity.kind is OpportunityKind.PACK_UPKEEP:
                 result = OpportunityResult(opportunity, *pack_upkeep.run_pack_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.SELF_DEFENSE:
-                result = OpportunityResult(opportunity, *run_self_defense(self.client, self.observe))
+                rested = storm_rest.rest_from_phantoms(self.client, self.state)
+                result = OpportunityResult(opportunity, *(rested or run_self_defense(self.client, self.observe)))
             elif opportunity.kind is OpportunityKind.CLEAR_HOSTILES_AID:
                 result = OpportunityResult(opportunity, *aid_response.run_scheduled_clear_hostiles(self.client, self.state, self.observe(), opportunity))
             elif opportunity.kind in _ROLE_OPPORTUNITY_KINDS:

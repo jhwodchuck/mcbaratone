@@ -97,6 +97,46 @@ def kit_gaps(client: Any) -> List[str]:
     ]
 
 
+#: Iron and better; a stone sword is still worth replacing once iron is spare.
+STRONG_SWORDS = frozenset(f"minecraft:{t}_sword" for t in ("iron", "diamond", "netherite"))
+IRON_SWORD = "minecraft:iron_sword"
+SWORD_INGOTS = 2
+
+
+def sword_upgrade_ready(client: Any) -> bool:
+    """No durable iron-or-better sword, but two ingots and stick wood carried.
+
+    Live A1 2026-12-13 fought with a stone sword at 91/131 uses while
+    carrying 31 iron ingots and six sticks: one craft from twice the
+    durability and a fifth more damage. Wood must already be carried, or the
+    crafter would set off to gather it.
+    """
+    entries = _entries(client)
+    if not entries or any(i.get("id") in STRONG_SWORDS and _durable(i) for i in entries):
+        return False
+    sticks = _count(entries, lambda i: i == "minecraft:stick")
+    planks = _count(entries, lambda i: i.endswith("_planks"))
+    return (_count(entries, lambda i: i == "minecraft:iron_ingot") >= SWORD_INGOTS
+            and (sticks >= 1 or planks >= 2))
+
+
+def upgrade_sword(client: Any) -> str:
+    """Craft one iron sword when ready; return "iron_sword" once one is carried."""
+    from ..common.inventory import craft
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    if not sword_upgrade_ready(client):
+        return ""
+    try:
+        craft(client, IRON_SWORD, 1)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return ""
+    made = any(i.get("id") == IRON_SWORD and _durable(i) for i in _entries(client))
+    return "iron_sword" if made else ""
+
+
 def restore_kit(client: Any) -> List[str]:
     """Craft what `kit_gaps` names; return the short names actually made."""
     from ..common.inventory import craft
@@ -114,4 +154,4 @@ def restore_kit(client: Any) -> List[str]:
     return made
 
 
-__all__ = ["KIT", "WORN_OUT_USES", "has_usable", "kit_gaps", "restore_kit"]
+__all__ = ["KIT", "WORN_OUT_USES", "has_usable", "kit_gaps", "restore_kit", "sword_upgrade_ready", "upgrade_sword"]
