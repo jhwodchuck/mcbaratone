@@ -1172,7 +1172,7 @@ def test_balanced_storage_keeps_home_scope_through_dispatch_and_yields_to_food(m
 
 @pytest.mark.parametrize("priority", [
     OpportunityKind.GOLD_TRIP, OpportunityKind.IRON_REFILL,
-    OpportunityKind.PACK_UPKEEP, OpportunityKind.HOUSE_UPKEEP,
+    OpportunityKind.PACK_UPKEEP, OpportunityKind.HOUSE_UPKEEP, OpportunityKind.BOW_KIT,
 ])
 def test_balanced_sorting_yields_to_mining_pack_and_storehouse(monkeypatch, priority):
     from baritone_client.automator import storehouse
@@ -1185,6 +1185,7 @@ def test_balanced_sorting_yields_to_mining_pack_and_storehouse(monkeypatch, prio
         OpportunityKind.IRON_REFILL: (adaptive.iron_stockpile, "select_mining_job", adaptive.iron_stockpile.IRON_REFILL_SCORE),
         OpportunityKind.PACK_UPKEEP: (adaptive.pack_upkeep, "select_pack_opportunity", adaptive.pack_upkeep.SCORE),
         OpportunityKind.HOUSE_UPKEEP: (adaptive.house_upkeep, "select_house_upkeep_opportunity", storehouse.SCORE),
+        OpportunityKind.BOW_KIT: (adaptive.bow_kit, "select_bow_kit", adaptive.bow_kit.SCORE),
     }
     module, selector, score = jobs[priority]
     monkeypatch.setattr(module, selector, lambda *a, **kw: LocalOpportunity(priority, score, "due"))
@@ -1351,3 +1352,10 @@ def test_balanced_role_holds_when_hostiles_crowd_in(monkeypatch):
     assert scheduler.select_local_opportunity(
         signals, planner.completed_phases(), now=1000.0, role=FleetRole.BALANCED
     ) is None
+
+
+def test_bow_kit_job_dispatches_to_its_runner(monkeypatch):
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), _state())
+    monkeypatch.setattr(adaptive.bow_kit, "run_bow_kit", lambda _c, _s: (True, "bow kit: now carrying bow", 16, 116))
+    result = scheduler.run_local_opportunity(LocalOpportunity(OpportunityKind.BOW_KIT, 165, "craft a bow"))
+    assert (result.success, result.before, result.after) == (True, 16, 116)
