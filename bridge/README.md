@@ -199,6 +199,19 @@ The Python client connects to the bridge via TCP transport:
 4. **Event Streaming**: Polls or subscribes to game events
 5. **Upload Handling**: Manages schematic uploads for building operations
 
+### Lighting and item evidence
+
+From 1.0.41, `get_block` reports `block_light` (0–15) for loaded positions,
+including air, when the client has block-light data. Each non-air voxel in
+`get_view` follows the same rule. Missing light data means unknown. Skylight
+is excluded. For a floor survey, query the air directly above the floor.
+
+`get_screen` includes `cursor_empty` for the current menu. Serialized item
+stacks include `plain_for_repair`. The flag is true only for a single
+damageable item whose components match a new stack of that item with the
+same damage. Clients should require explicit positive evidence before
+combining gear and independently verify the result.
+
 ### Transport Limitations
 
 - TCP transport supports basic command dispatch
@@ -230,11 +243,11 @@ Open a terminal in the `bridge/` directory:
 ./gradlew --no-daemon --console=plain build
 ```
 
-The built JAR will be in `build/libs/baritone-api-bridge-1.0.40.jar`.
+The built JAR will be in `build/libs/baritone-api-bridge-1.0.41.jar`.
 
 ## Installation
 
-1. Copy `baritone-api-bridge-1.0.40.jar` to your Minecraft `mods` folder
+1. Copy `baritone-api-bridge-1.0.41.jar` to your Minecraft `mods` folder
 2. Start Minecraft with Fabric loader
 3. Bridge automatically starts TCP server on port 5555
 

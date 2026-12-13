@@ -29,6 +29,8 @@ class OpportunityKind(str, Enum):
     STORAGE_MAINTENANCE = "storage_maintenance"
     ARMOR_UPKEEP = "armor_upkeep"
     HOUSE_UPKEEP = "house_upkeep"
+    BASE_WALL = "base_wall"
+    GEAR_RECYCLING = "gear_recycling"
     PACK_UPKEEP = "pack_upkeep"
     CLEAR_HOSTILES_AID = "clear_hostiles_aid"
     SELF_DEFENSE = "self_defense"
@@ -46,6 +48,47 @@ class LocalOpportunity:
     target_item: str = ""
     assigned_role: str = ""
     aid_request_id: str = ""
+
+
+JOB_COOLDOWNS = {
+    OpportunityKind.ANIMAL_FARM: 300.0,
+    OpportunityKind.CROP_FARM: 180.0,
+    OpportunityKind.WOOD_FARM: 60.0,
+    OpportunityKind.IRON_MINE: 120.0,
+    OpportunityKind.IRON_REFILL: 120.0,
+    OpportunityKind.GOLD_TRIP: 120.0,
+    OpportunityKind.MINING_PREP: 300.0,
+    OpportunityKind.FOOD_RECOVERY: 60.0,
+    OpportunityKind.FOOD_PRODUCTION: 120.0,
+    OpportunityKind.END_SUPPLY: 600.0,
+    OpportunityKind.NETHER_SUPPLY: 300.0,
+    OpportunityKind.ENCHANTING_XP: 300.0,
+    OpportunityKind.DIMENSION_ENTRY: 120.0,
+    OpportunityKind.ENCHANTING_MATERIAL: 180.0,
+    OpportunityKind.END_FRONTIER: 600.0,
+    OpportunityKind.END_CITY_ROUTE: 300.0,
+    OpportunityKind.STORAGE_MAINTENANCE: 120.0,
+    OpportunityKind.ARMOR_UPKEEP: 120.0,
+    # A full survey is 168 get_block round-trips; unlike armour this is
+    # not urgent survival work, so it can wait far longer between checks.
+    OpportunityKind.HOUSE_UPKEEP: 600.0,
+    OpportunityKind.GEAR_RECYCLING: 300.0,
+    OpportunityKind.BASE_WALL: 300.0,
+    OpportunityKind.PACK_UPKEEP: 300.0,
+}
+
+
+def scheduler_runtime(state: Any) -> dict[str, Any]:
+    """Repair missing or malformed local job history before recording work."""
+    custom = getattr(state, "custom_data", None)
+    if not isinstance(custom, dict):
+        custom = {}
+        state.custom_data = custom
+    runtime = custom.setdefault("adaptive_scheduler", {})
+    if not isinstance(runtime, dict):
+        runtime = {}
+        custom["adaptive_scheduler"] = runtime
+    return runtime
 
 
 def record_opportunity_result(runtime: dict[str, Any], result: Any, now: float) -> None:
@@ -139,6 +182,7 @@ def local_work_hold_reason(signals: object) -> str:
 
 
 __all__ = [
+    "JOB_COOLDOWNS", "scheduler_runtime",
     "LocalOpportunity",
     "OpportunityKind",
     "local_work_blockers",

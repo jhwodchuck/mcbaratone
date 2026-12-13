@@ -19,7 +19,10 @@ from __future__ import annotations
 
 import math
 import time
+from itertools import permutations
 from typing import Any, Mapping, Optional, Sequence, Tuple
+
+from ..common.path_lighting import INTERRUPTS, _read, block_light
 
 LIGHTING_KEY = "base_lighting"
 #: Grid spacing between torch spots. Torch light 14 falls by one per block,
@@ -34,8 +37,9 @@ OUTLIER_RADIUS = 48
 MAX_SPAN = 64
 #: Torches are searched this far from the zone centre: past its corners.
 TORCH_SEARCH = math.ceil(MAX_SPAN / 2 * math.sqrt(2)) + 2
-#: A grid cell with a torch this close (horizontally) already counts as lit.
+#: Require a short, observed, open light path, including vertical travel.
 LIT_RADIUS = 5
+AUDIT_COLUMNS = 12
 #: Torches placed per run: bounded work, the rest follows next time.
 BATCH = 8
 #: How often to re-check while unfinished, and once the base is fully lit.
@@ -190,7 +194,10 @@ def lighting_allowed(signals: Any) -> bool:
 
 def _block(client: Any, x: int, y: int, z: int) -> str:
     try:
-        return str(client.transport.dispatch("get_block", {"x": x, "y": y, "z": z}).get("id", ""))
+        block = _read(client, "get_block", x=x, y=y, z=z).get("id")
+        return block if isinstance(block, str) and block.startswith("minecraft:") else ""
+    except INTERRUPTS:
+        raise
     except Exception:
         return ""
 
@@ -201,7 +208,7 @@ def torch_spot(client: Any, x: int, z: int, y_hint: int) -> Optional[Tuple[int, 
     return spots[0] if spots else None
 
 
-def torch_spots(client: Any, x: int, z: int, y_hint: int) -> list:
+def torch_spots(client: Any, x: int, z: int, y_hint: int, *, unread=None) -> list:
     """Every floor cell in this column near the base's level, top first.
 
     A floor cell is air with air above and solid ground below. The first one
@@ -214,13 +221,15 @@ def torch_spots(client: Any, x: int, z: int, y_hint: int) -> list:
     for y in range(y_hint + 12, y_hint - 11, -1):
         block = _block(client, x, y, z)
         if not block or block == "minecraft:void_air":
+            if unread is not None:
+                unread.add((x, z))
             return []  # unloaded or unknown: do not guess
         column[y] = block
     spots = []
     covered = False
     for y in range(y_hint + 11, y_hint - 10, -1):
         block = column[y]
-        if block not in _AIRLIKE:
+        if block not in _AIRLIKE and block not in TORCHES:
             covered = True  # anything overhead shades the cells below
             continue
         below = column.get(y - 1, "")
@@ -236,19 +245,79 @@ def torch_spots(client: Any, x: int, z: int, y_hint: int) -> list:
     return spots
 
 
-def _existing_torches(client: Any) -> list:
+def _existing_torches(client: Any, center) -> Optional[list]:
     try:
-        found = client.transport.dispatch(
-            "find_blocks", {"blocks": list(TORCHES), "radius": TORCH_SEARCH, "limit": 512}
-        ).get("found", [])
+        found = _read(client, "find_blocks", blocks=list(TORCHES), radius=TORCH_SEARCH,
+                      limit=512, center=dict(zip("xyz", center)))["found"]
+        if not isinstance(found, list) or len(found) >= 512:
+            return None
+        return [(int(b["x"]), int(b["y"]), int(b["z"])) for b in found]
+    except INTERRUPTS:
+        raise
     except Exception:
+        return None
+
+
+def _lit(spot, torches, read):
+    """A clear face-connected route is sufficient evidence of nearby light.
+
+    For older bridges without block light, try short axis-ordered routes,
+    never grant coverage through a solid ceiling or across an unknown read.
+    """
+    if read(*spot) in TORCHES:
+        return True
+    if torches is None:
+        return None
+    unknown = False
+    near = sorted(torches, key=lambda p: math.dist(spot, p))
+    for source in near[:3]:
+        if sum(abs(a-b) for a, b in zip(spot, source)) > LIT_RADIUS:
+            continue
+        if read(*source) not in TORCHES:
+            unknown = True
+            continue
+        for order in permutations([i for i in range(3) if spot[i] != source[i]]):
+            at = list(source)
+            for axis in order:
+                while at[axis] != spot[axis]:
+                    at[axis] += 1 if at[axis] < spot[axis] else -1
+                    block = read(*at)
+                    if not block or block == "minecraft:void_air":
+                        unknown = True
+                    if block not in _AIRLIKE and block not in TORCHES:
+                        break
+                else:
+                    continue
+                break
+            else:
+                return True
+    return None if unknown else False
+
+
+def _mine_samples(custom, zone):
+    """Check the remembered entrance and the most traveled nearby approach cells."""
+    mine = custom.get("iron_stockpile")
+    entrance = _xyz(mine.get("entrance")) if isinstance(mine, Mapping) else None
+    if not entrance:
         return []
-    return [(int(b["x"]), int(b["y"]), int(b["z"])) for b in found]
-
-
-def _lit(spot: Sequence[int], torches: Sequence[Sequence[int]]) -> bool:
-    """A torch within LIT_RADIUS in 3D lights the spot (not one a floor away)."""
-    return any(math.dist(t, spot) <= LIT_RADIUS for t in torches)
+    x, y, z = entrance
+    x0, z0, x1, z1, level = zone
+    if not (x0 <= x <= x1 and z0 <= z <= z1 and abs(y - level) <= 12):
+        return []
+    traffic = custom.get("path_traffic")
+    rows = traffic.get("cells") if isinstance(traffic, Mapping) else None
+    samples = [entrance]
+    if isinstance(rows, list):
+        ranked = [row for row in rows[-2048:] if isinstance(row, list) and len(row) == 5
+                  and all(type(v) is int for v in row[:4]) and row[3] > 0]
+        for px, py, pz, _, _ in sorted(ranked, key=lambda r: -r[3]):
+            if (x0 <= px <= x1 and z0 <= pz <= z1 and y <= py <= level + 3
+                    and math.hypot(px - x, pz - z) <= 16
+                    and all(math.hypot(px - a, pz - b) >= 4 for a, _, b in samples)):
+                samples.append((px, py, pz))
+                if len(samples) >= 4:
+                    break
+    return samples
 
 
 def _count(client: Any, item: str) -> int:
@@ -360,14 +429,75 @@ def light_base(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
     center = ((x0 + x1) // 2, y_hint, (z0 + z1) // 2)
     reached = goto(client, *center, timeout=120, tolerance=6.0, radius=4)
 
-    torches = _existing_torches(client)
-    columns = list(dict.fromkeys(grid_points(zone) + interior_columns(state)))
-    spots = [
-        spot
-        for x, z in columns
-        for spot in torch_spots(client, x, z, y_hint)
-        if not _lit(spot, torches)
-    ]
+    from functools import lru_cache
+    from ..observability import emit_diagnostic
+
+    @lru_cache(maxsize=1024)
+    def read(x, y, z):
+        return _block(client, x, y, z)
+
+    measured = {}
+    inferred = set()
+
+    @lru_cache(maxsize=1)
+    def sources():
+        return _existing_torches(client, center)
+
+    @lru_cache(maxsize=128)
+    def coverage(spot):
+        x, y, z = spot
+        try:
+            data = _read(client, "get_block", x=x, y=y, z=z)
+            if data.get("id") not in _AIRLIKE.union(TORCHES):
+                return None
+            level = block_light(data)
+        except INTERRUPTS:
+            raise
+        except Exception:
+            return None
+        if level is not None:
+            measured[spot] = level
+            return level > 0
+        result = _lit(spot, sources(), read)
+        if result is not None:
+            inferred.add(spot)
+        return result
+
+    columns = list(dict.fromkeys(interior_columns(state) + grid_points(zone)))
+    cursor = record.get("cursor", 0) if record.get("zone") == [x0, z0, x1, z1] else 0
+    if type(cursor) is not int or not 0 <= cursor < len(columns):
+        cursor = 0
+    selected = columns[cursor:cursor + AUDIT_COLUMNS] if reached else []
+    pending = len(columns) - cursor - len(selected)
+    unread = set()
+    spots = []
+    route = _mine_samples(custom, zone)
+    route_results = []
+    for spot in route:
+        x, y, z = spot
+        if (not reached or read(x, y, z) not in _AIRLIKE.union(TORCHES)
+                or read(x, y + 1, z) not in _AIRLIKE
+                or not harness_ops._is_solid_support_block(read(x, y - 1, z))
+                or read(x, y - 1, z) == "minecraft:void_air"):
+            covered = None
+        else:
+            covered = coverage(spot)
+        route_results.append({True: "covered", False: "needs_light", None: "unknown"}[covered])
+        if covered is None:
+            unread.add((x, z))
+        elif not covered and y >= y_hint - COVERED_DEPTH:
+            spots.append(spot)
+    # A lower entrance is audited remotely. Only light it from an adjacent
+    # verified passage, never descend into a pit during surface maintenance.
+    if "needs_light" in route_results:
+        custom["path_torch_refill"] = True
+    for x, z in selected:
+        for spot in torch_spots(client, x, z, y_hint, unread=unread):
+            covered = coverage(spot)
+            if covered is None:
+                unread.add((x, z))
+            elif not covered and spot not in spots:
+                spots.append(spot)
     remaining_before = len(spots)
     placed = 0
     batch = spots[:BATCH]
@@ -384,23 +514,49 @@ def light_base(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
             if _count(client, "minecraft:torch") < 1:
                 break
             try:
-                if harness_ops.place_block_exact(client, *spot, "minecraft:torch", allow_break=False):
+                x, y, z = spot
+                before = _read(client, "get_block", x=x, y=y, z=z)
+                if before.get("id") not in _AIRLIKE:
+                    continue
+                if spot in measured and block_light(before) != 0:
+                    continue
+                if not harness_ops.place_block_exact(client, *spot, "minecraft:torch", allow_break=False):
+                    continue
+                actual = _read(client, "get_block", x=x, y=y, z=z)
+                if actual.get("id") == "minecraft:torch" and (spot not in measured or block_light(actual)):
                     placed += 1
+                    if spot in route:
+                        route_results[route.index(spot)] = "placed"
+            except INTERRUPTS:
+                raise
             except Exception as exc:
                 print(f"BASE LIGHTING: torch at {spot} failed ({exc})")
     if refill and _count(client, "minecraft:torch") > MIN_TORCHES:
         custom.pop("path_torch_refill", None)
-    remaining = max(0, remaining_before - placed)
+    deferred = sum(result == "needs_light" and p not in spots for p, result in zip(route, route_results))
+    remaining = max(0, remaining_before - placed) + deferred
+    source = ("mixed" if measured and inferred else "measured" if measured
+              else "inferred" if inferred else "unknown")
+    audit = dict(checked=len(selected), total=len(columns), unverified=len(unread),
+                 pending_columns=pending, entrance=route_results[0] if route else "none",
+                 entrance_light=measured.get(route[0]) if route else None,
+                 measured=len(measured), inferred=len(inferred),
+                 dark=sum(value == 0 for value in measured.values()),
+                 approach=",".join(route_results[1:]), coverage=source)
+    emit_diagnostic("base_light_audit", **audit, placed=placed, remaining=remaining)
     record.update(
+        **audit,
+        cursor=cursor + len(selected) if pending else 0,
         zone=[x0, z0, x1, z1],
         last_run=current,
         placed_total=int(record.get("placed_total", 0) or 0) + placed,
         remaining=remaining,
-        next_check=current + (RECHECK_PENDING if remaining else RECHECK_DONE),
+        next_check=current + (RECHECK_PENDING if remaining or pending or unread or not reached else RECHECK_DONE),
     )
     detail = (
-        f"base lighting placed {placed} torch(es); {remaining} dark spot(s) remain "
-        f"in {x1 - x0 + 1}x{z1 - z0 + 1} base zone"
+        f"base lighting placed {placed} torch(es), {remaining} sampled spot(s) need light, "
+        f"{len(measured)} measured, {len(inferred)} inferred, {len(unread)} unverified, "
+        f"{pending} columns pending, entrance {audit['entrance']}"
     )
     print(f"BASE LIGHTING: {detail}")
     return placed, remaining, detail

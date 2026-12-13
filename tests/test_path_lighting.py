@@ -163,6 +163,43 @@ def test_tracker_lifetime_matches_resumed_controller(world, monkeypatch):
     assert world._path_traffic is None
 
 
+@pytest.mark.parametrize("level,expected", [
+    (0, "placed"), (1, "covered"), (15, "covered"),
+    (True, "unverified_ValueError"), (-1, "unverified_ValueError"), (16, "unverified_ValueError"),
+])
+def test_direct_light_at_feet_overrides_proxy(busy, monkeypatch, level, expected):
+    if level == 0:
+        busy.blocks[(-6, 20, 0)] = light.TORCH
+    original = busy.dispatch
+
+    def measured(route, params):
+        row = original(route, params)
+        if route == "get_block" and params == xyz(SITE):
+            row["block_light"] = 14 if row["id"] == light.TORCH else level
+        return row
+
+    monkeypatch.setattr(busy, "dispatch", measured)
+    assert light.check_path_light(busy) == expected
+    assert ("place_block" in busy.calls) is (expected == "placed")
+
+
+def test_voxel_light_available_on_occupied_floor_cell(busy, monkeypatch):
+    busy.blocks[SITE] = "minecraft:short_grass"
+    original = busy.dispatch
+
+    def measured(route, params):
+        row = original(route, params)
+        if route == "get_view":
+            for voxel in row["voxels"]:
+                voxel["block_light"] = 8
+        return row
+
+    monkeypatch.setattr(busy, "dispatch", measured)
+    assert light.check_path_light(busy) == "covered"
+    assert busy.events[-1][1]["block_light"] == 8
+    assert busy.events[-1][1]["coverage"] == "measured"
+
+
 def test_lit_path_rechecked_after_torch_loss(busy, monkeypatch):
     now = time.time()
     monkeypatch.setattr(light.time, "time", lambda: now)
@@ -250,6 +287,7 @@ def test_descending_checks_the_previous_step_but_never_delays_retreat(busy):
 
 
 def test_mining_reserve_is_preserved(busy):
+    busy.state.custom_data["base_lighting"] = {"next_check": time.time() + 1700}
     busy.torches = 4
     miner = TunnelMiner(busy, surface_y=70, deadline=time.monotonic() + 100)
     miner._record_passage(live(), returning=False)
@@ -258,6 +296,23 @@ def test_mining_reserve_is_preserved(busy):
     assert miner.stats.torches == 0
     assert miner.stats.path_light_checks == {"reserve": 1}
     assert busy.state.custom_data["path_torch_refill"] is True
+    assert busy.state.custom_data["base_lighting"]["next_check"] <= time.time() + 300
+
+
+def test_outbound_pass_can_light_first_visit_to_unlit_stair(world):
+    world.walk(SITE, HERE)
+    assert light.check_path_light(world) is None
+    miner = TunnelMiner(world, surface_y=70, deadline=time.monotonic() + 100)
+    miner._record_passage(live(), returning=False)
+    assert world.blocks[SITE] == light.TORCH
+    assert world.events[-1][1]["visits"] == 1
+    assert not set(world.calls) & {"goto", "cancel", "break_block"}
+
+
+def test_entrance_lit_during_safe_stop_even_before_threshold(world):
+    world.state.custom_data["iron_stockpile"] = {"entrance": list(SITE)}
+    world.walk(SITE, HERE)
+    assert light.check_path_light(world) == "placed"
 
 
 def test_verifies_site_again_after_selecting_torch(busy, monkeypatch):

@@ -80,7 +80,7 @@ def world(monkeypatch):
 def test_path_refill_waits_for_scheduled_home_arrival(world, monkeypatch, arrived):
     state = _state({"path_torch_refill": True})
     monkeypatch.setattr("baritone_client.common.navigation.goto", lambda *_a, **_k: arrived)
-    monkeypatch.setattr(base_lighting, "torch_spots", lambda *_: [])
+    monkeypatch.setattr(base_lighting, "torch_spots", lambda *_, **kwargs: [])
     base_lighting.light_base(world.live, state)
     assert world.items["minecraft:torch"] == (8 if arrived else 0)
     assert ("path_torch_refill" in state.custom_data) is not arrived
@@ -127,8 +127,14 @@ def test_covered_room_is_lit_but_the_hollow_under_the_floor_is_not(world):
 
 
 def test_a_torch_on_the_floor_above_does_not_light_the_hollow_below():
-    assert base_lighting._lit((0, 71, 0), [(0, 73, 0)])
-    assert not base_lighting._lit((0, 71, 0), [(0, 79, 0)])
+    blocks = {(0, 73, 0): "minecraft:torch"}
+    read = lambda *pos: blocks.get(pos, "minecraft:air")
+    assert base_lighting._lit((0, 71, 0), [(0, 73, 0)], read)
+    blocks[(0, 72, 0)] = "minecraft:stone"
+    assert not base_lighting._lit((0, 71, 0), [(0, 73, 0)], read)
+    blocks[(0, 72, 0)] = ""
+    assert base_lighting._lit((0, 71, 0), [(0, 73, 0)], read) is None
+    assert not base_lighting._lit((0, 71, 0), [(0, 79, 0)], read)
 
 
 def test_house_centre_and_home_chests_are_always_checked():
@@ -169,6 +175,50 @@ def test_fully_lit_base_places_nothing_and_rechecks_later(world):
     assert state.custom_data[base_lighting.LIGHTING_KEY]["next_check"] == 1000.0 + base_lighting.RECHECK_DONE
     assert not base_lighting.lighting_due(state, now=1500.0)
     assert base_lighting.lighting_due(state, now=1000.0 + base_lighting.RECHECK_DONE)
+
+
+def test_measurements_override_torch_proximity_and_rotate_columns(world, monkeypatch):
+    state = _state({"iron_stockpile": {"entrance": [100, 71, 100]},
+                    "path_traffic": {"cells": [[96, 71, 100, 6, 0]]}})
+    world.live.torches = [(101, 71, 100)]
+    raw = world.live.dispatch
+    monkeypatch.setattr(base_lighting, "AUDIT_COLUMNS", 2)
+
+    def dispatch(route, payload):
+        assert route == "get_block"
+        row = raw(route, payload)
+        dark = payload == {"x": 100, "y": 71, "z": 100} and row["id"] == "minecraft:air"
+        return dict(row, block_light=0 if dark else 7)
+
+    world.live.transport.dispatch = dispatch
+    assert base_lighting.light_base(world.live, state)[:2] == (1, 0)
+    record = state.custom_data["base_lighting"]
+    assert record["entrance_light"] == 0 and record["entrance"] == "placed"
+    assert record["approach"] == "covered" and record["measured"] == 4
+    assert record["dark"] == 1 and record["inferred"] == 0
+    assert record["cursor"] == 2
+    assert base_lighting.light_base(world.live, state)[:2] == (0, 0)
+    assert record["cursor"] == 4 and record["entrance"] == "covered"
+
+
+def test_audit_pit_remotely_without_sending_surface_job_into_the_mine(world):
+    state = _state({"iron_stockpile": {"entrance": [100, 65, 100]}})
+    raw = world.live.block
+    world.live.block = lambda x,y,z: "minecraft:air" if (x,z) == (100,100) and y >= 65 else raw(x,y,z)
+    base_lighting.light_base(world.live, state)
+    assert state.custom_data["base_lighting"]["entrance"] == "needs_light"
+    assert all(p[1] >= 69 for p in world.live.placed)
+
+
+def test_unread_columns_and_false_placement_do_not_prove_light(world, monkeypatch):
+    state = _state()
+    monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", lambda *_a, **_k: True)
+    raw = world.live.block
+    world.live.block = lambda x,y,z: "" if x == 103 else raw(x,y,z)
+    placed, remaining, _ = base_lighting.light_base(world.live, state, now=1000)
+    record = state.custom_data["base_lighting"]
+    assert not placed and remaining > 0 and record["unverified"] > 0
+    assert record["next_check"] == 1000 + base_lighting.RECHECK_PENDING
 
 
 def test_lighting_gate_tolerates_a_few_hostiles_but_not_low_health():

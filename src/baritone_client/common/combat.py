@@ -1451,10 +1451,7 @@ def defend_or_flee(
     health = float(state.get("health", 20) or 0)
     try:
         if snapshot is not None:
-            threats = [
-                item.entity
-                for item in assess_threats(snapshot["entities"], state)
-            ]
+            threats = [item.entity for item in assess_threats(snapshot["entities"], state)]
         else:
             threats = scan_for_threats(
                 client,
@@ -1486,7 +1483,10 @@ def defend_or_flee(
         runtime=runtime,
     )
     from .sheltered_alert import hold_sheltered_alert
+    from .buried_creeper import check_buried_creeper
     decision = hold_sheltered_alert(client, decision, state, assessments)
+    if observed_snapshot is None:
+        decision = check_buried_creeper(client, decision, snapshot, assessments)
     runtime.transition(decision.mode, decision.reason)
     combat_telemetry.record_defense_decision(client, decision, state, threats)
 

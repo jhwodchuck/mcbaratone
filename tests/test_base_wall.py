@@ -39,9 +39,16 @@ class World:
 
     def dispatch(self, route, payload):
         if route == "get_block":
-            return {"id": self.block(payload["x"], payload["y"], payload["z"])}
+            x, y, z = payload["x"], payload["y"], payload["z"]
+            block = self.block(x, y, z)
+            props = {}
+            if block.endswith("_door"):
+                props = {"half": "upper" if self.block(x, y - 1, z) == block else "lower",
+                         "open": "false", "facing": "north"}
+            return {"id": block, "state": props}
         if route == "get_state":
-            return {"world_time": self.clock}
+            return {"world_time": self.clock, "health": 20, "food_level": 20,
+                    "dimension": "minecraft:overworld", "is_dead": False}
         if route == "close_screen":
             return {}
         if route == "chat":
@@ -199,6 +206,18 @@ def test_the_wall_follows_a_hillside(world):
 
     assert world.block(x0, GROUND_Y + 4, z0) == world.block(x0, GROUND_Y + 5, z0) == POLISHED
     assert world.block(x0 + 1, GROUND_Y - 1, z0) == world.block(x0 + 1, GROUND_Y, z0) == POLISHED
+    assert world.block(x0 + 1, GROUND_Y + 2, z0) == POLISHED
+
+
+def test_material_delay_to_night_stops_placement(world, monkeypatch):
+    def delayed(*args):
+        world.clock = 15000
+        return POLISHED
+
+    world.carried[POLISHED] = 30
+    monkeypatch.setattr(base_wall, "_material", delayed)
+    placed, pending, _ = base_wall.build_wall(world, _state())
+    assert not placed and pending and not world.placed
 
 
 def test_trees_and_rock_count_as_wall_and_water_or_the_unknown_is_a_gap(world):
@@ -212,7 +231,7 @@ def test_trees_and_rock_count_as_wall_and_water_or_the_unknown_is_a_gap(world):
     world.blocks[(pond[0], GROUND_Y, pond[1])] = "minecraft:water"
     world.blocks[(unloaded[0], GROUND_Y + base_wall.MAX_DROP, unloaded[1])] = "minecraft:void_air"
 
-    base_wall.build_wall(world, state, now=1000.0)
+    _finish(world, state)
 
     for x, z in (trunk, pond, unloaded):
         assert not [cell for cell in world.placed if cell[0] == x and cell[2] == z]
@@ -229,7 +248,11 @@ def test_gaps_are_counted_for_the_lap(world):
     _finish(world, state)
 
     record = state.custom_data[base_wall.KEY]
-    assert record["finished"] and record["last_lap_gaps"] == 1
+    assert not record["finished"] and record["last_lap_gaps"] == 1
+    assert f"{x0 + 4},{z0}" in record["issues"]
+    del world.blocks[(x0 + 4, GROUND_Y, z0)]
+    _finish(world, state)
+    assert record["finished"] and not record["issues"]
 
 
 def test_the_wall_is_polished_stone_refined_from_the_raw_stone_carried(world):
@@ -314,7 +337,7 @@ def test_a_lap_that_places_nothing_backs_off_so_other_upkeep_gets_a_turn(world, 
 
 # -- when it runs -------------------------------------------------------------
 @pytest.mark.parametrize("clock,due", [(6000, True), (10999, True), (11000, False), (18000, False),
-                                       (24000 * 2 + 3000, True), (None, True), ("13000", True)])
+                                       (24000 * 2 + 3000, True), (None, False), ("13000", False)])
 def test_the_wall_is_built_only_by_day(clock, due):
     assert base_wall.wall_due(_state(), SimpleNamespace(world_time=clock), now=1000.0) is due
 
@@ -344,11 +367,13 @@ def _repaired_state(**extra):
     return state
 
 
-def test_house_upkeep_offers_the_wall_once_the_base_is_lit(monkeypatch):
-    monkeypatch.setattr(house_upkeep, "house_upkeep_allowed", lambda _s: True)
-    offered = house_upkeep.select_house_upkeep_opportunity(_repaired_state(), _upkeep_signals(), True)
+def test_wall_is_independent_of_lighting_and_house_repairs():
+    offered = house_upkeep.select_wall_opportunity(_state(), _upkeep_signals(), True)
 
     assert offered is not None and offered.score == base_wall.SCORE and "wall" in offered.reason
+    assert offered.kind.value == "base_wall"
+    assert house_upkeep.select_wall_opportunity(_state(), _upkeep_signals(), False) is None
+    assert house_upkeep.select_wall_opportunity(_state(), _upkeep_signals(nearby_hostiles=1), True) is None
 
 
 def test_house_upkeep_runs_the_wall_by_day_and_skips_it_at_night(world, monkeypatch):
@@ -356,13 +381,59 @@ def test_house_upkeep_runs_the_wall_by_day_and_skips_it_at_night(world, monkeypa
     monkeypatch.setattr("baritone_client.automator.stone_house.reclad_wanted", lambda *_a: False)
     monkeypatch.setattr("baritone_client.automator.base_lighting.light_base", lambda *_a: (0, 0, "lit"))
 
-    ok, detail, before, after = house_upkeep.run_house_upkeep(world, _repaired_state())
+    ok, detail, before, after = house_upkeep.run_wall_upkeep(world, _state())
     assert ok and "base wall placed" in detail and after - before == base_wall.BATCH
 
     world.clock = 15000
     world.placed.clear()
-    _ok, detail, *_ = house_upkeep.run_house_upkeep(world, _repaired_state())
-    assert world.placed == [] and "base wall" not in detail
+    ok, detail, *_ = house_upkeep.run_wall_upkeep(world, _state())
+    assert not ok and world.placed == [] and "daylight" in detail
+
+
+def test_prioritize_mine_and_read_back_every_placement(world, monkeypatch):
+    state = _state()
+    state.custom_data["storehouse"] = {"origin": [8, GROUND_Y, -14]}
+    _x0, _z0, _x1, z1, _ = base_wall.wall_bounds(state)
+    monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", lambda *_a, **_k: True)
+    placed, still_open, detail = base_wall.build_wall(world, state)
+    assert placed == 0 and still_open == base_wall.BATCH
+    assert f"6,{z1}" in state.custom_data["base_wall"]["issues"]
+    assert "unresolved" in detail
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_rising_exterior_cannot_bypass_a_verified_gate(world, existing):
+    state = _state()
+    bounds = base_wall.wall_bounds(state)
+    x, z = base_wall.gate_columns(state, bounds)[1]
+    if existing:
+        _finish(world, state)
+        assert state.custom_data[base_wall.KEY]["finished"]
+    world.ground[(x, z + 1)] = GROUND_Y + 1
+    _finish(world, state)
+    record = state.custom_data[base_wall.KEY]
+    assert not record["finished"]
+    assert record["issues"][f"{x},{z}"] == "gate_exterior_unsafe"
+    assert ((x, GROUND_Y + 1, z) in world.doors) is existing
+    del world.ground[(x, z + 1)]
+    _finish(world, state)
+    assert record["finished"] and not record["issues"]
+
+
+def test_unverified_gate_never_completes_the_ring(world, monkeypatch):
+    state = _state()
+    monkeypatch.setattr("baritone_client.common.base._place_north_wall_door", lambda *_: True)
+    _finish(world, state)
+    assert not state.custom_data["base_wall"]["finished"]
+    assert "open" in state.custom_data["base_wall"]["gates"].values()
+
+
+def test_lighting_turn_does_not_run_another_house_repair(world, monkeypatch):
+    state = _state(house_repair_attempt=10, base_lighting={"last_run": 5})
+    offered = house_upkeep.select_house_upkeep_opportunity(state, _upkeep_signals(), True)
+    assert offered.target_item == "minecraft:torch"
+    monkeypatch.setattr(base_lighting, "light_base", lambda *_: (1, 0, "lit"))
+    assert house_upkeep.run_house_upkeep(world, state, lighting=True) == (True, "lit", 0, 1)
 
 
 def test_lighting_searches_for_torches_past_the_corners_of_the_widest_zone():

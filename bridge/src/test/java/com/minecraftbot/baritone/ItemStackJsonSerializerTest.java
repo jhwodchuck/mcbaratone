@@ -12,10 +12,15 @@ import it.unimi.dsi.fastutil.objects.AbstractObject2IntMap;
 import java.util.Optional;
 import java.util.Set;
 import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponentMap;
+import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.item.trading.MerchantOffer;
@@ -48,6 +53,7 @@ class ItemStackJsonSerializerTest {
         JsonObject serialized = ItemStackJsonSerializer.serialize(ItemStack.EMPTY, 3);
 
         assertEquals("minecraft:air", serialized.get("id").getAsString());
+        assertFalse(serialized.get("plain_for_repair").getAsBoolean());
         assertEquals(0, serialized.get("count").getAsInt());
         assertEquals(0, serialized.getAsJsonArray("enchantments").size());
         assertEquals(0, serialized.getAsJsonArray("stored_enchantments").size());
@@ -79,6 +85,42 @@ class ItemStackJsonSerializerTest {
         assertEquals(5, serialized.get("xp").getAsInt());
         assertTrue(serialized.get("available").getAsBoolean());
         assertFalse(serialized.get("out_of_stock").getAsBoolean());
+    }
+
+    @Test
+    void repairEvidenceIgnoresOnlyWear() {
+        ItemStack helmet = stack(Items.IRON_HELMET, 165);
+        assertTrue(plain(helmet));
+        helmet.setDamageValue(102);
+        assertTrue(plain(helmet));
+        assertEquals(102, helmet.getDamageValue());
+        helmet.set(DataComponents.CUSTOM_NAME, Component.literal(helmet.getHoverName().getString()));
+        assertFalse(plain(helmet));
+        ItemStack pick = stack(Items.IRON_PICKAXE, 250);
+        pick.setDamageValue(230);
+        assertTrue(plain(pick));
+        pick.set(DataComponents.REPAIR_COST, 1);
+        assertFalse(plain(pick));
+        assertFalse(plain(stack(Items.STONE, 0)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static ItemStack stack(Item item, int maxDamage) {
+        // Standalone registry bootstrap leaves the data pack component defaults unbound.
+        Holder.Reference<Item> holder = mock(Holder.Reference.class);
+        when(holder.value()).thenReturn(item);
+        DataComponentMap.Builder defaults = DataComponentMap.builder()
+            .set(DataComponents.ITEM_NAME, Component.literal("Test item"))
+            .set(DataComponents.MAX_STACK_SIZE, 1);
+        if (maxDamage > 0) {
+            defaults.set(DataComponents.MAX_DAMAGE, maxDamage).set(DataComponents.DAMAGE, 0);
+        }
+        when(holder.components()).thenReturn(defaults.build());
+        return new ItemStack(holder);
+    }
+
+    private static boolean plain(ItemStack item) {
+        return ItemStackJsonSerializer.serialize(item, 0).get("plain_for_repair").getAsBoolean();
     }
 
     @SuppressWarnings("unchecked")

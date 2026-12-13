@@ -46,6 +46,7 @@ public class GetViewCommandHandler extends AbstractCommandHandler {
                                 voxel.addProperty("y", pos.getY());
                                 voxel.addProperty("z", pos.getZ());
                                 voxel.addProperty("id", BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
+                                BlockLightEvidence.append(voxel, client.level, pos);
                                 voxelsList.add(voxel);
                             }
                         }

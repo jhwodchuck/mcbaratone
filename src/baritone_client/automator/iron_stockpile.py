@@ -517,7 +517,13 @@ def _walk_home(client: Any, anchor: Tuple[int, int, int]) -> bool:
         # Far-away chunks read as unknown; the walk may have loaded the house.
         if getattr(client, "_last_navigation_survival_abort", False) or _home_cell_fits(client, anchor) is not False:
             return False
-    return walk(client, tolerance=HOME_RANGE, radius=int(HOME_RANGE)) and _near(client, anchor, HOME_RANGE)
+    if not walk(client, tolerance=HOME_RANGE, radius=int(HOME_RANGE)):
+        return False
+    if _near(client, anchor, HOME_RANGE):
+        return True
+    from .mining_home import descend_to_home_floor
+
+    return descend_to_home_floor(client, anchor, int(HOME_RANGE)) and _near(client, anchor, HOME_RANGE)
 
 
 def _at_cell(client: Any, target: Tuple[int, int, int]) -> bool:
@@ -662,7 +668,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         return done(False, "gold trip pickaxe durability unverified", retry_after=600.0)
     if made := _ensure_iron_pickaxe(client, state):
         print(f"IRON SUPPLY: {made}")
-    if _count(client, TORCH) < MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
+    if _count(client, TORCH) <= MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
         from .base_lighting import ensure_torches
 
         rec["torch_retry"] = current + TORCH_RETRY_SECONDS  # never loop on this

@@ -37,6 +37,16 @@ def _read(client, route, **params):
     return data
 
 
+def block_light(block):
+    """Only an explicit, valid block-light reading can supersede the proxy."""
+    if "block_light" not in block:
+        return None
+    value = block["block_light"]
+    if type(value) is not int or not 0 <= value <= 15:
+        raise ValueError("invalid block light")
+    return value
+
+
 def _safe_stop(client, here):
     state = _read(client, "get_state")
     food = state.get("food_level")
@@ -53,7 +63,7 @@ def _safe_stop(client, here):
             and not assess_threats(frame["entities"], player))
 
 
-def _view(client, here):
+def _view(client, here, readings=None):
     """The bridge omits air. A malformed or empty view is not a clear path."""
     voxels = _read(client, "get_view", radius=RADIUS)["voxels"]
     if not isinstance(voxels, list) or not voxels:
@@ -66,6 +76,8 @@ def _view(client, here):
                 or not isinstance(block, str) or not block.startswith("minecraft:") or cell in blocks):
             raise ValueError("invalid block view")
         blocks[cell] = block
+        if readings is not None and "block_light" in row:
+            readings[cell] = block_light(row)
     return blocks
 
 
@@ -88,7 +100,7 @@ def _lit_cells(blocks, here):
     return covered
 
 
-def _place(client, here, cell, reserve):
+def _place(client, here, cell, reserve, *, measured=False):
     x, y, z = cell
     if _read(client, "get_screen").get("type") not in ("InventoryMenu", "PlayerScreenHandler"):
         return "busy"
@@ -98,12 +110,14 @@ def _place(client, here, cell, reserve):
         return "unavailable"
     if not _safe_stop(client, here):
         return "unsafe"
+    spot = _read(client, "get_block", x=x, y=y, z=z)
     if (_read(client, "get_block", x=x, y=y - 1, z=z).get("id") not in STONE
-            or _read(client, "get_block", x=x, y=y, z=z).get("id") not in AIR):
+            or spot.get("id") not in AIR or block_light(spot)
+            or (measured and block_light(spot) is None)):
         return "changed"
     client.transport.dispatch("place_block", {"x": x, "y": y, "z": z, "block": TORCH})
-    actual = _read(client, "get_block", x=x, y=y, z=z).get("id")
-    return "placed" if actual == TORCH else "unverified"
+    actual = _read(client, "get_block", x=x, y=y, z=z)
+    return "placed" if actual.get("id") == TORCH and (not measured or block_light(actual)) else "unverified"
 
 
 def check_path_light(client, live=None):
@@ -115,7 +129,7 @@ def check_path_light(client, live=None):
     if here is None or (live is not None and live.get("is_pathing") is not False):
         return
     now = time.time()
-    claim = traffic.claim(here, now)
+    claim = traffic.claim(here, now, outbound=live is not None)
     if claim is None:
         return
     from ..automator.iron_stockpile import MIN_TORCHES
@@ -124,12 +138,22 @@ def check_path_light(client, live=None):
     cell, visits = claim
     x, y, z = cell
     result = "unsafe"
+    level, coverage = None, "unknown"
     try:
         if _safe_stop(client, here):
-            blocks = _view(client, here)
-            covered = _lit_cells(blocks, here)
-            traffic.covered(covered, now)
+            readings = {}
+            blocks = _view(client, here, readings)
+            spot = _read(client, "get_block", x=x, y=y, z=z)
+            if spot.get("id") != blocks.get(cell, "minecraft:air") and not (
+                    spot.get("id") in AIR and cell not in blocks):
+                raise ValueError("path cell changed")
+            level = block_light(spot)
+            if level is None:
+                level = readings.get(cell)
+            coverage = "measured" if level is not None else "inferred"
+            covered = _lit_cells(blocks, here) if level is None else ({cell} if level else set())
             if cell in covered:
+                traffic.covered(covered, now)
                 result = "covered"
             elif (blocks.get(cell, "minecraft:air") not in AIR
                   or blocks.get((x, y + 1, z), "minecraft:air") not in AIR
@@ -137,19 +161,25 @@ def check_path_light(client, live=None):
                 result = "unsuitable"
             else:
                 with exclusive_combat_action(client, blocking=False) as acquired:
-                    result = _place(client, here, cell, reserve) if acquired else "busy"
+                    result = _place(client, here, cell, reserve, measured=level is not None) if acquired else "busy"
                 if result == "placed":
-                    traffic.covered(_lit_cells({**blocks, cell: TORCH}, here), now)
+                    traffic.covered(_lit_cells({**blocks, cell: TORCH}, here) if level is None else {cell}, now)
     except INTERRUPTS:
         raise
     except Exception as exc:
         result = f"unverified_{type(exc).__name__}"
     if result == "reserve":
-        traffic.state.custom_data["path_torch_refill"] = True
+        custom = traffic.state.custom_data
+        custom["path_torch_refill"] = True
+        # Request the next scheduled home pass, without blocking the traveler.
+        record = custom.get("base_lighting")
+        if isinstance(record, dict) and type(record.get("next_check")) in (int, float):
+            record["next_check"] = min(record["next_check"], now + 300)
     elif result == "placed":
         traffic.state.custom_data.pop("path_torch_refill", None)
     observability.emit_event("path_light_check", position=cell, visits=visits,
-                             threshold=traffic.threshold, outcome=result, reserve=reserve)
+                             threshold=traffic.threshold, outcome=result, reserve=reserve,
+                             outbound=live is not None, block_light=level, coverage=coverage)
     if result != "covered":
         print(f"PATH LIGHT: {cell} after {visits} visits: {result}")
     return result

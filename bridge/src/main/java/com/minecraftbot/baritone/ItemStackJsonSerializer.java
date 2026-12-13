@@ -19,6 +19,7 @@ final class ItemStackJsonSerializer {
     static JsonObject serialize(ItemStack stack, int slot) {
         JsonObject itemData = new JsonObject();
         itemData.addProperty("slot", slot);
+        itemData.addProperty("plain_for_repair", plainForRepair(stack));
 
         if (stack.isEmpty()) {
             itemData.addProperty("id", "minecraft:air");
@@ -51,6 +52,16 @@ final class ItemStackJsonSerializer {
         }
         itemData.add("components", components);
         return itemData;
+    }
+
+    /** Compare every component without modifying the observed stack or exporting private item data. */
+    private static boolean plainForRepair(ItemStack stack) {
+        if (stack.isEmpty() || stack.getCount() != 1 || !stack.isDamageableItem()) {
+            return false;
+        }
+        ItemStack plain = new ItemStack(stack.typeHolder());
+        plain.setDamageValue(stack.getDamageValue());
+        return ItemStack.isSameItemSameComponents(stack, plain);
     }
 
     static JsonObject serializeMerchantOffer(MerchantOffer offer, int index) {
