@@ -9,9 +9,8 @@ for. Live A1 2026-12-10: about 260 stone blocks carried and 790 banked at home
 
 The house stays where it is: the footprint, the door, the bed and the chests
 along the walls are untouched. Each pass swaps up to ``BATCH`` plank blocks of
-the walls and roof for stone, one verified block at a time. Decorative stone
-goes first because nothing else uses it; cobblestone is spent only above the
-iron trip's reserve. ``base._matches_house_role`` accepts stone in the walls
+the walls and roof for polished stone, one verified block at a time,
+refined from the raw stone carried or banked at home (``refined_stone``). ``base._matches_house_role`` accepts stone in the walls
 and roof, so house repair never swaps planks back in.
 """
 
@@ -21,13 +20,10 @@ import math
 import time
 from typing import Any, Dict, List, Mapping, Optional, Tuple
 
-#: Placed in this order: the decorative stones have no other use.
-RECLAD_MATERIALS = (
-    "minecraft:andesite", "minecraft:diorite", "minecraft:granite",
-    "minecraft:cobbled_deepslate", "minecraft:cobblestone",
-)
-#: Carried stone never spent: the iron-trip prep keeps 64 cobblestone.
-RESERVE = {"minecraft:cobblestone": 64}
+from .refined_stone import RAW, REFINED, fetch_refined, refined_counts, usable_stone
+
+#: Placed in this order: polished stone only, so Baritone can protect it.
+RECLAD_MATERIALS = REFINED
 #: Plank blocks in the walls (70) and roof (49) of the 7x7 starter house.
 SHELL_BLOCKS = 119
 #: Stone on hand and banked at home, per plank block still to replace,
@@ -48,9 +44,8 @@ def _count(counts: Mapping[str, Any], item: str) -> int:
 
 
 def spare_stone(counts: Mapping[str, Any]) -> Dict[str, int]:
-    """Carried stone the re-clad may place, by material, in placing order."""
-    spare = {item: _count(counts, item) - RESERVE.get(item, 0) for item in RECLAD_MATERIALS}
-    return {item: n for item, n in spare.items() if n > 0}
+    """Carried polished stone a build may place, by material, in placing order."""
+    return refined_counts(counts)
 
 
 def _record(state: Any) -> dict:
@@ -71,7 +66,7 @@ def _number(record: Mapping[str, Any], key: str, default: float = 0.0) -> float:
 
 
 def home_stone(state: Any, anchor) -> int:
-    """Stone the catalog last saw in home containers (0 without a run directory)."""
+    """Polished or refinable stone the catalog last saw at home (0 without a run directory)."""
     from ..common.storage_catalog import catalog_for
     from .spent_gear import HOME_RADIUS, HOME_VERTICAL
 
@@ -79,7 +74,7 @@ def home_stone(state: Any, anchor) -> int:
         return 0
     try:
         catalog = catalog_for(None, state)
-        rows = [row for item in RECLAD_MATERIALS for row in catalog.find_item(item)]
+        rows = [row for item in REFINED + RAW for row in catalog.find_item(item)]
     except Exception:
         return 0  # the catalog is a hint; no hint, no upgrade
     total = 0
@@ -122,7 +117,7 @@ def reclad_due(state: Any, signals: Any, origin, *, now: Optional[float] = None)
     if origin is None or not reclad_wanted(state, now=now) or not work_window(signals, origin):
         return False
     left = int(_number(_record(state), "planks_left", SHELL_BLOCKS))
-    carried = sum(spare_stone(getattr(signals, "inventory", {}) or {}).values())
+    carried = usable_stone(getattr(signals, "inventory", {}) or {})
     wanted = STOCK_PER_BLOCK * max(1, left)
     return carried >= wanted or carried + home_stone(state, _base_anchor(state)) >= wanted
 
@@ -142,24 +137,11 @@ def plank_blocks(client: Any, origin) -> List[Tuple[int, int, int]]:
 
 
 def fetch_stone(client: Any, state: Any, wanted: int) -> None:
-    """Withdraw decorative stone (then cobblestone) from home storage."""
-    from ..common.food_supply import _base_anchor
-    from ..common.home_respawn import withdraw_from_home_containers
-    from ..common.inventory import get_inventory
-    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
-
-    anchor = _base_anchor(state)
-    if anchor is None:
-        return
-    for item in RECLAD_MATERIALS:
-        counts = get_inventory(client)
-        short = wanted - sum(spare_stone(counts).values())
-        if short <= 0:
-            return
-        withdraw_from_home_containers(
-            client, state, item, _count(counts, item) + short,
-            origin=anchor, radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True,
-        )
+    """Carry ``wanted`` polished stone, refining raw stone from home storage."""
+    try:
+        fetch_refined(client, state, wanted)
+    except Exception as exc:
+        print(f"STONE HOUSE: could not prepare polished stone ({exc})")
 
 
 def _swap(client: Any, cell, material: str) -> Tuple[bool, bool]:
@@ -244,6 +226,6 @@ def run_stone_reclad(client: Any, state: Any, origin, *, now: Optional[float] = 
 
 
 __all__ = [
-    "RECLAD_MATERIALS", "RESERVE", "SHELL_BLOCKS", "fetch_stone", "home_stone", "plank_blocks",
+    "RECLAD_MATERIALS", "SHELL_BLOCKS", "fetch_stone", "home_stone", "plank_blocks",
     "reclad_due", "reclad_wanted", "run_stone_reclad", "spare_stone", "work_window",
 ]

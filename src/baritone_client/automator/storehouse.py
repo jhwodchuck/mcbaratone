@@ -352,7 +352,8 @@ def home_free_slots(state: Any, anchor) -> Optional[int]:
 def storehouse_wanted(state: Any, counts: Mapping[str, Any], *, now: Optional[float] = None) -> bool:
     """A started storehouse resumes; a new one needs full home chests and stone."""
     from ..common.food_supply import _base_anchor
-    from .stone_house import home_stone, spare_stone
+    from .refined_stone import usable_stone
+    from .stone_house import home_stone
 
     record = _record(state)
     current = time.time() if now is None else float(now)
@@ -368,7 +369,7 @@ def storehouse_wanted(state: Any, counts: Mapping[str, Any], *, now: Optional[fl
     free = home_free_slots(state, anchor)
     if free is None or free >= FREE_SLOT_FLOOR:
         return False
-    carried = sum(spare_stone(counts or {}).values())
+    carried = usable_stone(counts or {})
     return carried >= START_STONE or carried + home_stone(state, anchor) >= START_STONE
 
 
