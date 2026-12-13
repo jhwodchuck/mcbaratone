@@ -44,6 +44,7 @@ def test_full_is_distinct_from_incomplete_or_cached():
 
 @pytest.mark.parametrize("after,progress", [(2, False), (6, True), (10, True), (None, False)])
 def test_unload_only_credits_more_verified_slots(monkeypatch, after, progress):
+    monkeypatch.setattr("baritone_client.automator.mining_compaction.compact_home_stacks", lambda *_: 0)
     state = _state()
     inventory = [pack(2)]
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: inventory[0]))
@@ -63,3 +64,16 @@ def test_unload_only_credits_more_verified_slots(monkeypatch, after, progress):
 def test_pressure_does_not_override_safety(change):
     signals = _signals(inventory={"minecraft:carrot": 42}, free_pack_slots=1, **change)
     assert pack_upkeep.select_pack_opportunity(None, _state(), signals, True) is None
+
+
+def test_keep_largest_wood_and_replanting_stacks_while_banking_odd_stacks():
+    raw = pack(0)
+    for slot, (name, count) in enumerate([
+        ("oak_planks", 4), ("spruce_planks", 5), ("oak_planks", 4),
+        ("birch_sapling", 1), ("oak_sapling", 16), ("lead", 1),
+    ]):
+        raw["inventory"][slot].update(id="minecraft:" + name, count=count)
+    items = pack_upkeep._room_items(raw)
+    assert {"minecraft:lead", "minecraft:birch_sapling", "minecraft:spruce_planks"} <= items
+    assert not items.intersection({"minecraft:oak_planks", "minecraft:oak_sapling",
+                                   "minecraft:torch", "minecraft:iron_ingot", "minecraft:carrot"})

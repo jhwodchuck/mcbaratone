@@ -219,6 +219,29 @@ __all__ = [
 ]
 
 
+def _room_items(raw):
+    """Bank spare building materials while keeping one wood and replanting supply."""
+    from ..inventory_evidence import unwrap_inventory
+    from ..common.tunnel_miner import DIGGING_JUNK
+    from ..common.resources import PLANK_ITEMS
+    from .iron_stockpile import CLUTTER
+
+    items = set(CLUTTER | DIGGING_JUNK) | {"minecraft:lead"} | set(PLANK_ITEMS)
+    totals = {}
+    for slot in unwrap_inventory(raw)["inventory"]:
+        item = slot["id"]
+        totals[item] = totals.get(item, 0) + slot["count"]
+    for family in (PLANK_ITEMS, [item for item in CLUTTER if item.endswith("_sapling")]):
+        carried = [item for item in family if totals.get(item)]
+        if carried:
+            keep = max(carried, key=lambda item: (totals[item], item))
+            if keep in PLANK_ITEMS and totals[keep] < 4:
+                items.difference_update(carried)
+            else:
+                items.discard(keep)
+    return items
+
+
 def make_pack_space(client, state, *, now=None):
     """Re-read capacity on both sides of a non-destructive home unload."""
     from ..common.food_workstation import _fresh_safe_position
@@ -238,15 +261,22 @@ def make_pack_space(client, state, *, now=None):
     def read():
         return observed_free_slots(client.transport.dispatch("get_inventory", {}))
 
-    before = read()
+    raw = client.transport.dispatch("get_inventory", {})
+    before = observed_free_slots(raw)
     if before is None or before >= ROOM_WANTED:
         return False, "pack cleanup no longer confirmed necessary", 0, 0
-    bank_home_excess(client, state, anchor, ROOM_WANTED)
+    bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw))
     after = read()
     if (after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
         bank_spent_gear_at_home(client, state, anchor)
         after = read()
+        if after is not None and after < ROOM_WANTED:
+            from .mining_compaction import compact_home_stacks
+
+            # A partial cobblestone deposit can leave two stacks totaling 64.
+            if compact_home_stacks(client, anchor, ROOM_WANTED):
+                after = read()
     if after is None:
         return False, "pack space after cleanup unverified", 0, 0
     emit_diagnostic("pack_space", free_before=before, free_after=after, required=ROOM_WANTED,
