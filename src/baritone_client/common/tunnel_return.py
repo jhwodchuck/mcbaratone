@@ -63,8 +63,11 @@ def resume_return(client, state):
     rec = (getattr(state, "custom_data", None) or {}).get("iron_stockpile")
     if not isinstance(rec, dict) or rec.get("return_pending") is not True:
         return None
-    spine = [tuple(p) for p in rec["spine"]]
+    raw = rec.get("spine")
+    spine = ([tuple(p) for p in raw] if isinstance(raw, list)
+             and all(isinstance(p, (list, tuple)) for p in raw) else [])
     if len(spine) < 2 or not all(_valid_step(a, b) for a, b in zip(spine, spine[1:])):
+        rec.pop("return_pending")
         return "tunnel return route invalid"
     miner = TunnelMiner(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
     try:
@@ -81,7 +84,7 @@ def resume_return(client, state):
         rec.pop("return_pending")
         return "tunnel return verified before local work"
     # A permanently broken route must not trap the scheduler in endless retries.
-    rec["return_attempts"] = rec.get("return_attempts", 0) + 1
+    rec["return_attempts"] = 1 if rec.get("return_attempts", 0) == 0 else 2
     if rec["return_attempts"] >= 2:
         rec.pop("return_pending")
         return "tunnel return exhausted: " + miner.stats.retreat_reason

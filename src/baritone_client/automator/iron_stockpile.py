@@ -765,7 +765,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         rec["spine"] = saved_route(skipped + list(miner.trail))
     trip.mine_stop = reason or "done"
     returned = reason != "died" and miner.retreat()
-    rec["return_pending"] = not returned and reason != "died"
+    rec["return_pending"] = not returned and reason != "died" and len(rec["spine"]) > 1
     rec["return_attempts"] = 0
     trip.returned = returned
     raw_end = count_item(client, RAW_IRON)

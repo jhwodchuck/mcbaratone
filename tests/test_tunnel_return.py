@@ -62,3 +62,11 @@ def test_return_retry_is_bounded(world):
     assert "pending" in resume_return(world, state)
     assert "exhausted" in resume_return(world, state)
     assert resume_return(world, state) is None
+
+
+@pytest.mark.parametrize("bad", [None, [], [SPINE[0]], [None], [SPINE[0], SPINE[-1]]])
+def test_invalid_saved_route_cannot_starve_jobs(world, bad):
+    rec = dict(return_pending=True, spine=bad)
+    state = SimpleNamespace(custom_data={"iron_stockpile": rec})
+    assert "invalid" in resume_return(world, state)
+    assert resume_return(world, state) is None
