@@ -1,4 +1,4 @@
-"""Bank carried tools that nothing will use again, chosen by wear, not id.
+"""Bank retired tools by wear and store spare iron armour under pack pressure.
 
 Spent tools ride along forever. ``equip_best_pickaxe`` takes the most durable
 pickaxe and the tunnel miner refuses one at or under
@@ -91,6 +91,35 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
     return spent
 
 
+def _surplus_armor(entries):
+    """Bank plain iron duplicates under pressure, keeping the best usable spare.
+
+    This is storage only. Never classify usable spares as recycling inputs.
+    """
+    from ..common.inventory import MIN_COMBAT_ARMOR_DURABILITY
+    from .iron_stockpile import ROOM_WANTED
+
+    if sum(type(e.get("count")) is int and e["count"] > 0 for e in entries) <= 36 - ROOM_WANTED:
+        return set()
+    surplus = set()
+    for piece in ("helmet", "chestplate", "leggings", "boots"):
+        item = "minecraft:iron_" + piece
+        group = [e for e in entries if e.get("id") == item and e.get("count")]
+        if len(group) < 2 or not all(
+                e.get("plain_for_repair") is True and e["count"] == 1
+                and type(e.get("damage")) is int and type(e.get("max_damage")) is int
+                and 0 <= e["damage"] < e["max_damage"] == group[0]["max_damage"] for e in group):
+            continue
+        best = min(e["damage"] for e in group)
+        if group[0]["max_damage"] - best > MIN_COMBAT_ARMOR_DURABILITY:
+            surplus.update((item, e["damage"]) for e in group if e["damage"] > best)
+    return surplus
+
+
+def _still_surplus(source, player):
+    return (source["id"], source["damage"]) in _surplus_armor(player)
+
+
 def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     """``(worn, spent)`` from one fresh inventory read; nothing is spent when unread."""
     from ..inventory_evidence import unwrap_inventory, valid_inventory
@@ -102,7 +131,7 @@ def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     carried = [e for e in data["inventory"] if isinstance(e, dict)
                and type(e.get("slot")) is int and 0 <= e["slot"] < 36]
     worn = data.get("armor") if isinstance(data.get("armor"), list) else []
-    return worn, spent_gear(carried, worn)
+    return worn, spent_gear(carried, worn) | _surplus_armor(carried)
 
 
 def _home_rows(catalog, anchor):
@@ -246,7 +275,7 @@ def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
 
 
 def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
-    """Quick-move spent stacks into one verified chest; return the stacks moved."""
+    """Quick-move retired or surplus stacks into one verified chest."""
     from collections import Counter
 
     from ..common import harness_ops
@@ -298,7 +327,8 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         # Judge wear from the open screen itself: these are the stacks clicked.
         # A chest screen shows no armour slots, so the worn set comes from the
         # inventory read; opening a chest does not change what is worn.
-        wanted = spent_gear(player, worn) & spent
+        retired = spent_gear(player, worn)
+        wanted = (retired | _surplus_armor(player)) & spent
         expected = Counter()
         for stack in player:
             count = stack.get("count")
@@ -306,7 +336,9 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
                     or (stack["id"], stack["damage"]) not in wanted):
                 continue
             if verified_quick_move(client, slot=stack["slot"], item_id=stack["id"], before_count=count,
-                                   sync_id=sync_id, expected_damage=stack["damage"]) != count:
+                                   sync_id=sync_id, expected_damage=stack["damage"],
+                                   source_guard=None if (stack["id"], stack["damage"]) in retired
+                                   else _still_surplus) != count:
                 break
             moved += 1
             expected[stack["id"], stack["damage"]] += 1
@@ -340,7 +372,7 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
     finally:
         harness_ops.close_container(client)
     if moved:
-        print(f"IRON PREPARATION: banked {moved} spent gear stack(s) at {position}")
+        print(f"IRON PREPARATION: banked {moved} spent or spare gear stack(s) at {position}")
     return moved
 
 

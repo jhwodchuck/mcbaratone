@@ -504,3 +504,37 @@ def test_overflow_rechecked_on_open_screen(home, monkeypatch, still_single):
     assert sg.bank_spent_gear(world, pos) == (10 if still_single else 0)
     assert home.calls.opened == [pos]
     assert len(world.chests[pos]) == (10 if still_single else 0)
+
+
+@pytest.mark.parametrize("case", ["crowded", "one_needed", "room", "special", "tie", "worn", "changed", "unknown"])
+def test_spare_storage_keeps_best_without_recycling(opened, case):
+    pack = [dict(tool(n, "iron_helmet", damage, 165), plain_for_repair=True)
+            for n, damage in enumerate([34, 86, 105])]
+    pack.extend(tool(n, "dirt", 0, 0) for n in range(3, {"room": 26, "one_needed": 27}.get(case, 30)))
+    if case == "special":
+        pack[1]["plain_for_repair"] = False
+    if case == "unknown":
+        del pack[1]["plain_for_repair"]
+    if case == "tie":
+        pack[1]["damage"] = 34
+    if case == "worn":
+        for stack in pack[:3]:
+            stack["damage"] += 59
+        pack[0]["damage"] = 150
+    assert not sg.spent_gear(pack)
+    world = ChestWorld(pack, free_chest_slots=27)
+    reads = []
+
+    def dispatch(route, payload):
+        data = world.dispatch(route, payload)
+        if route == "get_screen":
+            reads.append(1)
+            if case == "changed" and len(reads) > 1:
+                data["slots"][world.screen_slot(0)]["plain_for_repair"] = False
+        return data
+
+    world.transport.dispatch = dispatch
+    expected = {"crowded": 2, "tie": 1, "one_needed": 1}.get(case, 0)
+    assert sg.bank_spent_gear(world, (2, 70, 3)) == expected
+    assert len(world.clicks) == expected
+    assert 0 in world.pack
