@@ -27,8 +27,13 @@ LIGHTING_KEY = "base_lighting"
 SPACING = 8
 #: Extra blocks lit beyond the outermost base feature.
 MARGIN = 5
-#: A zone never grows past this, so one stray landmark cannot sprawl it.
-MAX_SPAN = 48
+#: A feature farther than this from the base anchor is a stale record, not the base.
+OUTLIER_RADIUS = 48
+#: A zone never grows past this. It holds the house, the storehouse and the
+#: mine entrance of a 48 m base, plus the margin on both sides.
+MAX_SPAN = 64
+#: Torches are searched this far from the zone centre: past its corners.
+TORCH_SEARCH = math.ceil(MAX_SPAN / 2 * math.sqrt(2)) + 2
 #: A grid cell with a torch this close (horizontally) already counts as lit.
 LIT_RADIUS = 5
 #: Torches placed per run: bounded work, the rest follows next time.
@@ -95,11 +100,21 @@ def base_points(state: Any) -> list:
         for plot in worker.get("farm_plots", []) or []:
             if (p := _xyz(plot)) is not None:
                 points.append(p)
+    # The walk to the mine and the stone storehouse belong to the base too:
+    # live A1 2026-12-12 met mobs between the house and its mine entrance.
+    mine = custom.get("iron_stockpile", {})
+    if isinstance(mine, Mapping) and (p := _xyz(mine.get("entrance"))) is not None:
+        points.append(p)
+    store = custom.get("storehouse", {})
+    if isinstance(store, Mapping) and (p := _xyz(store.get("origin"))) is not None:
+        from .storehouse import LENGTH, WIDTH
+
+        points += [p, (p[0] + WIDTH - 1, p[1], p[2] + LENGTH - 1)]
     if not points:
         return []
     # Drop outliers (a stale record far away must not stretch the zone).
     anchor = points[0]
-    return [p for p in points if math.hypot(p[0] - anchor[0], p[2] - anchor[2]) <= MAX_SPAN]
+    return [p for p in points if math.hypot(p[0] - anchor[0], p[2] - anchor[2]) <= OUTLIER_RADIUS]
 
 
 def lighting_zone(state: Any):
@@ -224,7 +239,7 @@ def torch_spots(client: Any, x: int, z: int, y_hint: int) -> list:
 def _existing_torches(client: Any) -> list:
     try:
         found = client.transport.dispatch(
-            "find_blocks", {"blocks": list(TORCHES), "radius": 40, "limit": 512}
+            "find_blocks", {"blocks": list(TORCHES), "radius": TORCH_SEARCH, "limit": 512}
         ).get("found", [])
     except Exception:
         return []

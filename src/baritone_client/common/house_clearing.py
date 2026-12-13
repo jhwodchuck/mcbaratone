@@ -32,6 +32,7 @@ STONE_SHELL_BLOCKS = frozenset({
     "minecraft:deepslate", "minecraft:deepslate_bricks", "minecraft:tuff",
     "minecraft:andesite", "minecraft:diorite", "minecraft:granite",
     "minecraft:polished_andesite", "minecraft:polished_diorite", "minecraft:polished_granite",
+    "minecraft:polished_deepslate",
 })
 
 #: Throwaway and natural blocks that never belong inside the starter house.
