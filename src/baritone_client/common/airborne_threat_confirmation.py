@@ -4,7 +4,8 @@ import math
 import time
 from typing import Callable, Dict, Optional, Tuple
 
-from .defense import DefenseMode, assess_threats
+from .defense import DefenseDecision, DefenseMode, assess_threats
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from . import combat_telemetry
 
 
@@ -64,7 +65,7 @@ def _complete(snapshot) -> bool:
     )
 
 
-def _eligible(snapshot, primary, assessments) -> bool:
+def _eligible(snapshot, primary, assessments, *, mob_type="minecraft:creeper") -> bool:
     if not _complete(snapshot) or len(assessments) != 1:
         return False
     entity = primary.entity
@@ -78,7 +79,7 @@ def _eligible(snapshot, primary, assessments) -> bool:
     fall_distance = _number(player.get("fall_distance"))
     health = _number(player.get("health"))
     return (
-        entity.get("type") == "minecraft:creeper"
+        entity.get("type") == mob_type
         and isinstance(entity.get("id"), int)
         and not isinstance(entity.get("id"), bool)
         and distance is not None
@@ -108,6 +109,77 @@ def _eligible(snapshot, primary, assessments) -> bool:
         and -0.8 <= player_velocity[1] <= 0.8
         and math.hypot(player_velocity[0], player_velocity[2]) <= 0.65
     )
+
+
+def _hidden_villager(frame, mob):
+    player = frame["player"]
+    pos = _vector(player.get("position"))
+    target = _vector(mob["position"])
+    velocity = _vector(player.get("velocity"))
+    return (
+        pos and velocity and tuple(map(math.floor, pos)) == _vector(player.get("block_position"))
+        and type(player.get("entity_id")) is int
+        and player.get("dimension") == "minecraft:overworld"
+        and player.get("is_pathing") is True and player.get("is_dead") is False
+        and player.get("on_fire") is False and player.get("eyes_in_water") is False
+        and (_number(player.get("health")) or 0) >= 16
+        and math.hypot(velocity[0], velocity[2]) <= 0.65
+        and pos[1] - target[1] >= 6
+        and mob["type"] == "minecraft:zombie_villager"
+        and 12 < mob["distance"] <= frame["radius"]
+        and abs(math.dist(pos, target) - mob["distance"]) < 0.1
+        and math.hypot(*_vector(mob["velocity"])) <= 0.05
+        and mob.get("can_see_player") is False and mob.get("is_aggressive") is False
+        and all(mob.get(k) is None for k in ("target_id", "target_uuid", "target_type"))
+        and all(mob.get(k, False) is False for k in ("is_attacking", "angry_at_player", "hostile"))
+    )
+
+
+def check_villager_descent(client, decision, snapshot, assessments):
+    """Confirm a distant cave mob on landing before interrupting a short step down."""
+    if decision.mode is not DefenseMode.EVADE or decision.primary is None:
+        return decision
+    try:
+        mob = decision.primary.entity
+        if (not _eligible(snapshot, decision.primary, assessments, mob_type="minecraft:zombie_villager")
+                or not _hidden_villager(snapshot, mob)
+                or _vector(snapshot["player"]["velocity"])[1] >= 0
+                or len(assess_threats(snapshot["entities"], snapshot["player"])) != 1):
+            return decision
+        tick = snapshot["tick"]
+        for _ in range(2):
+            time.sleep(_RECHECK_INTERVAL)
+            fresh = client.transport.dispatch("get_combat_snapshot", {"radius": snapshot["radius"]})
+            if (not _complete(fresh) or fresh["radius"] != snapshot["radius"]
+                    or not tick < fresh["tick"] <= snapshot["tick"] + 10):
+                return decision
+            tick = fresh["tick"]
+            from .combat import ensure_alive
+
+            player = fresh["player"]
+            ensure_alive(client, player)
+            matches = [e for e in fresh["entities"] if e["id"] == mob["id"]]
+            if (len(matches) != 1 or not _hidden_villager(fresh, matches[0])
+                    or player["entity_id"] != snapshot["player"]["entity_id"]
+                    or player["health"] < snapshot["player"]["health"]
+                    or math.dist(_vector(mob["position"]), _vector(matches[0]["position"])) > 0.1):
+                return decision
+            threats = assess_threats(fresh["entities"], player)
+            if player.get("is_on_ground") is True:
+                if (not threats and _number(player.get("fall_distance")) == 0
+                        and -0.1 <= _vector(player["velocity"])[1] <= 0.05):
+                    return DefenseDecision(DefenseMode.ALERT, "hidden zombie villager clear on landing",
+                                           decision.primary)
+                return decision
+            if (not threats or threats[0].entity is not matches[0]
+                    or not _eligible(fresh, threats[0], threats, mob_type=mob["type"])
+                    or _vector(player["velocity"])[1] >= 0):
+                return decision
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        pass  # Incomplete or failed observations retain the original defense.
+    return decision
 
 
 def _same_transient_case(snapshot, initial_id, previous_tick) -> Optional[bool]:

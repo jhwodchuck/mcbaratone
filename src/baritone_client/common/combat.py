@@ -34,7 +34,7 @@ from .passive_hunt_navigation import (
     PassiveHuntNavigation,
     find_unrequested_hostile,
 )
-from .airborne_threat_confirmation import handle_transient_airborne_creeper
+from .airborne_threat_confirmation import check_villager_descent, handle_transient_airborne_creeper
 
 from ..core.exceptions import TransportError
 
@@ -1476,8 +1476,7 @@ def defend_or_flee(
         else len(get_equipped_armor(client)) if assessments else 0
     )
     decision, shielded_blaze = _choose_supervised_defense(
-        client,
-        assessments,
+        client, assessments,
         health=health,
         armor_count=armor_count,
         runtime=runtime,
@@ -1487,6 +1486,7 @@ def defend_or_flee(
     decision = hold_sheltered_alert(client, decision, state, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
+        decision = check_villager_descent(client, decision, snapshot, assessments)
     runtime.transition(decision.mode, decision.reason)
     combat_telemetry.record_defense_decision(client, decision, state, threats)
 

@@ -499,7 +499,7 @@ class TunnelMiner:
                     if defended:
                         continue  # The paired defence event already describes this displacement.
                     recovered = recover_lip(self, arrival, target, beyond, returning,
-                                            return_deadline, retry=False)
+                                            return_deadline, retry=False, origin=here)
                     if recovered is not None:
                         arrival = recovered
                         if arrival["cell"] == beyond:

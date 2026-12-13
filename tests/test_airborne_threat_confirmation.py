@@ -104,6 +104,56 @@ def test_incomplete_fresh_observation_keeps_bot_stopped(monkeypatch):
     assert client._mcbaratone_defense_runtime.mode.value == "alert"
 
 
+def cave_villager(tick=1, grounded=False):
+    frame = snapshot(tick=tick, grounded=grounded)
+    player = frame["player"]
+    player.update(is_pathing=True, on_fire=False, eyes_in_water=False, armor_count=4)
+    player["velocity"]["x"] = 0.22
+    frame["entities"][0].update(
+        type="minecraft:zombie_villager", position={"x": 12, "y": 72, "z": 0},
+        distance=(12**2 + (player["position"]["y"] - 72)**2)**0.5,
+    )
+    return frame
+
+
+def test_distant_hidden_villager_clear_on_landing_preserves_path(monkeypatch):
+    client = prepare(monkeypatch, cave_villager(), [cave_villager(2), cave_villager(4, True)])
+    assert combat.defend_or_flee(client) is False
+    assert client._mcbaratone_defense_runtime.mode.value == "alert"
+    assert client._test_events == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda f: f.update(tick=1),
+    lambda f: f.update(skipped_count=1),
+    lambda f: f["entities"][0].update(id=13),
+    lambda f: f["entities"][0].update(is_aggressive=True),
+    lambda f: f["entities"][0].update(can_see_player=True),
+    lambda f: f["entities"][0].update(target_id=99),
+    lambda f: f["entities"][0]["velocity"].update(x=0.25),
+    lambda f: f["player"].update(health=18),
+    lambda f: f["player"].pop("is_on_ground"),
+    lambda f: f["player"].update(entity_id=12),
+    lambda f: f.update(count=2, entities=f["entities"] + [dict(
+        f["entities"][0], id=23, type="minecraft:skeleton", can_see_player=True)]),
+])
+def test_uncertain_villager_landing_keeps_evasion(monkeypatch, change):
+    landed = cave_villager(2, True)
+    change(landed)
+    client = prepare(monkeypatch, cave_villager(), [landed])
+    monkeypatch.setattr(combat, "run_away", lambda *args: True)
+    assert combat.defend_or_flee(client) is True
+    assert client._test_events == ["stop"]
+
+
+def test_unsettled_villager_recheck_bounded(monkeypatch):
+    client = prepare(monkeypatch, cave_villager(), [cave_villager(2), cave_villager(3), cave_villager(4, True)])
+    monkeypatch.setattr(combat, "run_away", lambda *args: True)
+    assert combat.defend_or_flee(client) is True
+    assert client._test_events == ["stop"]
+    assert next(client.transport.values)["tick"] == 4
+
+
 def test_persistent_airborne_case_is_bounded_and_never_starts_relocation(monkeypatch):
     initial = snapshot()
     fresh = [snapshot(tick=tick) for tick in range(2, 6)]
@@ -197,3 +247,12 @@ def test_malformed_or_nonfresh_observations_fail_closed(monkeypatch, update):
 
     assert combat.defend_or_flee(client) is True
     assert client._last_defense_intervention == "airborne_threat_recheck"
+
+
+def test_death_during_landing_recheck_propagates(monkeypatch):
+    landed = cave_villager(2, True)
+    landed["player"].update(is_dead=True, health=0)
+    client = prepare(monkeypatch, cave_villager(), [landed])
+    with pytest.raises(combat.PlayerDeathDetected):
+        combat.defend_or_flee(client)
+    assert client._test_events == []

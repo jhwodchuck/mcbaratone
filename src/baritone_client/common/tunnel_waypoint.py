@@ -40,7 +40,7 @@ def _on_lip(live, target, beyond):
     return abs(position[axis] - (target[axis] + 0.5)) < 0.8
 
 
-def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, retry):
+def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, retry, origin=None):
     """Recenter once, then try exactly one guarded step down from a proven lip.
 
     Return the verified arrival only. Neither a fractional position nor a
@@ -49,16 +49,25 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
     from .navigation import goto
     from .tunnel_miner import MineAbort
 
-    if not _on_lip(arrival, target, beyond):
-        _report(arrival, target, beyond, returning, "waypoint_miss", "standard_recovery")
-        return None
+    landing = beyond
+    if not _on_lip(arrival, target, landing):
+        # Momentum follows the incoming stair even when the route turns.
+        # Prove a safe one-block drop there, but never walk into it.
+        if (not retry and _valid_step(origin, target) and origin[1] == target[1] + 1
+                and _valid_step(target, beyond)
+                and (target[0] - origin[0], target[2] - origin[2])
+                != (beyond[0] - target[0], beyond[2] - target[2])):
+            landing = (2 * target[0] - origin[0], target[1] - 1, 2 * target[2] - origin[2])
+        if not _on_lip(arrival, target, landing):
+            _report(arrival, target, beyond, returning, "waypoint_miss", "standard_recovery")
+            return None
     live = miner.check(returning=returning)
-    if not _on_lip(live, target, beyond):
+    if not _on_lip(live, target, landing):
         _report(live, target, beyond, returning, "unstable_lip", "aborted")
         raise MineAbort("tunnel stair lip changed before recovery")
     destination = beyond if retry else target
-    guard = CorridorStepDefense(miner.client, target, beyond, miner.block)
-    if not guard.preflight() or miner.block((beyond[0], beyond[1] + 2, beyond[2])) not in {
+    guard = CorridorStepDefense(miner.client, target, landing, miner.block)
+    if not guard.preflight() or miner.block((landing[0], landing[1] + 2, landing[2])) not in {
         "minecraft:air", "minecraft:cave_air", "minecraft:torch",
     }:
         _report(live, target, beyond, returning, "unsafe_stair", "aborted")
@@ -68,6 +77,8 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
     if remaining < 1:
         raise MineAbort("return route time limit" if returning else "time")
     action = "continue_down" if retry else "recenter"
+    if landing != beyond:
+        action = "recenter_turn"
     _report(live, target, beyond, returning, "stair_lip", action)
     result = None
     try:
@@ -76,16 +87,16 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
         if guard.abort_reason or getattr(miner.client, "_last_navigation_survival_abort", False):
             raise MineAbort(guard.abort_reason or "survival interrupted stair recovery")
         result = miner.check(returning=returning)
-        if (result["cell"] == destination and not _settled(result, target, beyond)
+        if (result["cell"] == destination and not _settled(result, target, landing)
                 and (deadline is None or time.monotonic() + 0.25 < deadline)):
             time.sleep(0.25)
             result = miner.check(returning=returning)
     finally:
         guard.finish(result)
-    if result["cell"] == destination and _settled(result, target, beyond):
+    if result["cell"] == destination and _settled(result, target, landing):
         _report(result, target, beyond, returning, action, "verified")
         return result
-    if not retry and _on_lip(result, target, beyond):
+    if landing == beyond and not retry and _on_lip(result, target, beyond):
         return recover_lip(miner, result, target, beyond, returning, return_deadline, retry=True)
     _report(result, target, beyond, returning, action, "missed")
     raise MineAbort("blocked while recovering tunnel stair")
