@@ -82,6 +82,9 @@ class _VerifiedStateWindow:
                 raise
             return None
         state = _verified_navigation_state(raw_state)
+        from .path_traffic import observe_walk
+
+        observe_walk(client, state)
         self.state = state
         self.observed_at = time.monotonic()
         self.misses = 0

@@ -82,11 +82,29 @@ class SafetySystem(BackgroundSystem):
         self.low_health_threshold = 8.0  # 4 hearts
         self._last_health = 20.0
 
+    def start(self):
+        # Load the traffic history only after the controller resumes its world.
+        from ..common.path_traffic import PathTraffic
+        from .end_readiness import allows_local_work, fleet_role
+
+        if not self._running and self.state_manager is not None:
+            if allows_local_work(fleet_role(self.state_manager)):
+                self.client._path_traffic = PathTraffic(self.state_manager)
+        super().start()
+
+    def stop(self):
+        super().stop()
+        if self.state_manager is not None:
+            self.client._path_traffic = None
+
     def tick(self):
         try:
             # Poll player state - transport is thread-safe via RLock
             state = self.client.transport.dispatch("get_state", {}, timeout=1.0)
 
+            from ..common.path_traffic import observe_walk
+
+            observe_walk(self.client, state)
             if self.state_manager is not None:
                 # Refresh the protected surface anchor from checkpointed
                 # state before ambient defense can select a flee destination.

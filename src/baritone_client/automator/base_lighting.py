@@ -355,7 +355,7 @@ def light_base(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
         return 0, 0, "no base to light"
     x0, z0, x1, z1, y_hint = zone
     center = ((x0 + x1) // 2, y_hint, (z0 + z1) // 2)
-    goto(client, *center, timeout=120, tolerance=6.0, radius=4)
+    reached = goto(client, *center, timeout=120, tolerance=6.0, radius=4)
 
     torches = _existing_torches(client)
     columns = list(dict.fromkeys(grid_points(zone) + interior_columns(state)))
@@ -367,9 +367,16 @@ def light_base(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
     ]
     remaining_before = len(spots)
     placed = 0
-    if spots:
-        batch = spots[:BATCH]
+    batch = spots[:BATCH]
+    refill = reached and custom.get("path_torch_refill") is True
+    if refill:
+        from .iron_stockpile import MIN_TORCHES
+
+        # Reuse scheduled home work. Never send a walker off to collect fuel.
+        ensure_torches(client, state, len(batch) + MIN_TORCHES + 4, center)
+    elif batch:
         ensure_torches(client, state, len(batch), center)
+    if batch:
         for spot in batch:
             if _count(client, "minecraft:torch") < 1:
                 break
@@ -378,6 +385,8 @@ def light_base(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
                     placed += 1
             except Exception as exc:
                 print(f"BASE LIGHTING: torch at {spot} failed ({exc})")
+    if refill and _count(client, "minecraft:torch") > MIN_TORCHES:
+        custom.pop("path_torch_refill", None)
     remaining = max(0, remaining_before - placed)
     record.update(
         zone=[x0, z0, x1, z1],

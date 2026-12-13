@@ -578,6 +578,8 @@ class _TripObservation:
                 "mining_trip", started_at=self.started_at, ended_at=time.time(),
                 duration_ms=round((time.monotonic_ns() - self.started_ns) / 1_000_000, 3),
                 kind=self.kind, success=success, moves=self.stats.moves if self.stats else 0,
+                torches_placed=getattr(self.stats, "torches", 0),
+                path_light_checks=getattr(self.stats, "path_light_checks", {}),
                 raw_before=self.raw_before, raw_after=self.raw_after,
                 ores_dug=sum(ores.values()), ores_by_block=ores, stop_reason=self._reason(stop_reason),
                 mining_stop_reason=self._reason(self.mine_stop) or None, returned=self.returned,

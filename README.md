@@ -131,6 +131,27 @@ Still requiring end-to-end evidence:
 - durable post-dragon construction and terraforming over long runtimes;
 - recovery across every real-world crash and partial-mutation boundary.
 
+## Lighting frequently used paths
+
+The controller counts separate visits to observed Overworld blocks. Set
+`MC_PATH_LIGHT_VISITS` to change the default of three visits. The player must
+move at least four blocks away along one axis before another visit counts.
+Idle samples and short steps back and forth count once. The world checkpoint
+keeps the most recent 2,048 positions under `custom_data.path_traffic`.
+Each row in `cells` stores x, y, z, visits and the next check time in Unix seconds.
+
+At a safe stop between jobs or on the way down a saved tunnel, the controller
+checks a qualifying adjacent tile. It estimates coverage by tracing up to six
+open block faces from visible light sources. This estimate can miss distant
+lights. It places a torch only on clear, supported ground, keeps four torches
+for mining and reads the block back. Low stock requests a refill on the next
+scheduled home lighting pass. The bot never takes a detour to light a path.
+Return trips count toward visits but skip lighting work. Checks resume after
+30 minutes for lit tiles or 90 seconds for a deferred attempt.
+
+Look for `path_light_due` and `path_light_check` in the event log. A mining
+summary includes `torches_placed` and a breakdown in `path_light_checks`.
+
 ## License and trademarks
 
 First-party source is available under the [MIT License](LICENSE). Bundled third-party components retain their own licenses; see [Third-party notices](THIRD_PARTY_NOTICES.md).

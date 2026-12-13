@@ -76,6 +76,16 @@ def world(monkeypatch):
     return SimpleNamespace(live=live, items=items)
 
 
+@pytest.mark.parametrize("arrived", [False, True])
+def test_path_refill_waits_for_scheduled_home_arrival(world, monkeypatch, arrived):
+    state = _state({"path_torch_refill": True})
+    monkeypatch.setattr("baritone_client.common.navigation.goto", lambda *_a, **_k: arrived)
+    monkeypatch.setattr(base_lighting, "torch_spots", lambda *_: [])
+    base_lighting.light_base(world.live, state)
+    assert world.items["minecraft:torch"] == (8 if arrived else 0)
+    assert ("path_torch_refill" in state.custom_data) is not arrived
+
+
 def test_zone_covers_house_bed_furnace_and_farm_with_margin():
     x0, z0, x1, z1, y = base_lighting.lighting_zone(_state())
     assert (x0, z0, x1, z1) == (85, 95, 109, 115)
