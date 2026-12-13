@@ -842,7 +842,44 @@ def test_a_gold_trip_targets_only_the_missing_ward_gold_and_then_rests(bot, gold
 
 def test_a_gold_trip_that_finds_nothing_is_not_a_success(bot, gold, monkeypatch):
     ok, _detail, _goals, rec = _gold_trip(bot, monkeypatch, dug_gold=0, mined_iron=0)
-    assert not ok and rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+    assert not ok and "gold_next" not in rec and rec["gold_retry"] == 1600
+
+
+def test_resume_failed_descent_retries_after_ten_minutes(bot, gold, monkeypatch):
+    start = 1000.5
+    rec = dict(last_attempt=start, gold_failures=7, gold_retry=start + 600,
+               gold_next=start + iron_stockpile.GOLD_TRIP_REST, entrance=[16, 70, 0])
+    st = state({iron_stockpile.KEY: rec})
+    for now, expected in [(start + 599, False), (start + 600, True)]:
+        assert iron_stockpile.gold_trip_due(bot, st, now=now) is expected
+        assert iron_stockpile.supply_due(bot, st, now=now) is expected
+    assert "gold_next" in rec  # Eligibility checks are read-only.
+
+    clock = SimpleNamespace(time=lambda: start + 600, monotonic=iron_stockpile.time.monotonic)
+    monkeypatch.setattr(iron_stockpile, "time", clock)
+
+    def blocked(*_):
+        clock.time = lambda: start + 660
+        raise tm.MineAbort("blocked while following the tunnel")
+
+    monkeypatch.setattr(tm.TunnelMiner, "descend", blocked)
+    monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _: False)
+    ok, _, *_ = iron_stockpile.run_mining_job(bot, st, iron_stockpile.OpportunityKind.GOLD_TRIP, lambda *_: True)
+    assert not ok and rec["gold_failures"] == 8
+    assert "gold_next" not in rec and rec["gold_retry"] == start + 1260
+    assert iron_stockpile.supply_due(bot, st, now=start + 1260)
+
+
+@pytest.mark.parametrize("changed", [
+    {"gold_failures": 0}, {"gold_retry": 1300}, {"last_attempt": 999}, {"last_attempt": None},
+])
+def test_resume_preserves_unrelated_gold_rest(bot, gold, changed):
+    rec = dict(last_attempt=1000, gold_failures=2, gold_retry=1600,
+               gold_next=1000 + iron_stockpile.GOLD_TRIP_REST)
+    rec.update(changed)
+    st = state({iron_stockpile.KEY: rec})
+    assert not iron_stockpile.gold_trip_due(bot, st, now=2000)
+    assert not iron_stockpile.supply_due(bot, st, now=2000)
 
 
 def test_gold_quota_accounts_for_ingots_near_home(bot, gold, monkeypatch):

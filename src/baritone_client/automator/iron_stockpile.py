@@ -1,23 +1,9 @@
 """A standing iron stockpile: mine when stock runs low, smelt, and bank the rest.
 
-Iron used to come from one phase (`FOOD_AND_IRON`) that is marked done once and
-never reopens, so a bot that died and lost its kit could not get iron back, and
-the only repeatable path (armour recovery) mined only with armour already worn.
-Live A1 2026-10-01: 400+ iron ore within 96 blocks of the base, 3 ingots held,
-0 armour, no iron-getting step eligible at all.
-
-The repo's other iron job, `common.iron_supply.run_iron_cycle`, belongs to the
-dedicated fleet *iron supplier* role: it mines with Baritone's `mine` and needs
-a sibling roster to be assigned to a bot at all. A lone balanced bot such as A1
-never gets it, so this module is separate on purpose and mines with the
-bounded `tunnel_miner` instead of `mine`.
-
-Home iron refills and gold trips compete separately from armour upkeep.
-Carried plus banked iron below ``LOW_STOCK`` calls for a refill. A trip digs one staircase
-from a safe surface entrance (reused on later trips), mines the nearest iron
-with ``tunnel_miner`` and its planner, retraces its own trail, smelts, and keeps
-only an armour set's worth on the bot: a bot that dies 50 times a day must not
-carry the stockpile.
+Unlike the fleet supplier, a solo miner can refill below LOW_STOCK even
+after the initial iron phase is complete. Gold trips run independently
+when iron is stocked and the piglin ward needs gold. Both jobs reuse a
+bounded tunnel, retrace the route and verify the raw yield on return.
 """
 
 from __future__ import annotations
@@ -45,11 +31,9 @@ KEY = "iron_stockpile"
 #: Refill below this many ingots (carried + raw + banked), up to ``TARGET_STOCK``.
 LOW_STOCK = 32
 TARGET_STOCK = 64
-#: Rest between gold trips: trips that run with iron stocked, while the piglin
-#: ward is short and an iron-tier pickaxe is carried. Live A1 2026-12-12: its
-#: first iron-pickaxe trip lifted stock from 26 to 61, and with gold dug only
-#: on iron trips, no trip ran again.
+#: Only a verified return with new gold earns the long rest.
 GOLD_TRIP_REST = 7200.0
+GOLD_RETRY = 600.0
 MAX_RAW_PER_TRIP = 48
 #: One armour set's worth stays carried so armour can be crafted at once.
 CARRY_RESERVE = 24
@@ -179,13 +163,27 @@ def select_mining_job(client, state, signals, current, cooldown_ready=None, trac
     return _mining_offer(client, state, current, cooldown_ready, stock, reasons)
 
 
+def legacy_gold_failure(rec) -> bool:
+    """Only ignore a rest and failure retry stamped by the same old departure."""
+    start, failures = rec.get("last_attempt"), rec.get("gold_failures")
+    return (type(start) in (int, float) and 0 <= start < float("inf")
+            and type(failures) is int and failures > 0
+            and rec.get("gold_next") == start + GOLD_TRIP_REST
+            and rec.get("gold_retry") == start + GOLD_RETRY)
+
+
+def _gold_not_before(rec):
+    rest = 0 if legacy_gold_failure(rec) else float(rec.get("gold_next") or 0)
+    return max(rest, float(rec.get("gold_retry") or 0))
+
+
 def _mining_offer(client, state, current, cooldown_ready, stock, reasons):
     rec = _record(state)
     iron = OpportunityKind.IRON_REFILL
     gold = OpportunityKind.GOLD_TRIP
     iron_ready = current >= float(rec.get("next_trip", 0) or 0) and (
         cooldown_ready is None or cooldown_ready(iron, current))
-    gold_ready = current >= max(float(rec.get(k, 0) or 0) for k in ("gold_retry", "gold_next")) and (
+    gold_ready = current >= _gold_not_before(rec) and (
         cooldown_ready is None or cooldown_ready(gold, current))
     if not iron_ready:
         reasons[iron.value] = "cooldown"
@@ -227,14 +225,14 @@ def run_mining_job(client, state, kind, cooldown_ready):
     offer = _mining_offer(client, state, now, cooldown_ready, stock, reasons)
     if offer is None or offer.kind is not kind:
         return False, f"mining job is no longer eligible ({reasons.get(kind.value, 'job_changed')})", 0, 0
-    return run_supply_trip(client, state, now=now, expected=kind, stock=stock)
+    return run_supply_trip(client, state, expected=kind, stock=stock)
 
 
 def gold_trip_due(client: Any, state: Any, *, now: Optional[float] = None) -> bool:
     """Allow home preparation before requiring the tool needed for departure."""
     current = time.time() if now is None else float(now)
     rec = _record(state)
-    if current < max(float(rec.get(k, 0) or 0) for k in ("gold_next", "gold_retry")):
+    if current < _gold_not_before(rec):
         return False
     return not _gold_blocker(client, state)
 
@@ -564,6 +562,10 @@ def _schedule(rec, now, ok, kind, retry_after):
     failures, retry = ("gold_failures", "gold_retry") if kind == "gold" else ("failures", "next_trip")
     streak = 0 if ok else int(rec.get(failures, 0) or 0) + 1
     rec[failures] = streak
+    if kind == "gold":
+        if ok:
+            rec["gold_next"] = now + GOLD_TRIP_REST
+        retry_after = GOLD_RETRY
     rec[retry] = now + (SUCCESS_REST if ok else retry_after or FAIL_BACKOFF[min(streak - 1, len(FAIL_BACKOFF) - 1)])
 
 
@@ -635,11 +637,14 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     if trip.kind is not None and (trip.kind == "gold") != (before >= LOW_STOCK):
         return False, "stock changed before departure", 0, 0
     trip.kind = "gold" if before >= LOW_STOCK else "iron"
+    if legacy_gold_failure(rec):
+        del rec["gold_next"]  # Clear before either job replaces the shared timestamp.
     rec["last_attempt"] = current
     anchor = _home(state)
 
     def done(ok: bool, detail: str, *, retry_after: Optional[float] = None):
-        _schedule(rec, current, ok, trip.kind, retry_after)
+        clock = time.time() if now is None and trip.kind == "gold" else current
+        _schedule(rec, clock, ok, trip.kind, retry_after)
         after = iron_stock(client, state)
         print(f"IRON SUPPLY: {detail} (stock {before}->{after})")
         return ok, detail, before, after
@@ -736,7 +741,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     target_item = RAW_GOLD if gold_trip else RAW_IRON
     trip.raw_before = count_item(client, RAW_GOLD) if gold_trip else raw_start
     if gold_trip:
-        rec["gold_next"] = current + GOLD_TRIP_REST
+        rec["gold_retry"] = current + GOLD_RETRY  # Pace interrupted descents too.
         goal = max(0, WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
     else:
         goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))

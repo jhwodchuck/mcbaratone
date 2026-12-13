@@ -433,6 +433,7 @@ class TunnelMiner:
     ) -> None:
         from .navigation import goto
         from .home_surface import _read_break_setting, _write_break_setting
+        from .tunnel_waypoint import recover_lip
 
         if not cells:
             return
@@ -446,7 +447,9 @@ class TunnelMiner:
             raise MineAbort(f"cannot verify digging is disabled for tunnel travel: {exc}") from exc
         try:
             here = self.cell()
-            for index, target in enumerate(cells):
+            index = 0
+            while index < len(cells):
+                target = cells[index]
                 beyond = cells[index + 1] if index + 1 < len(cells) else None
                 if return_deadline is not None and time.monotonic() >= return_deadline:
                     raise MineAbort("return route time limit")
@@ -485,14 +488,28 @@ class TunnelMiner:
                             raise MineAbort(on_defense.abort_reason)
                         arrival = self.state()
                         observed = arrival["cell"]
+                        defended = on_defense.pending is not None
                     finally:
                         on_defense.finish(arrival)
                     if observed == target:
                         arrived = True
                         break
+                    if getattr(self.client, "_last_navigation_survival_abort", False):
+                        raise MineAbort("survival interrupted tunnel travel")
+                    if defended:
+                        continue  # The paired defence event already describes this displacement.
+                    recovered = recover_lip(self, arrival, target, beyond, returning,
+                                            return_deadline, retry=False)
+                    if recovered is not None:
+                        arrival = recovered
+                        if arrival["cell"] == beyond:
+                            index += 1
+                        arrived = True
+                        break
                 if not arrived:
                     raise MineAbort("blocked while following the tunnel")
-                here = target
+                here = arrival["cell"]
+                index += 1
                 self._record_passage(arrival, returning)
                 self._note_progress()
         finally:

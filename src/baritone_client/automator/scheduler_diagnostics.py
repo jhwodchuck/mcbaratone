@@ -93,7 +93,8 @@ class DecisionTrace:
         prep = {"policy_score": mining_prep.MINING_PREP_SCORE}
         food = {"policy_score": food_opportunity.BALANCED_FOOD_SCORE}
         offered = {o.kind.value for o in self.offers}
-        for job, gate, names in (("gold_trip", gold, ("gold_next", "gold_retry")),
+        gold_clocks = ("gold_retry",) if iron_stockpile.legacy_gold_failure(stock) else ("gold_next", "gold_retry")
+        for job, gate, names in (("gold_trip", gold, gold_clocks),
                                  ("iron_refill", iron, ("next_trip",)),
                                  ("mining_prep", prep, ())):
             for name in names:
