@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from . import tunnel_work
+from .incidental_ores import needs_iron_tier, precious_ores
 from .piglin_ward import GOLD_ORES
 from .tunnel_planner import (
     FLUIDS, GRAVITY, HAZARDS, IRON_ORES, PLANTS, STONE, Cell, Move, View,
@@ -90,7 +91,7 @@ class TripStats:
     dug: int = 0
     torches: int = 0
     reason: str = ""
-    #: Non-iron ores dug (gold while the piglin ward is short).
+    #: Gold ores dug (while the piglin ward is short).
     extra_ores: int = 0
     #: Verified ore blocks, including incidental digs along the planned path.
     ores_dug: Dict[str, int] = field(default_factory=dict)
@@ -329,7 +330,7 @@ class TunnelMiner:
             with tunnel_work.dig_controls(self, origin):
                 if attempt and self.block(cell) != block:
                     raise MineAbort("tunnel dig target changed")
-                self.equip(IRON_TIER_PICKAXES if block in GOLD_ORES else MINING_PICKAXES)
+                self.equip(IRON_TIER_PICKAXES if needs_iron_tier(block) else MINING_PICKAXES)
                 tunnel_work.verify_stand(self, origin)
                 self._call("dig_block", {"x": cell[0], "y": cell[1], "z": cell[2], "max_ticks": 160})
             deadline = time.monotonic() + 9.0
@@ -665,7 +666,7 @@ class TunnelMiner:
                 continue
             iron = view.voxels.get(ore) in IRON_ORES
             before = raw_now()
-            if not iron:
+            if needs_iron_tier(view.voxels.get(ore)):
                 with tunnel_work.dig_controls(self, here):
                     try:
                         self.equip(IRON_TIER_PICKAXES)
@@ -739,7 +740,8 @@ class TunnelMiner:
             if self.mine_adjacent(view, here, raw_now):
                 continue
             ores = set()
-            protected_floors = self._protected_floors(here)
+            # Never route through precious ore this trip is not taking.
+            protected_floors = self._protected_floors(here) | view.ores(precious_ores() - self.ores)
             for ore in view.ores(self.ores) - self.skip:
                 if ore in protected_floors:
                     self.skip.add(ore)

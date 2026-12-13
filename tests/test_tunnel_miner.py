@@ -1054,3 +1054,116 @@ def test_gold_in_view_is_a_goal_only_while_wanted(world):
     assert gold in seeking.view().ores(seeking.ores)
     plain = make_miner(world)
     assert gold not in plain.view().ores(plain.ores) and plain.ores == tp.IRON_ORES
+
+
+# --- lapis for enchanting (live A1 2026-12-13: none anywhere) -------------------------
+LAPIS = "minecraft:deepslate_lapis_ore"
+
+
+@pytest.mark.parametrize("wanted", [True, False])
+def test_lapis_beside_the_tunnel_is_dug_with_stone_only_while_wanted(world, monkeypatch, wanted):
+    equipped = []
+    monkeypatch.setattr("baritone_client.common.resources.equip_best_pickaxe",
+                        lambda _c, pickaxe_ids=(), **_k: equipped.append(set(pickaxe_ids))
+                        or world.pick_id in pickaxe_ids)
+    assert world.pick_id == "minecraft:stone_pickaxe"
+    ore = (1, 70, 0)
+    world.blocks[ore] = LAPIS
+    miner = make_miner(world, extra_ores=frozenset({LAPIS}) if wanted else frozenset())
+    assert miner.mine_adjacent(miner.view(), ENTRANCE, lambda: world.raw_iron) is wanted
+    assert ((ore, LAPIS) in world.dug) is wanted
+    assert set(tm.IRON_TIER_PICKAXES) not in equipped, "lapis needs only a stone pickaxe"
+    assert miner.stats.ores_dug.get(LAPIS, 0) == int(wanted)
+    assert miner.stats.extra_ores == 0, "extra_ores counts gold for the piglin ward only"
+
+
+# --- a diamond is never broken with stone (user rule, 2026-12-13) ---------------------
+DIAMOND = "minecraft:deepslate_diamond_ore"
+EMERALD = "minecraft:emerald_ore"
+
+
+def _picky_equip(world, monkeypatch):
+    equipped = []
+    monkeypatch.setattr("baritone_client.common.resources.equip_best_pickaxe",
+                        lambda _c, pickaxe_ids=(), **_k: equipped.append(set(pickaxe_ids))
+                        or world.pick_id in pickaxe_ids)
+    return equipped
+
+
+@pytest.mark.parametrize("block", [DIAMOND, "minecraft:diamond_ore", EMERALD, GOLD])
+@pytest.mark.parametrize("wanted", [True, False])
+def test_precious_ore_is_never_dug_with_a_stone_pickaxe(world, monkeypatch, block, wanted):
+    equipped = _picky_equip(world, monkeypatch)
+    ore = (1, 70, 0)
+    world.blocks[ore] = block
+    miner = make_miner(world, extra_ores=frozenset({block}) if wanted else frozenset())
+    with pytest.raises(tm.MineAbort, match="pickaxe"):
+        miner.dig(ore)
+    assert not miner.mine_adjacent(miner.view(), ENTRANCE, lambda: world.raw_iron)
+    assert world.dug == [] and equipped and all(e == set(tm.IRON_TIER_PICKAXES) for e in equipped)
+
+
+def test_a_wanted_diamond_beside_the_tunnel_is_dug_with_iron(world, monkeypatch):
+    equipped = _picky_equip(world, monkeypatch)
+    world.pick_id = "minecraft:iron_pickaxe"
+    ore = (1, 70, 0)
+    world.blocks[ore] = DIAMOND
+    miner = make_miner(world, extra_ores=frozenset({DIAMOND}))
+    assert miner.mine_adjacent(miner.view(), ENTRANCE, lambda: world.raw_iron)
+    assert (ore, DIAMOND) in world.dug and equipped[0] == set(tm.IRON_TIER_PICKAXES)
+    assert miner.stats.ores_dug == {DIAMOND: 1}
+
+
+@pytest.mark.parametrize("block", [DIAMOND, EMERALD, GOLD])
+def test_routes_go_around_precious_ore_the_trip_is_not_taking(world, block):
+    iron = (7, 55, 3)
+    world.blocks[iron] = IRON
+    probe = FakeWorld()
+    probe.blocks[iron] = IRON
+    route = [cell for cell, b in _dry_run(probe, 1) if b == STONE]
+    assert probe.raw_iron == 1 and len(route) > 20
+    # Cells the unobstructed route digs through. Kept off the last steps: a detour that
+    # stands on the iron would (rightly) leave it as a route floor.
+    planted = route[0:18:2]
+    for cell in planted:
+        world.blocks[cell] = block
+    miner = make_miner(world)
+    assert miner.mine(1, lambda: world.raw_iron) == "quota"
+    assert not [cell for cell, b in world.dug if b == block], "no precious ore dug on the way"
+    assert all(world.blocks[cell] == block for cell in planted)
+
+
+def _dry_run(probe, goal):
+    import contextlib
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("baritone_client.common.navigation.goto", probe.goto)
+        mp.setattr("baritone_client.common.harness_ops.place_block_exact", probe.place)
+        mp.setattr("baritone_client.common.resources.equip_best_pickaxe", lambda _c, **_k: True)
+        mp.setattr(tm.time, "sleep", lambda _s: None)
+        with contextlib.suppress(tm.MineAbort):
+            make_miner(probe).mine(goal, lambda: probe.raw_iron)
+    return probe.dug
+
+
+@pytest.mark.parametrize("wanted", [False, True])
+def test_the_planner_is_told_never_to_dig_precious_ore_the_trip_is_not_taking(world, monkeypatch, wanted):
+    """The route test can pass by luck (ore costs a little more than stone); this pins the rule."""
+    diamond, iron = (3, 67, 1), (5, 66, 0)
+    world.blocks[diamond] = DIAMOND
+    world.blocks[iron] = IRON
+    calls = []
+
+    class Planned(Exception):
+        pass
+
+    def spy(*_args, protected_floors=(), **_kwargs):
+        calls.append(set(protected_floors))
+        raise Planned
+
+    monkeypatch.setattr(tm, "plan", spy)
+    miner = make_miner(world, extra_ores=frozenset({DIAMOND}) if wanted else frozenset())
+    with pytest.raises(Planned):
+        miner.mine(1, lambda: world.raw_iron)
+    assert (diamond in calls[0]) is not wanted
+    assert iron not in calls[0]

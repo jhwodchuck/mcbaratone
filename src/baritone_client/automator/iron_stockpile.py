@@ -727,17 +727,19 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         spine = [entrance]
 
     from ..common.inventory import count_item
+    from ..common.incidental_ores import dug_detail, wanted_ores
     from ..common.piglin_ward import GOLD, GOLD_ORES, RAW_GOLD, WARD_GOLD, _banked_near_home, gold_wanted, stock_ward
 
     gold_trip = trip.kind == "gold"
-    incidental = not gold_trip and has_iron_tier_pickaxe(client) and gold_wanted(client, state)
+    iron_tier = has_iron_tier_pickaxe(client)
+    incidental = not gold_trip and iron_tier and gold_wanted(client, state)
     miner = TunnelMiner(
         client, surface_y=entrance[1],
         deadline=time.monotonic() + route_travel_seconds(spine),
         spine=spine, entrance=entrance, min_y=MIN_Y,
         patience=12.0 if lit else DARK_PATIENCE,
         on_progress=checkpoint_progress(client, state, rec),
-        gold_trip=gold_trip, extra_ores=GOLD_ORES if incidental else frozenset(),
+        gold_trip=gold_trip, extra_ores=(GOLD_ORES if incidental else frozenset()) | wanted_ores(client, state, iron_tier=iron_tier),
     )
     trip.stats = miner.stats
     raw_start = count_item(client, RAW_IRON)
@@ -783,7 +785,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     banked = _bank(client, state) if smelted else 0
     ward = stock_ward(client, state) if returned else ""
     return_detail = "" if returned else f"; return route not verified, raw {trip.kind} retained"
-    gold_detail = f"; dug {miner.stats.extra_ores} gold ore" if miner.stats.extra_ores else ""
+    gold_detail = (f"; dug {miner.stats.extra_ores} gold ore" if miner.stats.extra_ores else "") + dug_detail(miner.stats)
     if gold_trip:
         gold_detail += f"; raw gold {trip.raw_before}->{trip.raw_after} (goal {goal})"
     detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
