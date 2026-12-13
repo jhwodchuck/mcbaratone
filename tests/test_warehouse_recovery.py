@@ -126,3 +126,25 @@ def test_known_deferrals_keep_a_safe_reason_in_job_history(setup, monkeypatch, r
     result = storage.run_quartermaster_cycle(client, state, home=HOME)
     assert not result.success and result.detail == reason
     assert storage.storage_failure(RuntimeError("unexpected data")).startswith("RuntimeError: ")
+
+
+@pytest.mark.parametrize("case", ["separate", "joined", "player", "wrong_owner", "category", "unknown"])
+def test_other_single_can_hold_gear_only_with_fresh_separation(setup, monkeypatch, case):
+    from baritone_client.common.warehouse_recovery import separate_overflow
+    client, state, catalog, *_ = setup
+    other = PAIR[1]
+    catalog.observe_inventory(other, [], dimension=DIM, capacity_slots=27, purpose="checkpointed_storage")
+    assert storage.run_quartermaster_cycle(client, state, home=HOME).success
+    if case == "player":
+        catalog.register_container(other, dimension=DIM, metadata={"player_owned": True})
+    if case == "wrong_owner":
+        state.checkpoint_dir = "different"
+    if case == "category":
+        catalog.register_container(other, dimension=DIM, purpose="quartermaster:food")
+    def block(_client, pos):
+        if case == "unknown":
+            return None, None, None
+        side = "right" if case == "joined" and pos == other else "single"
+        return "minecraft:chest", side, "south"
+    monkeypatch.setattr("baritone_client.common.warehouse_recovery._block", block)
+    assert separate_overflow(client, catalog, state, other) == (case == "separate")

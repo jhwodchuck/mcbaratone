@@ -491,3 +491,16 @@ def test_a_rejected_chest_interaction_moves_on_to_the_next(home, monkeypatch):
     monkeypatch.setattr("baritone_client.common.harness_ops.open_container", open_container)
     assert sg.bank_spent_gear_at_home(world, None, HOME) == 10
     assert home.calls.opened == [(0, 68, -4), (1, 64, -2)]
+
+
+@pytest.mark.parametrize("still_single", [True, False, None])
+def test_overflow_rechecked_on_open_screen(home, monkeypatch, still_single):
+    pos = (1, 64, 0)
+    world = HomeWorld(a1_armour_pack(), {pos: 27}, worn=a1_worn())
+    home.catalog = Catalog([dict(row(2, 64, 0, 27, 0), purpose="quartermaster:food")])
+    checks = iter([True] if still_single is None else [True, still_single])
+    monkeypatch.setattr("baritone_client.common.warehouse_recovery.separate_overflow",
+                        lambda *_: next(checks))
+    assert sg.bank_spent_gear(world, pos) == (10 if still_single else 0)
+    assert home.calls.opened == [pos]
+    assert len(world.chests[pos]) == (10 if still_single else 0)
