@@ -367,6 +367,11 @@ def select_armor_opportunity(
             f"with {carried_iron(client)} iron carried",
         )
     if worn >= TARGET_ARMOR_PIECES:
+        from .weapon_upkeep import sword_upgrade_ready
+
+        # Armour comes first; once dressed, spare iron buys a better sword.
+        if sword_upgrade_ready(client):
+            return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 175, "fully armoured; can craft an iron sword")
         return None
     # Carrying an unworn piece is worth a tick even with no iron at all:
     # equipping it is free, and grave recovery routinely leaves armour in
@@ -392,7 +397,11 @@ def run_armor_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     """Restore a usable weapon and pickaxe, then do the armour work below."""
     from .weapon_upkeep import restore_kit
 
+    from .weapon_upkeep import upgrade_sword
+
     made = restore_kit(client)
+    if equipped_pieces(client) >= TARGET_ARMOR_PIECES and (sword := upgrade_sword(client)):
+        made.append(sword)
     success, detail, before, after = _run_armor(client, state)
     if made:
         return True, f"crafted {', '.join(made)}; {detail}", before, after

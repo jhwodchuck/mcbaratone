@@ -1485,6 +1485,7 @@ def defend_or_flee(
     )
     from .sheltered_alert import hold_sheltered_alert
     from .buried_creeper import check_buried_creeper
+    from .ranged_defense import shoot_instead_of_evading
     decision = hold_sheltered_alert(client, decision, state, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
@@ -1515,6 +1516,8 @@ def defend_or_flee(
             client, snapshot, primary, assessments, runtime, defend_or_flee,
             allow_safe_recovery_movement):
             return True
+        if shoot_instead_of_evading(client, decision, assessments, state):
+            return True
         threat_id = primary.entity.get("id")
         escaped = run_away(client, primary.entity)
         runtime.record_evade_result(threat_id, escaped)
@@ -1530,9 +1533,8 @@ def defend_or_flee(
         ):
             return True
         if not runtime.should_escalate_to_combat(threat_id):
-            # The attacker is still present. Recovery hysteresis after a
-            # failed escape made the bot stand still and try to heal while it
-            # was being hit; retry defense immediately on the next tick.
+            # The attacker is still present. Recovery hysteresis after a failed escape made the bot
+            # stand still and heal while being hit; retry defense immediately on the next tick.
             return True
         from .cornered_defense import handle_non_engageable_escape_failure
 
@@ -1556,9 +1558,8 @@ def defend_or_flee(
             _fight_defensive_target,
             primary.entity,
             no_retreat=True,
-            # Reaching this branch proves that escape has already failed.
-            # Aborting because another hostile is nearby simply recreated the
-            # same no-op loop in crowded caves.
+            # Reaching this branch proves escape already failed. Aborting because another
+            # hostile is nearby simply recreated the same no-op loop in crowded caves.
             abort_on_other_hostiles=False,
         )
         if defeated:
