@@ -123,7 +123,12 @@ def home(monkeypatch):
         "minecraft:string": [(600, 70, 30), (250, 20, -40), (202, 71, -39), (300, 72, 60)],
     }
 
+    containers = []
+
     class _Catalog:
+        def list_containers(self):
+            return containers
+
         def find_item(self, item):
             return [
                 {"dimension": "minecraft:overworld", "x": x, "y": y, "z": z, "count": 9}
@@ -177,8 +182,21 @@ def home(monkeypatch):
     )
     return SimpleNamespace(
         items=items, calls=calls, stock=stock, far=far, world=world, trips=trips,
-        chests=chests,
+        chests=chests, containers=containers,
     )
+
+
+def test_home_supplies_skip_both_halves_of_player_storage(home):
+    item = "minecraft:oak_planks"
+    home.items[item] = 0
+    home.stock[item] = 2
+    home.chests[item] = [(201, 70, -40), (202, 70, -40), (205, 70, -40)]
+    home.containers.append(dict(dimension="minecraft:overworld", x=201, y=70, z=-40,
+                                metadata_json={"player_owned": True}))
+    home_respawn.withdraw_from_home_containers(
+        _Client(), _state(), item, 2, origin=BASE, radius=32, max_vertical=8, recovery=True,
+    )
+    assert [c[2] for c in home.calls if c[0] == "withdraw"] == [(205, 70, -40)]
 
 
 def test_bed_is_crafted_from_home_wool_and_string_placed_used_and_recorded(home):

@@ -177,7 +177,12 @@ def _withdraw_from_containers(
     if count_item(client, item) >= wanted:
         return
     try:
-        rows = catalog_for(client, state).find_item(item)
+        from .warehouse_planner import _player_sites
+        catalog = catalog_for(client, state)
+        rows = catalog.find_item(item)
+        if not rows:
+            return
+        protected = _player_sites(catalog.list_containers())
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:
@@ -195,7 +200,8 @@ def _withdraw_from_containers(
     chests = [
         chest
         for chest in chests
-        if _flat(chest, origin) <= radius
+        if (live["dimension"], chest) not in protected
+        and _flat(chest, origin) <= radius
         and (max_vertical is None or abs(chest[1] - here[1]) <= max_vertical)
     ]
     center = tuple(house) if house is not None else tuple(origin)
