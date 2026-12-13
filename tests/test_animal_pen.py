@@ -1,0 +1,420 @@
+"""A fenced animal pen at home: site, earthwork, fence ring and gate."""
+
+from types import SimpleNamespace
+import time
+
+import pytest
+
+from baritone_client.automator import animal_pen, house_upkeep, stone_house, storehouse
+from baritone_client.automator.adaptive_scheduler import GameSignals
+from baritone_client.automator.local_opportunity import OpportunityKind
+from baritone_client.common import base, build_safety, harness_ops, house_clearing, inventory, navigation
+
+HOUSE = (100, 64, 100)  # placeholder starter house origin
+ANCHOR = (103, 65, 103)  # placeholder base anchor inside the house
+GROUND_Y = 64
+GRASS, AIR, POLISHED = "minecraft:grass_block", "minecraft:air", "minecraft:polished_andesite"
+FENCE, GATE = "minecraft:oak_fence", "minecraft:oak_fence_gate"
+
+
+def _state(**custom):
+    house = {"origin": list(HOUSE), "repaired": True, "structure_checked_at": time.time()}
+    return SimpleNamespace(custom_data={"structures": {"starter_house": house},
+                                        "base_location": list(ANCHOR), **custom})
+
+
+def _voxels(ground=None, extra=None, center=(103, 65, 98), radius=24):
+    ground = ground or {}
+    cx, _cy, cz = center
+    voxels = [{"x": x, "y": ground.get((x, z), GROUND_Y), "z": z, "id": GRASS}
+              for x in range(cx - radius, cx + radius + 1) for z in range(cz - radius, cz + radius + 1)]
+    voxels += [{"x": x, "y": y, "z": z, "id": block} for (x, y, z), block in (extra or {}).items()]
+    return voxels
+
+
+def _site(ground=None, extra=None, **kwargs):
+    kwargs.setdefault("keep_out", animal_pen._keep_out(_state(), HOUSE))
+    return animal_pen.find_pen_site(_voxels(ground, extra), (103, 65, 98), anchor=ANCHOR, **kwargs)
+
+
+def _columns(origin, pad=0):
+    ox, _y, oz = origin
+    return {(ox + dx, oz + dz) for dx in range(-pad, animal_pen.SIZE + pad)
+            for dz in range(-pad, animal_pen.SIZE + pad)}
+
+
+def _only(origin):
+    """A wall ring that leaves room for a pen at ``origin`` and nowhere else."""
+    ox, _y, oz = origin
+    return (ox - 3, oz - 3, ox + animal_pen.SIZE + 2, oz + animal_pen.SIZE + 2)
+
+
+# --- site --------------------------------------------------------------------------
+
+def test_a_flat_site_near_home_clear_of_the_house():
+    origin, low, high = _site()
+    assert (low, high) == ((), ())
+    assert origin[1] == GROUND_Y
+    house = {(HOUSE[0] + dx, HOUSE[2] + dz) for dx in range(-3, 10) for dz in range(-5, 10)}
+    assert not _columns(origin) & house
+
+
+def test_the_site_keeps_clear_of_base_features_and_inside_the_wall():
+    first, _low, _high = _site()
+    bed = (first[0] + 3, GROUND_Y + 1, first[2] + 3)
+    second, _l, _h = _site(keep_clear=[bed])
+    assert min(abs(bed[0] - x) + abs(bed[2] - z) for x, z in _columns(second)) >= animal_pen.FEATURE_CLEARANCE
+    ring = (first[0] - 2, 60, 140, 140)  # the free site would sit two blocks off the wall line
+    inside, _l, _h = _site(inside=ring)
+    assert inside != first
+    xs = [x for x, _z in _columns(inside)]
+    zs = [z for _x, z in _columns(inside)]
+    assert ring[0] + 2 < min(xs) and max(xs) < ring[2] - 2 and ring[1] + 2 < min(zs) and max(zs) < ring[3] - 2
+
+
+def test_ground_higher_just_outside_the_fence_is_cut_down_to_the_floor():
+    """A mob standing one block above the floor steps straight over a fence.
+
+    Live A1 2026-12-13: every candidate on the hillside home had higher ground
+    on its uphill side, so refusing them left no site at all.
+    """
+    first, _low, _high = _site()
+    ox, _y, oz = first
+    behind = (ox + 2, oz + animal_pen.SIZE)
+    origin, low, high = _site(ground={behind: GROUND_Y + 1}, inside=_only(first))
+    assert origin == first and low == () and high == ((*behind, GROUND_Y + 1),)
+    dig = [cell for cell, role in animal_pen.pen_plan(origin, low, high) if role == "dig"]
+    assert dig == [(behind[0], GROUND_Y + 1, behind[1])]
+
+
+def test_a_steep_bank_or_a_block_beside_the_fence_rules_a_site_out():
+    first, _low, _high = _site()
+    ox, y, oz = first
+    behind = (ox + 2, oz + animal_pen.SIZE)
+    assert _site(ground={behind: GROUND_Y + animal_pen.MAX_CUT}, inside=_only(first))[0] == first
+    steep = GROUND_Y + 1 + animal_pen.MAX_CUT + animal_pen.MAX_FILL  # too high even with the floor raised
+    assert _site(ground={behind: steep}, inside=_only(first)) is None
+    trunk = {(behind[0], y + dy, behind[1]): "minecraft:oak_log" for dy in (1, 2, 3)}
+    assert _site(extra=trunk, inside=_only(first)) is None
+
+
+def test_cutting_the_margin_counts_as_earthwork():
+    first, _low, _high = _site()
+    bank = {c: GROUND_Y + 2 for c in animal_pen._margin(first[0], first[2])}  # 32 columns, 64 blocks
+    assert _site(ground=bank, inside=_only(first)) is None
+
+
+def test_old_cobblestone_paving_is_dug_like_earth():
+    first, _low, _high = _site()
+    ox, y, oz = first
+    path = {(ox + dx, y + 1, oz + 3): "minecraft:cobblestone" for dx in range(animal_pen.SIZE)}
+    origin, low, high = _site(extra=path, inside=_only(first))
+    assert origin == first and sorted(high) == sorted((x, z, y + 1) for x, _y, z in path)
+    assert _site(extra={(ox + 3, y + 1, oz + 3): "minecraft:oak_planks"})[0] != first
+
+
+@pytest.mark.parametrize("outside, beyond, usable", [
+    (0, 0, True), (-1, 0, True), (-1, -1, True), (0, 1, True), (-2, 0, False), (0, -2, False), (0, 2, False),
+])
+def test_the_walk_up_to_the_gate_is_at_most_one_step(outside, beyond, usable):
+    first, _low, _high = _site()
+    ox, y, oz = first
+    gate_x = ox + animal_pen.GATE_DX
+    ground = {(gate_x, oz - 1): y + outside, (gate_x, oz - 2): y + beyond}
+    assert (_site(ground=ground)[0] == first) is usable
+
+
+def test_a_hillside_is_levelled_by_cut_and_fill():
+    heights = {(x, z): GROUND_Y + (1 if x % 2 else 0) for x in range(60, 140) for z in range(60, 140)}
+    origin, low, high = _site(ground=heights)
+    assert origin[1] in (GROUND_Y, GROUND_Y + 1)
+    assert low or high
+    plan = animal_pen.pen_plan(origin, low, high)
+    assert {cell for cell, role in plan if role == "dig"} == {(x, GROUND_Y + 1, z) for x, z, _g in high}
+
+
+def test_trees_and_water_rule_a_site_out():
+    first, _low, _high = _site()
+    ox, y, oz = first
+    log = {(ox + 2, y + 1, oz + 2): "minecraft:oak_log"}
+    assert _site(extra=log)[0] != first
+    pond = {(ox + 4, y + 1, oz + 4): "minecraft:water"}  # standing water on the grass
+    assert _site(extra=pond)[0] != first
+
+
+def test_no_site_in_a_bog():
+    wet = {(x, GROUND_Y, z): "minecraft:water" for x in range(70, 140) for z in range(70, 130)}
+    assert _site(extra=wet) is None
+
+
+# --- plan --------------------------------------------------------------------------
+
+def test_the_plan_digs_top_down_fills_bottom_up_then_floor_then_fences():
+    origin = (90, 64, 99)
+    plan = animal_pen.pen_plan(origin, low=[(91, 100, 62)], high=[(92, 101, 66)])
+    roles = [role for _cell, role in plan]
+    assert roles == sorted(roles, key=["dig", "fill", "floor", "fence"].index)
+    assert [c for c, r in plan if r == "dig"] == [(92, 66, 101), (92, 65, 101)]
+    assert [c for c, r in plan if r == "fill"] == [(91, 63, 100), (91, 64, 100)]
+    assert len({c for c, _r in plan}) == len(plan) == 2 + 2 + 48 + 23, "the filled top is not a floor cell too"
+    fences = [c for c, r in plan if r == "fence"]
+    assert len(fences) == animal_pen.FENCES_NEEDED == 23
+    assert animal_pen.gate_cell(origin) == (93, 65, 99) and (93, 65, 99) not in fences
+
+
+@pytest.mark.parametrize("block, fenced", [
+    (FENCE, True), ("minecraft:spruce_fence", True), (GATE, True), ("minecraft:cobblestone_wall", True),
+    ("minecraft:cobblestone", False), (POLISHED, False), (AIR, False),
+])
+def test_only_fence_height_blocks_count_as_fence(block, fenced):
+    """A full block is one high, which a pig jumps."""
+    assert animal_pen._matches(block, "fence") is fenced
+
+
+# --- building ----------------------------------------------------------------------
+
+class Yard:
+    """Blocks of a grass world; placing, digging, crafting and the gate's facing."""
+
+    def __init__(self, monkeypatch, pack=None, height=lambda _x, _z: GROUND_Y):
+        self.blocks = {}
+        self.height = height
+        self.pack = {POLISHED: 200, "minecraft:oak_planks": 64, **(pack or {})}
+        self.stood = (103, 65, 98)
+        self.yaw = None
+        self.placed = []
+        self.gate_facing = None
+        self.crafted = []
+        self.dug = []
+        mp = monkeypatch
+        mp.setattr(storehouse, "_get_in_reach", lambda *_a, **_k: True)
+        mp.setattr(storehouse, "_withdraw_planks", lambda *_a, **_k: None)
+        mp.setattr(stone_house, "fetch_stone", lambda *_a, **_k: None)
+        mp.setattr(build_safety, "has_build_survival_margin", lambda *_a, **_k: True)
+        mp.setattr(base, "robust_place", self.place)
+        mp.setattr(house_clearing, "break_house_block", self.dig)
+        mp.setattr(inventory, "get_inventory", lambda _c: {k: v for k, v in self.pack.items() if v > 0})
+        mp.setattr(inventory, "count_item", lambda _c, item: self.pack.get(item, 0))
+        mp.setattr(inventory, "craft", self.craft)
+        mp.setattr(inventory, "select_item", lambda _c, item, **_k: self.pack.get(item, 0) > 0)
+        mp.setattr(harness_ops, "move_near", lambda _c, x, y, z, **_k: self._walk((x, y, z)))
+        mp.setattr(navigation, "goto", lambda _c, x, y, z, **_k: self._walk((x, y, z)))
+        mp.setattr(animal_pen.time, "sleep", lambda _s: None)
+        self.client = SimpleNamespace(transport=SimpleNamespace(dispatch=self.dispatch))
+
+    def _walk(self, cell):
+        self.stood = cell
+        return True
+
+    def block(self, cell):
+        return self.blocks.get(cell, GRASS if cell[1] <= self.height(cell[0], cell[2]) else AIR)
+
+    def dispatch(self, route, payload=None):
+        payload = payload or {}
+        if route == "get_block":
+            cell = (payload["x"], payload["y"], payload["z"])
+            block = self.block(cell)
+            return {"id": block, "state": {"facing": self.gate_facing}} if block.endswith("_gate") else {"id": block}
+        if route == "get_state":
+            x, y, z = self.stood
+            return {"dimension": "minecraft:overworld", "block_position": {"x": x, "y": y, "z": z}}
+        if route == "get_view":
+            r = int(payload.get("radius", 5))
+            cx, _cy, cz = self.stood
+            return {"voxels": [{"x": x, "y": self.height(x, z), "z": z, "id": GRASS}
+                               for x in range(cx - r, cx + r + 1) for z in range(cz - r, cz + r + 1)]}
+        if route == "look":
+            self.yaw = payload["yaw"]
+        if route == "place_block":
+            self.pack[payload["block"]] -= 1
+            self.blocks[(payload["x"], payload["y"], payload["z"])] = payload["block"]
+            self.gate_facing = "south" if self.yaw == 0.0 else "east"
+        return {}
+
+    def place(self, _client, x, y, z, item):
+        if self.pack.get(item, 0) < 1 or self.block((x, y, z)) not in (AIR, "minecraft:water"):
+            return False  # Minecraft places only into air or water
+        self.pack[item] -= 1
+        self.blocks[(x, y, z)] = item
+        self.placed.append(((x, y, z), item))
+        return True
+
+    def dig(self, _client, x, y, z, _current):
+        self.blocks[(x, y, z)] = AIR
+        self.dug.append((x, y, z))
+
+    def craft(self, _client, item, count=1):
+        self.crafted.append((item, count))
+        if item == "minecraft:stick":
+            self.pack["minecraft:oak_planks"] -= -(-count // 4) * 2
+        elif item.endswith("_fence"):
+            crafts = -(-count // 3)
+            self.pack["minecraft:oak_planks"] -= 4 * crafts
+            self.pack["minecraft:stick"] -= 2 * crafts
+        elif item.endswith("_fence_gate"):
+            self.pack["minecraft:oak_planks"] -= 2
+            self.pack["minecraft:stick"] -= 4
+            count = 1
+        else:
+            return False
+        if min(self.pack.get("minecraft:oak_planks", 0), self.pack.get("minecraft:stick", 0)) < 0:
+            return False
+        self.pack[item] = self.pack.get(item, 0) + (3 * -(-count // 3) if item.endswith("_fence") else
+                                                    4 * -(-count // 4) if item == "minecraft:stick" else count)
+        return True
+
+
+def _build(yard, state, passes=6):
+    results = []
+    for _ in range(passes):
+        results.append(animal_pen.run_animal_pen(yard.client, state, now=1000.0))
+        if state.custom_data[animal_pen.KEY].get("finished"):
+            break
+    return results
+
+
+def test_a_pen_is_built_over_passes_and_the_gate_opens_north_south(monkeypatch):
+    yard = Yard(monkeypatch)
+    state = _state()
+    results = _build(yard, state)
+    record = state.custom_data[animal_pen.KEY]
+    origin = tuple(record["origin"])
+    assert record["finished"] and all(ok for ok, *_rest in results)
+    ring = animal_pen.fence_tops(origin)
+    gate = animal_pen.gate_cell(origin)
+    assert {cell for cell in ring if cell != gate} == {cell for cell, item in yard.placed if item == FENCE}
+    assert yard.blocks[gate] == GATE and yard.gate_facing == "south"
+    assert yard.stood[2] < gate[2], "the gate is hung from outside the north side"
+    assert state.custom_data["structures"]["animal_pen"] == {"origin": list(origin), "gate": list(gate), "size": 7}
+    assert results[-1][1] == f"animal pen at {origin}: 73/73 cells; gate hung at {gate}"
+
+
+def test_each_pass_is_bounded(monkeypatch):
+    yard = Yard(monkeypatch, height=lambda x, _z: GROUND_Y + (1 if x % 2 else 0))
+    state = _state()
+    ok, _detail, before, after = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
+    assert ok and len(yard.placed) + len(yard.dug) == after - before == animal_pen.BATCH
+    assert not state.custom_data[animal_pen.KEY]["finished"]
+    assert state.custom_data[animal_pen.KEY]["next_check"] == 1000.0, "more work: due again after the job cooldown"
+
+
+def test_a_hillside_pen_is_cut_and_filled_level(monkeypatch):
+    yard = Yard(monkeypatch, height=lambda x, _z: GROUND_Y + (1 if x % 2 else 0))
+    state = _state()
+    _build(yard, state, passes=10)
+    record = state.custom_data[animal_pen.KEY]
+    assert record["finished"]
+    ox, y, oz = record["origin"]
+    for dx in range(7):
+        for dz in range(7):
+            assert yard.block((ox + dx, y, oz + dz)) != AIR, "solid floor"
+            if (dx, dz) not in animal_pen.ring():
+                assert yard.block((ox + dx, y + 1, oz + dz)) == AIR, "level yard, nothing to jump from"
+    for x, z in animal_pen._margin(ox, oz):
+        assert yard.block((x, y + 1, z)) == AIR, "nothing outside to step over the fence from"
+
+
+def test_an_existing_full_block_on_the_ring_is_replaced_by_a_fence(monkeypatch):
+    yard = Yard(monkeypatch)
+    state = _state()
+    origin, _low, _high = _site()
+    state.custom_data[animal_pen.KEY] = {"origin": list(origin), "low": [], "high": []}
+    rubble = (origin[0], origin[1] + 1, origin[2] + 3)
+    yard.blocks[rubble] = "minecraft:cobblestone"
+    _build(yard, state)
+    assert yard.blocks[rubble] == FENCE
+
+
+def test_the_pen_is_not_finished_until_the_gate_hangs(monkeypatch):
+    yard = Yard(monkeypatch)
+    monkeypatch.setattr(animal_pen, "_hang_gate", lambda *_a: (False, "no fence gate, and no planks at home"))
+    state = _state()
+    ok, detail, _b, after = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
+    assert ok and after == 72 and detail.endswith("72/73 cells; no fence gate, and no planks at home")
+    assert not state.custom_data[animal_pen.KEY]["finished"]
+    assert "animal_pen" not in state.custom_data["structures"]
+
+
+def test_an_east_west_gate_is_rehung(monkeypatch):
+    yard = Yard(monkeypatch, pack={GATE: 1})
+    origin = (90, 64, 99)
+    gate = animal_pen.gate_cell(origin)
+    yard.blocks[gate] = GATE
+    yard.gate_facing = "east"
+    hung, detail = animal_pen._hang_gate(yard.client, _state(), origin)
+    assert hung and yard.gate_facing == "south" and detail == f"gate hung at {gate}"
+
+
+def test_fences_are_crafted_from_planks(monkeypatch):
+    yard = Yard(monkeypatch)
+    assert animal_pen._ensure_fences(yard.client, _state(), 23) >= 23
+    assert ("minecraft:oak_fence", 23) in yard.crafted
+
+
+def test_no_planks_means_no_fences_and_says_so(monkeypatch):
+    yard = Yard(monkeypatch, pack={"minecraft:oak_planks": 3})
+    state = _state()
+    origin, _low, _high = _site()
+    state.custom_data[animal_pen.KEY] = {"origin": list(origin), "low": [], "high": []}
+    ok, detail, _before, _after = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
+    assert not ok and "no fences, and too few planks" in detail
+    assert state.custom_data[animal_pen.KEY]["next_check"] == 1000.0 + animal_pen.FAIL_RETRY_SECONDS
+
+
+def test_no_site_backs_off_a_day(monkeypatch):
+    yard = Yard(monkeypatch)
+    monkeypatch.setattr(animal_pen, "_choose_site", lambda *_a: None)
+    state = _state()
+    ok, detail, _b, _a = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
+    assert not ok and detail == "no level 7x7 site within 24 m of home"
+    assert state.custom_data[animal_pen.KEY]["next_check"] == 1000.0 + animal_pen.NO_SITE_RETRY_SECONDS
+
+
+def test_a_finished_pen_is_rechecked_later(monkeypatch):
+    yard = Yard(monkeypatch)
+    state = _state()
+    _build(yard, state)
+    assert state.custom_data[animal_pen.KEY]["next_check"] == 1000.0 + animal_pen.DONE_RECHECK_SECONDS
+    ok, detail, before, after = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
+    assert not ok and before == after == 73 and "gate already hung" in detail
+
+
+# --- selection ---------------------------------------------------------------------
+
+def _signals(**overrides):
+    values = dict(observed=True, entities_observed=True, dimension="minecraft:overworld", health=20.0,
+                  food=20, nearby_hostiles=0, world_time=1000)
+    values.update(overrides)
+    return GameSignals(**values)
+
+
+def test_the_pen_is_offered_at_home_in_calm_weather():
+    pick = animal_pen.select_pen_opportunity(_state(), _signals(), True)
+    assert pick.kind is OpportunityKind.ANIMAL_PEN and pick.score == animal_pen.SCORE
+    assert pick.location == HOUSE
+
+
+@pytest.mark.parametrize("signals, ready, custom", [
+    (_signals(dimension="minecraft:the_nether"), True, {}),
+    (_signals(nearby_hostiles=1), True, {}),
+    (_signals(health=8.0), True, {}),
+    (_signals(), False, {}),
+    (_signals(), True, {animal_pen.KEY: {"next_check": time.time() + 600}}),
+])
+def test_the_pen_waits(signals, ready, custom):
+    assert animal_pen.select_pen_opportunity(_state(**custom), signals, ready) is None
+
+
+def test_the_scheduler_runs_a_pen_pass(monkeypatch):
+    from baritone_client.automator import adaptive_scheduler as adaptive
+    from baritone_client.automator.adaptive_scheduler import AdaptiveScheduler
+    from baritone_client.automator.local_opportunity import LocalOpportunity
+
+    calls = []
+    monkeypatch.setattr(adaptive.animal_pen, "run_animal_pen",
+                        lambda client, state: calls.append(state) or (True, "animal pen: 24/72 cells", 0, 24))
+    state = _state()
+    scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
+    result = scheduler.run_local_opportunity(LocalOpportunity(OpportunityKind.ANIMAL_PEN, 100, "pen", location=HOUSE))
+    assert calls == [state] and result.success and result.detail == "animal pen: 24/72 cells"
+    assert house_upkeep._house_origin(state) == HOUSE
