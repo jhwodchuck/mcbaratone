@@ -22,6 +22,7 @@ def _wall_finished(monkeypatch):
 ORIGIN = (100, 64, 100)  # placeholder house origin
 PLANK, COBBLE = "minecraft:oak_planks", "minecraft:cobblestone"
 ANDESITE, GRANITE, DIORITE = "minecraft:andesite", "minecraft:granite", "minecraft:diorite"
+P_ANDESITE, P_GRANITE = "minecraft:polished_andesite", "minecraft:polished_granite"
 #: The live A1 pack of 2026-12-10, trimmed to the stone and planks.
 A1_STONE = {ANDESITE: 106, GRANITE: 11, COBBLE: 145, PLANK: 2}
 
@@ -47,7 +48,7 @@ class World:
         self.banked = True  # home chests hold more stone
         self.guard = []
 
-    def dispatch(self, route, payload=None):
+    def dispatch(self, route, payload=None, **_kwargs):
         payload = payload or {}
         if route == "get_block":
             return {"id": self.blocks.get((payload["x"], payload["y"], payload["z"]), "minecraft:air")}
@@ -78,6 +79,13 @@ class World:
         self.blocks[cell] = "minecraft:air"
         return True
 
+    def craft_grid(self, _client, result, placements, crafts=1, output_per_recipe=1):
+        raw = placements[0][0]
+        made = min(crafts, self.pack.get(raw, 0) // 4)
+        self.pack[raw] = self.pack.get(raw, 0) - 4 * made
+        self.pack[result] = self.pack.get(result, 0) + output_per_recipe * made
+        return made > 0
+
     def withdraw(self, _client, _state, item, wanted, **_kwargs):
         self.withdrawn.append((item, wanted))
         if self.banked:
@@ -98,6 +106,8 @@ def world(monkeypatch):
         monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(w.pack))
         monkeypatch.setattr(build_safety, "has_build_survival_margin", lambda _c: w.margin)
         monkeypatch.setattr(home_respawn, "withdraw_from_home_containers", w.withdraw)
+        monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda *_a, **_k: True)
+        monkeypatch.setattr(harness_ops, "craft_recipe_manual", w.craft_grid)
         return w
     return build
 
@@ -109,32 +119,33 @@ def _stone_cells(w):
 
 # --- the batch ----------------------------------------------------------------
 
-def test_a1_replay_first_pass_swaps_a_batch_of_planks_for_andesite(world):
+def test_a1_replay_first_pass_swaps_a_batch_of_planks_for_polished_andesite(world):
     w, state = world(), _state()
     success, detail, before, after = stone_house.run_stone_reclad(w.client, state, ORIGIN, now=1000.0)
     assert (success, before, after) == (True, 0, stone_house.BATCH)
     assert _stone_cells(w) == stone_house.shell_targets(*ORIGIN)[:stone_house.BATCH]  # bottom course first
-    assert {w.blocks[cell] for cell in _stone_cells(w)} == {ANDESITE}  # junk stone first
+    assert {w.blocks[cell] for cell in _stone_cells(w)} == {P_ANDESITE}  # refined from the carried andesite
+    assert w.pack[ANDESITE] == 106 - stone_house.BATCH
     assert w.pack[COBBLE] == 145 and w.pack[PLANK] == 2 + stone_house.BATCH
     assert state.custom_data["stone_house"]["planks_left"] == stone_house.SHELL_BLOCKS - stone_house.BATCH
     assert w.guard == ["#set allowBreak false", "#set allowBreak true"]
     assert "107 plank block(s) left" in detail
 
 
-def test_decorative_stone_first_and_cobblestone_only_above_its_reserve(world):
-    w = world({GRANITE: 2, COBBLE: 70})
+def test_only_polished_stone_is_laid_and_cobblestone_is_never_spent(world):
+    w = world({GRANITE: 8, COBBLE: 70})
     w.banked = False
     success, detail, _before, after = stone_house.run_stone_reclad(w.client, _state(), ORIGIN, now=1000.0)
     placed = [w.blocks[cell] for cell in _stone_cells(w)]
-    assert placed == [GRANITE] * 2 + [COBBLE] * 6 and after == 8
-    assert w.pack[COBBLE] == stone_house.RESERVE[COBBLE]
+    assert placed == [P_GRANITE] * 8 and after == 8
+    assert w.pack[COBBLE] == 70
     assert success and "out of spare stone" in detail
 
 
-def test_a_short_pack_fetches_decorative_stone_from_home_first(world):
+def test_a_short_pack_fetches_polished_stone_banked_at_home_first(world):
     w = world({COBBLE: 64})
     success, *_ = stone_house.run_stone_reclad(w.client, _state(), ORIGIN, now=1000.0)
-    assert w.withdrawn == [(ANDESITE, stone_house.BATCH)]
+    assert w.withdrawn[0] == ("minecraft:polished_deepslate", stone_house.BATCH)
     assert success and len(_stone_cells(w)) == stone_house.BATCH
 
 

@@ -12,6 +12,7 @@ from baritone_client.automator import base_lighting, base_wall, house_upkeep
 GROUND_Y = 64
 AIR, STONE, GRASS = "minecraft:air", "minecraft:stone", "minecraft:grass_block"
 DEEPSLATE, COBBLE = "minecraft:cobbled_deepslate", "minecraft:cobblestone"
+POLISHED = "minecraft:polished_deepslate"
 
 
 class World:
@@ -21,6 +22,9 @@ class World:
         self.blocks = {}
         self.ground = {}  # (x, z) -> ground y override
         self.carried = {DEEPSLATE: 512, "minecraft:oak_door": 2}
+        self.home = {}
+        self.crafted = []
+        self.withdrawn = []
         self.clock = clock
         self.chat = []
         self.placed = []
@@ -38,6 +42,8 @@ class World:
             return {"id": self.block(payload["x"], payload["y"], payload["z"])}
         if route == "get_state":
             return {"world_time": self.clock}
+        if route == "close_screen":
+            return {}
         if route == "chat":
             self.chat.append(payload["message"])
             return {}
@@ -64,8 +70,20 @@ def world(monkeypatch):
         return True
 
     def withdraw(_client, _state, item, target, **_kwargs):
-        w.carried[item] = max(w.carried.get(item, 0), target)
-        w.withdrawn = getattr(w, "withdrawn", []) + [item]
+        moved = max(0, min(w.home.get(item, 0), target - w.carried.get(item, 0)))
+        if moved:
+            w.home[item] -= moved
+            w.carried[item] = w.carried.get(item, 0) + moved
+            w.withdrawn.append(item)
+
+    def craft_grid(_client, result, placements, crafts=1, output_per_recipe=1):
+        raw = placements[0][0]
+        assert len(placements) == 4 and {slot for _item, slot in placements} == {1, 2, 4, 5}
+        made = min(crafts, w.carried.get(raw, 0) // 4)
+        w.carried[raw] = w.carried.get(raw, 0) - 4 * made
+        w.carried[result] = w.carried.get(result, 0) + output_per_recipe * made
+        w.crafted.append((result, made))
+        return made > 0
 
     monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", place)
     monkeypatch.setattr("baritone_client.common.base._place_north_wall_door", door)
@@ -75,6 +93,9 @@ def world(monkeypatch):
                         lambda _c, item: w.carried.get(item, 0))
     monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", withdraw)
     monkeypatch.setattr("baritone_client.common.inventory.craft", lambda *_a, **_k: False)
+    monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda _c: dict(w.carried))
+    monkeypatch.setattr("baritone_client.common.harness_ops.ensure_crafting_table_open", lambda *_a, **_k: True)
+    monkeypatch.setattr("baritone_client.common.harness_ops.craft_recipe_manual", craft_grid)
     return w
 
 
@@ -162,7 +183,7 @@ def test_passes_finish_a_two_high_wall_with_a_door_in_each_gate(world):
         if (x, z) in gates:
             assert world.block(x, GROUND_Y + 1, z).endswith("_door")
         else:
-            assert world.block(x, GROUND_Y + 1, z) == world.block(x, GROUND_Y + 2, z) == DEEPSLATE
+            assert world.block(x, GROUND_Y + 1, z) == world.block(x, GROUND_Y + 2, z) == POLISHED
     assert len(world.doors) == 2
     assert record["next_check"] == 1000.0 + base_wall.RECHECK_DONE
     assert not world.block(1, GROUND_Y + 1, 1).startswith("minecraft:cobbled"), "nothing inside the ring"
@@ -176,8 +197,8 @@ def test_the_wall_follows_a_hillside(world):
 
     _finish(world, state)
 
-    assert world.block(x0, GROUND_Y + 4, z0) == world.block(x0, GROUND_Y + 5, z0) == DEEPSLATE
-    assert world.block(x0 + 1, GROUND_Y - 1, z0) == world.block(x0 + 1, GROUND_Y, z0) == DEEPSLATE
+    assert world.block(x0, GROUND_Y + 4, z0) == world.block(x0, GROUND_Y + 5, z0) == POLISHED
+    assert world.block(x0 + 1, GROUND_Y - 1, z0) == world.block(x0 + 1, GROUND_Y, z0) == POLISHED
 
 
 def test_trees_and_rock_count_as_wall_and_water_or_the_unknown_is_a_gap(world):
@@ -211,13 +232,38 @@ def test_gaps_are_counted_for_the_lap(world):
     assert record["finished"] and record["last_lap_gaps"] == 1
 
 
-def test_stone_is_fetched_from_home_when_the_pack_runs_short(world):
+def test_the_wall_is_polished_stone_refined_from_the_raw_stone_carried(world):
+    base_wall.build_wall(world, _state(), now=1000.0)
+
+    assert world.placed and {world.block(*cell) for cell in world.placed} == {POLISHED}
+    assert world.crafted and world.crafted[0][0] == POLISHED
+
+
+def test_raw_stone_is_fetched_from_home_and_refined_when_the_pack_runs_short(world):
     world.carried = {"minecraft:oak_door": 2}
-    state = _state()
+    world.home = {DEEPSLATE: 2000, COBBLE: 5000}
 
-    placed, _open, _detail = base_wall.build_wall(world, state, now=1000.0)
+    placed, _open, _detail = base_wall.build_wall(world, _state(), now=1000.0)
 
-    assert placed == base_wall.BATCH and world.withdrawn[0] == DEEPSLATE
+    assert placed == base_wall.BATCH and world.withdrawn == [DEEPSLATE]
+    assert world.home[COBBLE] == 5000, "cobblestone is never built with"
+
+
+def test_banked_polished_stone_is_used_before_refining_more(world):
+    world.carried = {"minecraft:oak_door": 2}
+    world.home = {POLISHED: 100, DEEPSLATE: 2000}
+
+    base_wall.build_wall(world, _state(), now=1000.0)
+
+    assert world.withdrawn == [POLISHED] and not world.crafted
+
+
+def test_without_stone_to_refine_nothing_is_placed(world):
+    world.carried = {"minecraft:oak_door": 2, COBBLE: 500}
+
+    placed, still_open, _detail = base_wall.build_wall(world, _state(), now=1000.0)
+
+    assert placed == 0 and still_open > 0 and not world.placed
 
 
 def test_baritone_is_told_to_route_through_the_doors(world):
@@ -226,7 +272,10 @@ def test_baritone_is_told_to_route_through_the_doors(world):
     setting = [message for message in world.chat if "blocksToAvoidBreaking" in message]
     assert setting, "Baritone must not tunnel through the wall"
     listed = setting[0].split(" ", 2)[2].split(",")
-    assert {DEEPSLATE, COBBLE, "minecraft:chest", "minecraft:furnace", "minecraft:crafting_table"} <= set(listed)
+    assert {POLISHED, "minecraft:polished_andesite", "minecraft:chest", "minecraft:furnace",
+            "minecraft:crafting_table"} <= set(listed)
+    assert not {COBBLE, DEEPSLATE, "minecraft:stone"} & set(listed), \
+        "natural stone stays free for Baritone to break"
 
 
 def test_without_a_door_the_gate_stays_open_and_is_retried_soon(world, monkeypatch):
@@ -305,7 +354,6 @@ def test_house_upkeep_offers_the_wall_once_the_base_is_lit(monkeypatch):
 def test_house_upkeep_runs_the_wall_by_day_and_skips_it_at_night(world, monkeypatch):
     monkeypatch.setattr("baritone_client.automator.storehouse.storehouse_wanted", lambda *_a: False)
     monkeypatch.setattr("baritone_client.automator.stone_house.reclad_wanted", lambda *_a: False)
-    monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda _c: {})
     monkeypatch.setattr("baritone_client.automator.base_lighting.light_base", lambda *_a: (0, 0, "lit"))
 
     ok, detail, before, after = house_upkeep.run_house_upkeep(world, _repaired_state())

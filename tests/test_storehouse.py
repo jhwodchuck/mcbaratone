@@ -25,6 +25,7 @@ ANCHOR = (103, 65, 103)  # placeholder base_location inside the house
 GROUND_Y = 64
 GRASS, AIR, CHEST = "minecraft:grass_block", "minecraft:air", "minecraft:chest"
 ANDESITE, COBBLE, PLANK = "minecraft:andesite", "minecraft:cobblestone", "minecraft:oak_planks"
+POLISHED = "minecraft:polished_andesite"  # what the build lays, refined from the andesite
 #: The site the flat test world yields: west of the house, clear of its door approach.
 WEST_SITE = (90, 64, 99)
 EAST_SITE = (110, 64, 99)
@@ -375,6 +376,16 @@ class World:
     def block(self, cell):
         return self.blocks.get(cell, GRASS if cell[1] <= self.height(cell[0], cell[2]) else AIR)
 
+    def refine(self, _client, _state, wanted):
+        """The pack's raw stone, refined four for four as the build needs it."""
+        from baritone_client.automator.refined_stone import RECIPES, refined_counts
+
+        for polished, raw in RECIPES:
+            short = wanted - sum(refined_counts(self.pack).values())
+            made = min(self.pack.get(raw, 0) // 4, -(-short // 4)) * 4 if short > 0 else 0
+            self.pack[raw] = self.pack.get(raw, 0) - made
+            self.pack[polished] = self.pack.get(polished, 0) + made
+
     def dispatch(self, route, payload=None):
         payload = payload or {}
         if route == "get_block":
@@ -510,7 +521,7 @@ def world(monkeypatch, catalog):
         monkeypatch.setattr(inventory, "count_item", lambda _c, item: w.pack.get(item, 0))
         monkeypatch.setattr(inventory, "craft", w.craft)
         monkeypatch.setattr(build_safety, "has_build_survival_margin", lambda _c: True)
-        monkeypatch.setattr(stone_house, "fetch_stone", lambda *_a: None)
+        monkeypatch.setattr(stone_house, "fetch_stone", w.refine)
         monkeypatch.setattr(home_respawn, "withdraw_from_home_containers", lambda *_a, **_k: None)
         monkeypatch.setattr(harness_ops, "place_block_exact", w.place_chest)
         monkeypatch.setattr(harness_ops, "open_container", w.open)
@@ -537,7 +548,7 @@ def test_a1_replay_the_storehouse_goes_up_in_bounded_passes(world, catalog):
     # 145 stone blocks over the grass floor, 24 a pass, then door, light, three chest passes.
     assert len(results) == 7 + 1 + 1 + 3
     assert all(after > before for _ok, _detail, before, after in results)
-    expected = {"floor": GRASS, "dig": AIR, "wall": ANDESITE, "roof": ANDESITE}
+    expected = {"floor": GRASS, "dig": AIR, "wall": POLISHED, "roof": POLISHED}
     for cell, role in storehouse.shell_plan(WEST_SITE):
         furnished = role == "dig" and any(t in w.block(cell) for t in ("door", "torch", "chest"))
         assert w.block(cell) == expected[role] or furnished, (cell, role, w.block(cell))
@@ -630,9 +641,9 @@ def test_a1_replay_the_storehouse_is_cut_and_filled_into_a_hillside(world, catal
         if role == "dig":
             assert block == AIR or "torch" in block or "door" in block or block == CHEST, (cell, block)
         elif role in ("wall", "roof", "fill"):
-            assert block == ANDESITE, (cell, role, block)
+            assert block == POLISHED, (cell, role, block)
         else:
-            assert block in (GRASS, ANDESITE), (cell, block)
+            assert block in (GRASS, POLISHED), (cell, block)
     halves = [storehouse._at(origin, half) for first, second, _a in storehouse.CHEST_PAIRS
               for half in (first, second)]
     assert all(w.chests[half]["partner"] is not None for half in halves)
@@ -692,7 +703,7 @@ def test_a1_replay_standing_in_the_floor_hole_it_must_fill(world, catalog):
     hole = (92, GROUND_Y, 102)
     w.stood = hole
     placed, reason = storehouse._build_shell(w.client, _state(), [(hole, "floor")])
-    assert (placed, reason) == (1, "") and w.block(hole) == ANDESITE
+    assert (placed, reason) == (1, "") and w.block(hole) == POLISHED
     assert w.stood != hole and storehouse.works_from(w.stood, hole)
 
 
@@ -769,7 +780,7 @@ def test_roof_retries_another_cell_but_stops_on_defense(world, monkeypatch):
     w, state, _ = _roof_job(world, monkeypatch, [gap])
     w.blocks[next_cell] = AIR
     ok, _, before, after = storehouse.run_storehouse(w.client, state, HOUSE)
-    assert ok and after == before + 1 and w.block(next_cell) == ANDESITE
+    assert ok and after == before + 1 and w.block(next_cell) == POLISHED
     w, state, attempts = _roof_job(world, monkeypatch, [gap, next_cell], "defense_abort")
     assert not storehouse.run_storehouse(w.client, state, HOUSE)[0] and attempts == [gap]
 

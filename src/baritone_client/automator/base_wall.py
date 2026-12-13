@@ -12,9 +12,10 @@ as the house door does. Logs, leaves and natural rock already in the ring
 count as wall. Water, lava, unloaded chunks and cliffs are skipped and
 reported as gaps, never guessed at.
 
-A pass places a bounded batch of blocks, by day only, and re-checks the ring
-later so holes get mended. Baritone is told to avoid breaking the wall
-material, so routes use the doors rather than tunnel through.
+The wall is polished stone refined from the raw stone banked at home (see
+``refined_stone``). A pass places a bounded batch of blocks, by day only,
+and re-checks the ring later so holes get mended. Baritone is told to avoid
+breaking polished stone, so routes use the doors rather than tunnel through.
 """
 
 from __future__ import annotations
@@ -24,23 +25,23 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .base_lighting import _AIRLIKE, base_points, lighting_zone
+from .refined_stone import REFINED, fetch_refined, refined_counts
 
 KEY = "base_wall"
 HEIGHT = 2
-#: Wall material, first choice first. Cobbled deepslate never generates on
-#: its own, so avoiding it in Baritone protects only what was built.
-MATERIALS = ("minecraft:cobbled_deepslate", "minecraft:cobblestone")
-#: Baritone's own default break-avoid list, plus the wall.
+#: Wall material: polished stone, refined from raw stone in home storage.
+#: It never generates on its own, so avoiding it in Baritone protects only
+#: what the bot built and leaves natural cobblestone free to mine through.
+MATERIALS = REFINED
+#: Baritone's own default break-avoid list, plus everything the base builds.
 AVOID_BREAKING = ("minecraft:crafting_table", "minecraft:furnace", "minecraft:chest",
-                  "minecraft:trapped_chest", *MATERIALS)
+                  "minecraft:trapped_chest", *REFINED)
 DOORS = ("minecraft:oak_door", "minecraft:spruce_door", "minecraft:birch_door",
          "minecraft:jungle_door", "minecraft:acacia_door", "minecraft:dark_oak_door")
 #: Blocks placed per pass: bounded work, the rest follows next time.
 BATCH = 24
 #: Ring columns read per pass, about 12 block reads each.
 SEGMENT = 32
-#: Stone fetched from home at once (a little over a pass).
-FETCH = 64
 #: Below base lighting (150), above house repair (110) and the storehouse.
 SCORE = 140
 #: Ground more than this far from the base's level is a cliff, not a wall site.
@@ -172,28 +173,16 @@ def _count(client: Any, item: str) -> int:
 
 
 def _material(client: Any, state: Any, wanted: int) -> Optional[str]:
-    """Carry enough wall stone, fetching from home storage when short."""
-    best = max(MATERIALS, key=lambda item: _count(client, item))
-    if _count(client, best) >= wanted:
-        return best
-    from ..common.food_supply import _base_anchor
-    from ..common.home_respawn import withdraw_from_home_containers
-    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+    """Carry enough polished stone, refining raw stone from home when short."""
+    from ..common.inventory import get_inventory
 
-    anchor = _base_anchor(state)
-    if anchor is not None:
-        for item in MATERIALS:
-            try:
-                withdraw_from_home_containers(
-                    client, state, item, _count(client, item) + FETCH,
-                    origin=anchor, radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True,
-                )
-            except Exception as exc:
-                print(f"BASE WALL: could not fetch {item} ({exc})")
-            if _count(client, item) >= wanted:
-                return item
-    best = max(MATERIALS, key=lambda item: _count(client, item))
-    return best if _count(client, best) > 0 else None
+    try:
+        fetch_refined(client, state, wanted)
+        carried = refined_counts(get_inventory(client))
+    except Exception as exc:
+        print(f"BASE WALL: could not prepare polished stone ({exc})")
+        return None
+    return next(iter(carried), None)
 
 
 def _door_item(client: Any, state: Any) -> Optional[str]:
