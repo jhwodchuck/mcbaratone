@@ -380,3 +380,27 @@ def test_no_spent_gear_trip_with_room_to_spare(setup):
     setup.tool, setup.free = True, 10
     assert prep.prepare_iron_inventory(object(), object()) == ""
     assert setup.spent == []
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_merge_after_partial_deposit_precedes_purge(setup, monkeypatch, verified):
+    setup.tool, setup.free = True, 9
+    carrots = [48, 30]
+
+    def bank(*args):
+        assert {"minecraft:leather", "minecraft:red_mushroom"} <= args[4]
+        assert args[5]["minecraft:carrot"] == 64
+        carrots[1] = 16
+
+    def compact(*args):
+        if sum(carrots) <= 64 and verified:
+            setup.free = 10
+        return 1  # never trust a move acknowledgement alone
+
+    monkeypatch.setattr("baritone_client.automator.mining_storage.bank_home_excess", bank)
+    monkeypatch.setattr("baritone_client.automator.mining_compaction.compact_home_stacks", compact)
+    reason = prep.prepare_iron_inventory(object(), object())
+    assert (reason == "") == verified
+    assert bool(setup.purges) != verified
+    if verified:
+        assert not setup.drops and not setup.thrown

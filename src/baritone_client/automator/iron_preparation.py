@@ -33,12 +33,14 @@ def prepare_iron_inventory(client, state):
     from ..common.tunnel_miner import DIGGING_JUNK, free_slots
     from .armor_recovery import _home
     from .iron_stockpile import CLUTTER, STORAGE_FOOD_RESERVE, ROOM_WANTED
+    from .mining_compaction import compact_home_stacks
+    from .pack_upkeep import BANKABLE_PICKUPS
 
     # Building leftovers belong at home; retain a wood reserve for field repairs.
-    prep_bank_items = set(CLUTTER) | set(DIGGING_JUNK) | set(PLANK_ITEMS) | set(WOOL_ITEMS) | {
+    prep_bank_items = set(CLUTTER | BANKABLE_PICKUPS) | set(DIGGING_JUNK) | set(PLANK_ITEMS) | set(WOOL_ITEMS) | {
         item.replace("_planks", "_door") for item in PLANK_ITEMS
     } | {
-        "minecraft:carrot", "minecraft:enchanted_book", "minecraft:lead",
+        "minecraft:carrot", "minecraft:enchanted_book",
         "minecraft:bell", "minecraft:leaf_litter", "minecraft:raw_copper",
     }
 
@@ -57,8 +59,6 @@ def prepare_iron_inventory(client, state):
     if free_slots(client) < ROOM_WANTED:
         shed_surplus_seeds(client, SEED_CARRY_CAP)
     if free_slots(client) < ROOM_WANTED:
-        from .mining_compaction import compact_home_stacks
-
         compact_home_stacks(client, anchor, ROOM_WANTED)
     chest = resolve_storage_location(client, state=state, verify=True)
     if chest is not None and (
@@ -98,6 +98,10 @@ def prepare_iron_inventory(client, state):
         from .mining_storage import bank_home_excess
 
         bank_home_excess(client, state, anchor, ROOM_WANTED, prep_bank_items, retains)
+        # A partial deposit can turn two oversized stacks into one stack's
+        # worth. Recheck the player inventory before purging any chest.
+        if free_slots(client) < ROOM_WANTED:
+            compact_home_stacks(client, anchor, ROOM_WANTED)
     if free_slots(client) < ROOM_WANTED:
         from .spoil_purge import purge_home_spoil
 
@@ -118,6 +122,8 @@ def prepare_iron_inventory(client, state):
         from .mining_storage import bank_mining_overflow
 
         bank_mining_overflow(client, state, anchor, ROOM_WANTED, prep_bank_items, retains)
+    if free_slots(client) < ROOM_WANTED:
+        compact_home_stacks(client, anchor, ROOM_WANTED)
     if free_slots(client) < ROOM_WANTED:
         throw_clutter(client)  # eggs may hatch chicks; snowballs just go
     missing = ROOM_WANTED - free_slots(client)
