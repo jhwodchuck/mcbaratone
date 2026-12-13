@@ -30,6 +30,7 @@ class OpportunityKind(str, Enum):
     ARMOR_UPKEEP = "armor_upkeep"
     HOUSE_UPKEEP = "house_upkeep"
     BASE_WALL = "base_wall"
+    ANIMAL_PEN = "animal_pen"
     GEAR_RECYCLING = "gear_recycling"
     PACK_UPKEEP = "pack_upkeep"
     BOW_KIT = "bow_kit"
@@ -75,6 +76,7 @@ JOB_COOLDOWNS = {
     OpportunityKind.HOUSE_UPKEEP: 600.0,
     OpportunityKind.GEAR_RECYCLING: 300.0,
     OpportunityKind.BASE_WALL: 300.0,
+    OpportunityKind.ANIMAL_PEN: 300.0,
     OpportunityKind.PACK_UPKEEP: 60.0,
     OpportunityKind.BOW_KIT: 600.0,
 }
