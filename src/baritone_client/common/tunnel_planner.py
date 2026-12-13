@@ -317,6 +317,56 @@ def path_is_consistent(
     return True
 
 
+#: A fresh descent may start this far down in an open pit beside its entrance.
+PIT_DEPTH = 8
+#: ...and this far sideways from it.
+PIT_REACH = 5
+#: The view to search a pit in: ``View.inside`` keeps two blocks off its edge,
+#: and the column must be seen up past the entrance.
+PIT_VIEW_RADIUS = PIT_DEPTH + 3
+
+
+def pit_floor(
+    view: View, entrance: Cell, *, depth: int = PIT_DEPTH, reach: int = PIT_REACH
+) -> Optional[Cell]:
+    """The lowest floor of an open pit beside ``entrance``, or ``None``.
+
+    Open air more than ``OPEN_SURFACE_MARGIN`` below the entrance counts as a
+    cave unless the bot dug it, so an entrance on the rim of a pit cannot
+    start a descent: every way down crosses "cave". Live A1 2026-12-12: the
+    ground around the mine entrance had been dug out into a pit six blocks
+    deep, open to the sky, and the entrance was left on a one-block bridge
+    over it. A fresh descent made no move at all.
+
+    A pit floor is a feet cell open all the way up past the entrance's height
+    (so it is open sky, not a cave under rock), standing on solid ground with
+    no water or lava beside it. Its four neighbours must be open to the sky
+    too: the bottom of a one-wide shaft (an old dug-out stair) is boxed in by
+    old tunnels that read as caves. The lowest floor wins, then the nearest.
+    """
+    ex, ey, ez = entrance
+
+    def open_sky(x: int, y: int, z: int) -> bool:
+        return view.inside((x, ey + 1, z)) and not any(
+            (x, above, z) in view.voxels for above in range(y, ey + 2))
+
+    found: List[Tuple[int, int, Cell]] = []
+    for dx in range(-reach, reach + 1):
+        for dz in range(-reach, reach + 1):
+            x, z = ex + dx, ez + dz
+            for y in range(ey - depth, ey - OPEN_SURFACE_MARGIN):
+                cell, floor = (x, y, z), (x, y - 1, z)
+                if not (view.inside(cell) and open_sky(x, y, z)):
+                    continue  # covered: a cave under rock, or not open at all
+                if not is_support(view.block(floor)) or view.near_fluid(cell) or view.near_fluid(floor):
+                    continue
+                if not all(open_sky(x + sx, y, z + sz) for sx, sz in DIRS):
+                    continue  # a shaft, not the open floor of a pit
+                found.append((y, abs(dx) + abs(dz), cell))
+                break  # the lowest open floor in this column
+    return min(found)[2] if found else None
+
+
 def coarse_waypoint(
     current: Cell, target: Cell, steps: int = 7, *, prefer_z: bool = False
 ) -> Cell:
@@ -365,8 +415,10 @@ def cells_of_path(path: Sequence[Move]) -> Set[Cell]:
 
 
 __all__ = [
-    "Cell", "DIRS", "FLUIDS", "GRAVITY", "HAZARDS", "IRON_ORES", "Move", "TORCHES", "View",
+    "Cell", "DIRS", "FLUIDS", "GRAVITY", "HAZARDS", "IRON_ORES", "Move", "PIT_DEPTH", "PIT_REACH",
+    "PIT_VIEW_RADIUS",
+    "TORCHES", "View",
     "approach_cells", "cell_cost", "cells_of_path", "coarse_waypoint", "evaluate_move",
-    "is_ore", "is_support", "loop_erase", "ore_is_safe", "path_is_consistent", "plan",
+    "is_ore", "is_support", "loop_erase", "ore_is_safe", "path_is_consistent", "pit_floor", "plan",
     "required_cells",
 ]

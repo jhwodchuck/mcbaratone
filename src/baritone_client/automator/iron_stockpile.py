@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from .local_opportunity import LocalOpportunity, OpportunityKind
 
@@ -334,6 +334,34 @@ def choose_entrance(client: Any, state: Any) -> Optional[Tuple[int, int, int]]:
             if ground is not None and (x, ground + 1, z) not in bad:
                 return (x, ground + 1, z)
     return None
+
+
+def _settle_into_pit(client: Any, rec: Dict[str, Any], entrance: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    """Move a fresh descent's entrance down onto the floor of an open pit beside it.
+
+    Called standing at the entrance. Returns the entrance to dig from: the
+    pit floor once the bot verifiably stands on it, else the old entrance.
+    """
+    from ..common.navigation import goto
+    from ..common.tunnel_miner import _unwrap
+    from ..common.tunnel_planner import PIT_VIEW_RADIUS, View, pit_floor
+
+    try:
+        data = _unwrap(client.transport.dispatch("get_view", {"radius": PIT_VIEW_RADIUS}))
+        voxels = {(int(v["x"]), int(v["y"]), int(v["z"])): str(v.get("id", "")) for v in data.get("voxels", [])}
+    except Exception as exc:
+        print(f"IRON SUPPLY: could not read the ground around the entrance ({exc})")
+        return entrance
+    floor = pit_floor(View(voxels, entrance, PIT_VIEW_RADIUS), entrance)
+    stepped = floor is not None and goto(client, *floor, timeout=60, tolerance=0.8) and _at_cell(client, floor)
+    if floor is not None:
+        print(f"IRON SUPPLY: the entrance {entrance} is on the rim of an open pit; "
+              + (f"the descent now starts on its floor at {floor}" if stepped else f"could not step down to {floor}"))
+    if not stepped:
+        return entrance
+    rec["entrance"] = list(floor)
+    rec["entrance_moves"] = int(rec.get("entrance_moves", 0) or 0) + 1
+    return floor
 
 
 # -- the trip ---------------------------------------------------------------
@@ -694,6 +722,11 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         # Retain the proven route; fresh navigation/terrain checks still gate it.
         return done(False, "could not reach the mine entrance", retry_after=600.0)
     rec["approach_failures"] = 0
+    if spine == [entrance]:
+        # A fresh descent: an entrance left on the rim of a pit cannot start
+        # one, because the open pit below reads as a cave.
+        entrance = _settle_into_pit(client, rec, entrance)
+        spine = [entrance]
 
     from ..common.piglin_ward import GOLD_ORES, gold_wanted, stock_ward
 
