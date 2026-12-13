@@ -98,6 +98,7 @@ def verified_quick_move(
     before_count: int,
     sync_id: Any,
     expected_damage: int | None = None,
+    source_guard=None,
 ) -> int:
     """Quick-move one stack and return only its observed count delta."""
     opened = _screen_data(client, complete=expected_damage is not None)
@@ -111,6 +112,9 @@ def verified_quick_move(
                 type(expected_damage) is not int or type(source.get("damage")) is not int
                 or source["damage"] != expected_damage))
             or (sync_id is not None and sync_id != live_sync_id)):
+        return 0
+    if source_guard is not None and not source_guard(
+            source, [item for item in slots if item["slot"] >= container_slots]):
         return 0
     if not any(_quick_move_destination(source, item, container_slots) for item in slots):
         return 0
