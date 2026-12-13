@@ -61,8 +61,11 @@ def select_specialty_opportunity(
             home = _base_anchor(state)
             if (home is not None and _at_home(signals.position, home)
                     and quartermaster_work_available(client, state, home=home)):
+                from ..common.warehouse_recovery import priority_recovery
+                # Allocate an empty fallback before a pack tidy can fill it.
+                score = 191 if priority_recovery(client, state, home) else BALANCED_STORAGE_SCORE
                 return LocalOpportunity(
-                    OpportunityKind.STORAGE_MAINTENANCE, BALANCED_STORAGE_SCORE,
+                    OpportunityKind.STORAGE_MAINTENANCE, score,
                     "home storage needs capacity or category sorting", location=home,
                 )
         return None

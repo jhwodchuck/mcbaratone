@@ -56,6 +56,7 @@ _HISTORY_FIELDS = {
     "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target gates",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
     "storage_access": "chest outcome duration_ms recovery_allowed",
+    "pack_space": "free_before free_after required eligible attempted outcome",
     "storage_transfer": "chest outcome items direction free_before free_after capacity",
     "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
     "job_outcome": "kind outcome detail duration_ms before after",

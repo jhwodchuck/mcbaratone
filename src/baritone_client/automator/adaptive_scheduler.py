@@ -91,6 +91,7 @@ class GameSignals:
     crop_block: str = ""
     known_farm_location: Optional[Tuple[int, int, int]] = None
     known_portal: bool = False
+    free_pack_slots: Optional[int] = None
 
     def count(self, item_id: str) -> int:
         """Return an inventory count without trusting value types."""
@@ -323,6 +324,7 @@ def collect_game_signals(client: Any, resources: Any, state: Any) -> GameSignals
         world_time=_as_int(snapshot.get("world_time", 0) or 0),
         position=_position(snapshot),
         inventory=dict(inventory),
+        free_pack_slots=getattr(resources, "observed_free_slots", None),
         animals=animals,
         adult_animals=adult_animals,
         adult_villagers=villagers,
@@ -726,7 +728,9 @@ class AdaptiveScheduler:
                 options = {"lighting": True} if opportunity.target_item == "minecraft:torch" else {}
                 result = OpportunityResult(opportunity, *house_upkeep.run_house_upkeep(self.client, self.state, **options))
             elif opportunity.kind is OpportunityKind.PACK_UPKEEP:
-                result = OpportunityResult(opportunity, *pack_upkeep.run_pack_upkeep(self.client, self.state))
+                tidy = (pack_upkeep.make_pack_space if opportunity.target_item == "pack_space"
+                        else pack_upkeep.run_pack_upkeep)
+                result = OpportunityResult(opportunity, *tidy(self.client, self.state))
             elif opportunity.kind is OpportunityKind.BOW_KIT:
                 result = OpportunityResult(opportunity, *bow_kit.run_bow_kit(self.client, self.state))
             elif opportunity.kind is OpportunityKind.SELF_DEFENSE:

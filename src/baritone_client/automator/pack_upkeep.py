@@ -12,8 +12,8 @@ about 12 eaten.
 the rest belongs in a home chest. The iron-trip prep keeps the same carrot and
 cobblestone figures. ``CARRY_MINIMUMS`` tops carrots up from home storage, so
 meals draw the banked stock down instead of the crop job harvesting more.
-Junk with no use (dirt, the decorative stones, netherrack) is not listed: it
-needs disposal, not a chest slot.
+A crowded pack also triggers a bounded home deposit of mining leftovers
+and retired equipment, even when every individual stack is below its limit.
 """
 
 from __future__ import annotations
@@ -119,10 +119,22 @@ def select_pack_opportunity(client: Any, state: Any, signals: Any, cooldown_read
     current = time.time() if now is None else float(now)
     if (not cooldown_ready or "overworld" not in str(getattr(signals, "dimension", ""))
             or not house_upkeep_allowed(signals)
-            or float(_record(state).get("next_attempt", 0) or 0) > current):
+            or not getattr(signals, "entities_observed", False)):
         return None
     anchor = _home(state)
     if anchor is None or not _at_home(signals.position, anchor):
+        return None
+    from .iron_stockpile import ROOM_WANTED
+
+    free = getattr(signals, "free_pack_slots", None)
+    record = _record(state)
+    if (getattr(signals, "safe_for_local_work", False)
+            and type(free) is int and 0 <= free < ROOM_WANTED
+            and current >= float(record.get("room_retry", 0) or 0)):
+        return LocalOpportunity(OpportunityKind.PACK_UPKEEP, 189,
+                                f"only {free} free pack slots, prepare {ROOM_WANTED} at home",
+                                location=tuple(int(v) for v in anchor), target_item="pack_space")
+    if float(record.get("next_attempt", 0) or 0) > current:
         return None
     counts = getattr(signals, "inventory", {}) or {}
     over = over_limit(counts)
@@ -205,3 +217,69 @@ __all__ = [
     "CARRY_LIMITS", "CARRY_MINIMUMS", "STACK", "at_limit", "home_stock", "over_limit",
     "run_pack_upkeep", "select_pack_opportunity", "under_minimum",
 ]
+
+
+def _room_items(raw):
+    """Bank spare building materials while keeping one wood and replanting supply."""
+    from ..inventory_evidence import unwrap_inventory
+    from ..common.tunnel_miner import DIGGING_JUNK
+    from ..common.resources import PLANK_ITEMS
+    from .iron_stockpile import CLUTTER
+
+    items = set(CLUTTER | DIGGING_JUNK) | {"minecraft:lead"} | set(PLANK_ITEMS)
+    totals = {}
+    for slot in unwrap_inventory(raw)["inventory"]:
+        item = slot["id"]
+        totals[item] = totals.get(item, 0) + slot["count"]
+    for family in (PLANK_ITEMS, [item for item in CLUTTER if item.endswith("_sapling")]):
+        carried = [item for item in family if totals.get(item)]
+        if carried:
+            keep = max(carried, key=lambda item: (totals[item], item))
+            if keep in PLANK_ITEMS and totals[keep] < 4:
+                items.difference_update(carried)
+            else:
+                items.discard(keep)
+    return items
+
+
+def make_pack_space(client, state, *, now=None):
+    """Re-read capacity on both sides of a non-destructive home unload."""
+    from ..common.food_workstation import _fresh_safe_position
+    from ..inventory_evidence import observed_free_slots
+    from ..observability import emit_diagnostic
+    from .armor_recovery import _home
+    from .iron_stockpile import ROOM_WANTED
+    from .mining_storage import bank_home_excess
+    from .spent_gear import bank_spent_gear_at_home
+
+    anchor = _home(state)
+    record = _record(state)
+    record["room_retry"] = (time.time() if now is None else now) + 300
+    if anchor is None or not _at_home(_fresh_safe_position(client, require_grounded=True), anchor):
+        return False, "pack cleanup requires a verified home position", 0, 0
+
+    def read():
+        return observed_free_slots(client.transport.dispatch("get_inventory", {}))
+
+    raw = client.transport.dispatch("get_inventory", {})
+    before = observed_free_slots(raw)
+    if before is None or before >= ROOM_WANTED:
+        return False, "pack cleanup no longer confirmed necessary", 0, 0
+    bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw))
+    after = read()
+    if (after is not None and after < ROOM_WANTED
+            and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
+        bank_spent_gear_at_home(client, state, anchor)
+        after = read()
+        if after is not None and after < ROOM_WANTED:
+            from .mining_compaction import compact_home_stacks
+
+            # A partial cobblestone deposit can leave two stacks totaling 64.
+            if compact_home_stacks(client, anchor, ROOM_WANTED):
+                after = read()
+    if after is None:
+        return False, "pack space after cleanup unverified", 0, 0
+    emit_diagnostic("pack_space", free_before=before, free_after=after, required=ROOM_WANTED,
+                    outcome="cleanup_progress" if after > before else "cleanup_stalled")
+    detail = f"free pack slots {before}->{after}, target {ROOM_WANTED}"
+    return after > before, detail, ROOM_WANTED - before, max(0, ROOM_WANTED - after)

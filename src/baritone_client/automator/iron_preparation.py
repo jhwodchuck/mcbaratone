@@ -95,6 +95,10 @@ def prepare_iron_inventory(client, state):
     if not has_mining_pickaxe(client):
         return "no durable stone-or-better pickaxe for iron"
     if free_slots(client) < ROOM_WANTED:
+        from .mining_storage import bank_home_excess
+
+        bank_home_excess(client, state, anchor, ROOM_WANTED, prep_bank_items, retains)
+    if free_slots(client) < ROOM_WANTED:
         from .spoil_purge import purge_home_spoil
 
         # The trip is about to leave: spoil thrown out of full home chests

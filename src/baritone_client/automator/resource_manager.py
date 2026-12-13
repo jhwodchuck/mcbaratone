@@ -424,12 +424,11 @@ class ResourceManager:
             self.reserved_resources[item_id] = max(0, self.reserved_resources[item_id] - quantity)
     
     def refresh_inventory(self) -> Dict[str, int]:
-        """
-        Refresh inventory from bridge and return aggregated counts.
+        """Refresh item totals and measure free pack slots before aggregation."""
+        from ..inventory_evidence import observed_free_slots
 
-        Returns:
-            Dict of item_id -> total count
-        """
+        # Never reuse slot capacity after falling back to cached item counts.
+        self.observed_free_slots = None
         import time
         start_time = time.time()
         try:
@@ -444,7 +443,7 @@ class ResourceManager:
             return self.cached_inventory
 
         counts: Dict[str, int] = {}
-        # Aggregate all inventory slots
+        self.observed_free_slots = observed_free_slots(data)
         for section in ["inventory", "armor", "offhand"]:
             for item in data.get(section, []):
                 item_id = item.get("id", "")

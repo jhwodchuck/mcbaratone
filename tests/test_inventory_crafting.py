@@ -1463,6 +1463,7 @@ def test_manual_grid_recipe_shapes_match_vanilla():
         "minecraft:iron_pickaxe": {"minecraft:iron_ingot": 3, "minecraft:stick": 2},
         "minecraft:iron_axe": {"minecraft:iron_ingot": 3, "minecraft:stick": 2},
         "minecraft:iron_helmet": {"minecraft:iron_ingot": 5},
+        "minecraft:golden_helmet": {"minecraft:gold_ingot": 5},
         "minecraft:iron_chestplate": {"minecraft:iron_ingot": 8},
         "minecraft:iron_leggings": {"minecraft:iron_ingot": 7},
         "minecraft:iron_boots": {"minecraft:iron_ingot": 4},
@@ -1541,6 +1542,42 @@ def test_every_manual_grid_recipe_routes_to_manual_driver(monkeypatch):
         assert inventory.craft(client, item_id, 1) is True, item_id
         output = spec.get("output", 1)
         assert driven == [(item_id, tuple(spec["placements"]), 1, output)], item_id
+
+
+@pytest.mark.parametrize("gold", [5, 7])
+@pytest.mark.parametrize("observed", [True, False])
+def test_golden_helmet_uses_one_verified_recipe_without_empty_clicks(monkeypatch, gold, observed):
+    helmet, ingot = "minecraft:golden_helmet", "minecraft:gold_ingot"
+    carried = {ingot: gold, "minecraft:crafting_table": 1}
+    recipes = []
+
+    def dispatch(route, payload, **kwargs):
+        if route == "get_inventory":
+            return {"inventory": [dict(slot=i, id=item, count=n)
+                                  for i, (item, n) in enumerate(carried.items()) if n]}
+        if route == "get_screen":
+            return {"type": "CraftingMenu", "slots": [
+                dict(slot=i, id=ingot if i == 37 else "minecraft:air", count=gold if i == 37 else 0)
+                for i in range(46)
+            ]}
+        if route != "place_recipe":
+            pytest.fail(f"unexpected crafting command {route} {payload}")
+        recipes.append(payload)
+        if observed:
+            carried[ingot] -= 5
+            carried[helmet] = 1
+        return {"crafted": True, "crafts_completed": 1}
+
+    client = DummyClient(SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _: True)
+    clock = iter(range(50))
+    monkeypatch.setattr(inventory, "time", SimpleNamespace(time=lambda: next(clock), sleep=lambda _: None))
+    assert inventory.craft(client, helmet) is observed
+    assert recipes == [{
+        "expected_output": helmet, "expected_count": 1, "crafts": 1,
+        "placements": [{"selector": ingot, "grid_slot": slot} for slot in (1, 2, 3, 4, 6)],
+    }]
+    assert carried[ingot] == gold - (5 if observed else 0)
 
 
 def test_manual_grid_recipe_scales_crafts_for_multi_output(monkeypatch):

@@ -236,3 +236,86 @@ def bank_mining_overflow(client, state, anchor, required, items, retains):
     except Exception as exc:
         print(f"IRON PREPARATION: local overflow deferred ({exc})")
         return False
+
+
+def _pack(client, items, retains):
+    """Use the bridge's complete carried slots, never aggregate or equipped items."""
+    from collections import Counter
+    from ..inventory_evidence import observed_free_slots, unwrap_inventory
+
+    raw = client.transport.dispatch("get_inventory", {})
+    free = observed_free_slots(raw)
+    if free is None:
+        raise ValueError("incomplete inventory")
+    slots = unwrap_inventory(raw)["inventory"]
+    counts = Counter()
+    for slot in slots:
+        counts[slot["id"]] += slot["count"]
+    return (free,
+            {item for item in items if counts[item] > retains.get(item, 0)})
+
+
+def bank_home_excess(client, state, anchor, required, items=None, retains=None):
+    """Try existing home storage before purging or adding a new chest."""
+    from ..common.food_workstation import _fresh_safe_position
+    from ..common.inventory import deposit_excess_to_chest
+    from ..common.storage_catalog import catalog_for
+    from ..common.storage_safety import MAX_STORAGE_TOUR_VERTICAL
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from ..common.tunnel_miner import DIGGING_JUNK
+    from ..core.exceptions import CommandError
+    from ..observability import emit_diagnostic
+    from .iron_preparation import deposit_allowed
+    from .iron_stockpile import CLUTTER
+    from .spent_gear import HOME_RADIUS, home_deposit_targets
+
+    if items is None:
+        items = {i for i in CLUTTER | DIGGING_JUNK if not i.endswith("_sapling")}
+    retains = {"minecraft:cobblestone": 64, **(retains or {})}
+    before = free = None
+    attempted = []
+    eligible = set()
+
+    def finish(outcome):
+        emit_diagnostic("pack_space", outcome=outcome, required=required,
+                        free_before=before, free_after=free, eligible=sorted(eligible),
+                        attempted=attempted)
+        return outcome == "ready"
+
+    def local(cell):
+        return (cell is not None and math.dist(anchor, cell) <= HOME_RADIUS
+                and abs(anchor[1] - cell[1]) <= MAX_STORAGE_TOUR_VERTICAL)
+
+    try:
+        before, eligible = _pack(client, items, retains)
+        free = before
+        if free >= required:
+            return finish("ready")
+        if not eligible:
+            return finish("no_excess")
+        if not local(_fresh_safe_position(client, require_grounded=True)):
+            return finish("away_or_unsafe")
+        targets = home_deposit_targets(client, catalog_for(client, state), anchor, eligible)
+        remaining = eligible
+        for chest, allowed in targets:
+            deposit = remaining.intersection(allowed)
+            if not deposit or not local(chest) or not deposit_allowed(client, state, chest, deposit):
+                continue
+            if not local(_fresh_safe_position(client, require_grounded=True)):
+                return finish("away_or_unsafe")
+            attempted.append(chest)
+            free = None
+            try:
+                deposit_excess_to_chest(client, chest, deposit_items=deposit, retain_counts=retains, state=state)
+            except CommandError:
+                pass  # Check the actual inventory before trying another chest.
+            free, remaining = _pack(client, items, retains)
+            if free >= required:
+                return finish("ready")
+            if not remaining:
+                break
+        return finish("insufficient_space" if attempted else "no_safe_target")
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        return finish("unverified_" + type(exc).__name__)

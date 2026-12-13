@@ -92,6 +92,15 @@ def _carried_slots(payload: Any) -> Optional[list[Dict[str, Any]]]:
     return slots
 
 
+def observed_free_slots(payload: Any) -> Optional[int]:
+    """Distinguish a full pack from missing or partial player-slot evidence."""
+    slots = _carried_slots(payload)
+    if (not slots or len(slots) != 36 or unwrap_inventory(payload).get("snapshot_valid") is not True
+            or any((s["id"] == "minecraft:air") != (s["count"] == 0) for s in slots)):
+        return None
+    return sum(s["count"] == 0 for s in slots)
+
+
 def free_carried_slots(payload: Any) -> int:
     """Fail closed when a read cannot establish carried-slot occupancy."""
     slots = _carried_slots(payload)
