@@ -224,7 +224,7 @@ def _room_items(raw):
     from ..inventory_evidence import unwrap_inventory
     from ..common.tunnel_miner import DIGGING_JUNK
     from ..common.resources import LOG_BLOCKS, PLANK_ITEMS
-    from .iron_stockpile import CLUTTER
+    from .iron_stockpile import CLUTTER, WANT_TORCHES
 
     items = set(CLUTTER | DIGGING_JUNK) | set(PLANK_ITEMS) | {
         "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
@@ -241,7 +241,9 @@ def _room_items(raw):
                 items.difference_update(carried)
             else:
                 items.discard(keep)
-    if any(totals.get(item, 0) >= 4 for item in PLANK_ITEMS):
+    fuel = totals.get("minecraft:coal", 0) + totals.get("minecraft:charcoal", 0)
+    if (totals.get("minecraft:torch", 0) + 4 * fuel >= WANT_TORCHES
+            and any(totals.get(item, 0) >= 4 for item in PLANK_ITEMS)):
         items.update(LOG_BLOCKS)
     items.update(item for item, limit in CARRY_LIMITS.items() if totals.get(item, 0) > limit)
     return items
@@ -284,10 +286,8 @@ def make_pack_space(client, state, *, now=None):
                 after = read()
     if after is None:
         return False, "pack space after cleanup unverified", 0, 0
-    if after > before:
-        # Permit another bounded pass after intervening work fills the pack.
-        # A stalled pass retains the five-minute delay set before attempting it.
-        record["room_retry"] = (time.time() if now is None else now) + 60
+    # Measure retry delay from completion, even for a long chest visit.
+    record["room_retry"] = (time.time() if now is None else now) + (60 if after > before else 300)
     emit_diagnostic("pack_space", free_before=before, free_after=after, required=ROOM_WANTED,
                     outcome="cleanup_progress" if after > before else "cleanup_stalled")
     detail = f"free pack slots {before}->{after}, target {ROOM_WANTED}"

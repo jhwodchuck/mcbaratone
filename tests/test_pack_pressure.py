@@ -81,12 +81,12 @@ def test_keep_largest_wood_and_replanting_stacks_while_banking_odd_stacks():
                                    "minecraft:torch", "minecraft:iron_ingot", "minecraft:carrot"})
 
 
-@pytest.mark.parametrize("planks", [3, 4])
-def test_pressure_banks_incidental_loot_and_only_surplus_food(monkeypatch, planks):
+@pytest.mark.parametrize("planks,coal", [(3, 1), (4, 0), (4, 1)])
+def test_pressure_banks_incidental_loot_and_only_surplus_food(monkeypatch, planks, coal):
     raw = pack(2)
     for slot, (name, count) in enumerate([
         ("oak_planks", planks), ("oak_log", 2), ("carrot", 64), ("carrot", 30),
-        ("red_mushroom", 1), ("leather", 2), ("bread", 16),
+        ("red_mushroom", 1), ("leather", 2), ("bread", 16), ("torch", 8), ("coal" if coal else "air", coal),
     ], start=2):
         raw["inventory"][slot].update(id="minecraft:" + name, count=count)
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: raw))
@@ -94,7 +94,7 @@ def test_pressure_banks_incidental_loot_and_only_surplus_food(monkeypatch, plank
 
     def bank(_client, _state, _anchor, required, items, retains):
         assert {"minecraft:red_mushroom", "minecraft:leather", "minecraft:carrot"} <= items
-        assert ("minecraft:oak_log" in items) == (planks >= 4)
+        assert ("minecraft:oak_log" in items) == (planks >= 4 and coal > 0)
         assert not {"minecraft:oak_planks", "minecraft:bread", "minecraft:iron_ingot"} & items
         assert retains["minecraft:carrot"] == retains["minecraft:cobblestone"] == 64
         raw.update(pack(required))
