@@ -643,6 +643,11 @@ class AdaptiveScheduler:
     ) -> OpportunityResult:
         """Execute and record exactly one bounded local opportunity."""
         productive_before = productive_snapshot(self.state)
+        if opportunity.kind not in (OpportunityKind.SELF_DEFENSE, OpportunityKind.FOOD_RECOVERY):
+            from ..common.tunnel_return import resume_return
+            recovery = resume_return(self.client, self.state)
+            if recovery is not None:
+                return OpportunityResult(opportunity, False, recovery)
         try:
             if opportunity.kind is OpportunityKind.ANIMAL_FARM:
                 before_signals = self.observe()

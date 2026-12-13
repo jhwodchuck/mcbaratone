@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
+from . import tunnel_work
 from .piglin_ward import GOLD_ORES
 from .tunnel_planner import (
     FLUIDS, GRAVITY, HAZARDS, IRON_ORES, PLANTS, STONE, Cell, Move, View,
@@ -310,7 +311,7 @@ class TunnelMiner:
         return live
 
     # -- actions ------------------------------------------------------------
-    def dig(self, cell: Cell) -> None:
+    def dig(self, cell: Cell, *, origin: Optional[Cell] = None) -> None:
         """Break one cell, after confirming what is really there."""
         block = self.block(cell)
         if block in OPEN_BLOCKS:
@@ -322,13 +323,19 @@ class TunnelMiner:
             or not (block in STONE or block in PLANTS or is_ore(block))
         ):
             raise MineAbort(f"unexpected block {block}")
+        if origin is None:
+            origin = self.cell()
         for attempt in range(2):
-            # Path excavation and retries must also preserve gold drops.
-            self.equip(IRON_TIER_PICKAXES if block in GOLD_ORES else MINING_PICKAXES)
-            self._call("dig_block", {"x": cell[0], "y": cell[1], "z": cell[2], "max_ticks": 160})
+            with tunnel_work.dig_controls(self, origin):
+                if attempt and self.block(cell) != block:
+                    raise MineAbort("tunnel dig target changed")
+                self.equip(IRON_TIER_PICKAXES if block in GOLD_ORES else MINING_PICKAXES)
+                tunnel_work.verify_stand(self, origin)
+                self._call("dig_block", {"x": cell[0], "y": cell[1], "z": cell[2], "max_ticks": 160})
             deadline = time.monotonic() + 9.0
             while time.monotonic() < deadline:
                 time.sleep(0.3)
+                tunnel_work.verify_stand(self, origin)
                 if self.block(cell) in OPEN_BLOCKS:
                     self.stats.dug += 1
                     if is_ore(block):
@@ -400,10 +407,8 @@ class TunnelMiner:
         protected_floors = self._protected_floors(here)
         if any(cell in protected_floors for cell in move.dig):
             raise MineAbort("planned dig would remove a recorded tunnel floor")
-        if move.dig:
-            self.equip()
         for cell in move.dig:
-            self.dig(cell)
+            self.dig(cell, origin=here)
         self.step(move.to)
         self.own.update(move.required)
         self._protected_floor_cells.add((move.to[0], move.to[1] - 1, move.to[2]))
@@ -592,6 +597,7 @@ class TunnelMiner:
                 self.trail = [tuple(cell) for cell in spine[: broken.index + 1]]
                 self._note_progress()
 
+    @tunnel_work.supervised
     def retreat(self) -> bool:
         """Retrace our own trail to the entrance; True when the bot got there."""
         path = list(reversed(loop_erase(self.trail)))
@@ -599,8 +605,8 @@ class TunnelMiner:
             here = self.cell()
             forward = list(reversed(path))
             if here not in forward:
-                self.stats.retreat_reason = "off the recorded tunnel"
-                return False
+                from .tunnel_return import rejoin
+                here = rejoin(self, here, forward)
             index = forward.index(here)
             route = list(reversed(forward[: index + 1]))
             if len(route) > 1:
@@ -659,16 +665,15 @@ class TunnelMiner:
                 continue
             iron = view.voxels.get(ore) in IRON_ORES
             before = raw_now()
-            if iron:
-                self.equip()
-            else:
-                try:
-                    self.equip(IRON_TIER_PICKAXES)
-                except MineAbort as exc:
-                    self.skip.add(ore)
-                    print(f"TUNNEL MINER: left {ore} ({exc.reason}; it needs an iron-tier pickaxe)")
-                    continue
-            self.dig(ore)
+            if not iron:
+                with tunnel_work.dig_controls(self, here):
+                    try:
+                        self.equip(IRON_TIER_PICKAXES)
+                    except MineAbort as exc:
+                        self.skip.add(ore)
+                        print(f"TUNNEL MINER: left {ore} ({exc.reason}; it needs an iron-tier pickaxe)")
+                        continue
+            self.dig(ore, origin=here)
             time.sleep(1.2)  # the drop pops out and is picked up from the next cell
             self.skip.add(ore)
             if not iron:
@@ -710,6 +715,7 @@ class TunnelMiner:
             for cell in set(self.trail) | {here}
         }
 
+    @tunnel_work.supervised
     def mine(self, raw_goal: int, raw_now: Callable[[], int]) -> str:
         """Dig toward the requested ore until the goal, the clock or a safety limit."""
         misses = 0
