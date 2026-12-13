@@ -956,3 +956,42 @@ def test_supply_chest_banking_respects_player_allocation(bot, monkeypatch):
     bot.ingots, bot.used_slots = 50, 29
     assert iron_stockpile._bank(bot, state()) == iron_stockpile._make_room(bot, state()) == 0
     assert not bot.deposits
+
+
+
+@pytest.fixture(autouse=True)
+def no_incidental_ores(monkeypatch):
+    """Trips here are about iron and gold; incidental ore is opted into per test."""
+    from baritone_client.common import incidental_ores
+
+    monkeypatch.setattr(incidental_ores, "wanted_ores", lambda _c, _s, iron_tier: frozenset())
+
+
+@pytest.mark.parametrize("pickaxe", ["minecraft:iron_pickaxe", "minecraft:stone_pickaxe"])
+def test_a_trip_digs_wanted_ore_it_passes_and_says_so(bot, monkeypatch, pickaxe):
+    """Live A1 2026-12-13: no lapis anywhere, so no enchanting-table roll was possible."""
+    from baritone_client.common import incidental_ores, piglin_ward
+
+    bot.pick_id = pickaxe
+    spine = [[16 + n, 70, 0] for n in range(3)]
+    st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine}})
+    seen, asked = [], []
+    lapis = incidental_ores.WANTS["lapis"].ores
+
+    def mine(miner, _goal, _count):
+        seen.append(miner.ores)
+        if lapis <= miner.ores:
+            miner.stats.ores_dug["minecraft:lapis_ore"] = 3
+        bot.raw_iron += 2
+        return "quota"
+
+    monkeypatch.setattr(tm.TunnelMiner, "descend", lambda _miner, _spine: None)
+    monkeypatch.setattr(tm.TunnelMiner, "mine", mine)
+    monkeypatch.setattr(tm.TunnelMiner, "retreat", lambda _miner: True)
+    monkeypatch.setattr(piglin_ward, "gold_wanted", lambda _c, _s: False)
+    monkeypatch.setattr(incidental_ores, "wanted_ores",
+                        lambda _c, _s, iron_tier: asked.append(iron_tier) or lapis)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, st, now=1000)
+    assert ok and lapis <= seen[0] and "dug 3 lapis ore" in detail
+    assert asked == [pickaxe == "minecraft:iron_pickaxe"], "diamond/emerald only with an iron-tier pickaxe"
+    assert not piglin_ward.GOLD_ORES & seen[0]

@@ -732,6 +732,9 @@ def observe_open_container(
     slots = complete_screen(screen)["slots"]
     container_slots = len(slots) - 36
     owned_slots = [item for item in slots if item["slot"] < container_slots]
+    from .enchant_log import report_enchanted
+
+    report_enchanted(client, position, owned_slots)
     return catalog_for(client, state).observe_inventory(
         position,
         owned_slots,
