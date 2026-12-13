@@ -247,3 +247,12 @@ def test_malformed_or_nonfresh_observations_fail_closed(monkeypatch, update):
 
     assert combat.defend_or_flee(client) is True
     assert client._last_defense_intervention == "airborne_threat_recheck"
+
+
+def test_death_during_landing_recheck_propagates(monkeypatch):
+    landed = cave_villager(2, True)
+    landed["player"].update(is_dead=True, health=0)
+    client = prepare(monkeypatch, cave_villager(), [landed])
+    with pytest.raises(combat.PlayerDeathDetected):
+        combat.defend_or_flee(client)
+    assert client._test_events == []

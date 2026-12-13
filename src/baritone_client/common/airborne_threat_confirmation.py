@@ -154,7 +154,10 @@ def check_villager_descent(client, decision, snapshot, assessments):
                     or not tick < fresh["tick"] <= snapshot["tick"] + 10):
                 return decision
             tick = fresh["tick"]
+            from .combat import ensure_alive
+
             player = fresh["player"]
+            ensure_alive(client, player)
             matches = [e for e in fresh["entities"] if e["id"] == mob["id"]]
             if (len(matches) != 1 or not _hidden_villager(fresh, matches[0])
                     or player["entity_id"] != snapshot["player"]["entity_id"]
