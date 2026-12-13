@@ -10,15 +10,20 @@ from .warehouse_planner import _active_warehouse, _metadata, _position, warehous
 _DIM = "minecraft:overworld"
 
 
-def _confirmed_sites(catalog, warehouse, owner):
+def _confirmed_pairs(catalog, warehouse, owner):
     for slot in catalog.list_slot_reservations(warehouse["warehouse_id"]):
         meta = slot["metadata"]
         pair = slot["paired_coordinates"]
         if (slot["state"] == "blocked" and meta.get("placement_owner") == owner
                 and meta.get("blocked_reason") == "placed pair did not open as 54 slots"
                 and meta.get("confirmed_coordinates") == sorted(map(list, pair))):
-            for pos in pair:
-                yield pos, slot["updated_at"]
+            yield pair, slot["updated_at"]
+
+
+def _confirmed_sites(catalog, warehouse, owner):
+    for pair, updated in _confirmed_pairs(catalog, warehouse, owner):
+        for pos in pair:
+            yield pos, updated
 
 
 def recovery_job(catalog, state, home):
@@ -137,3 +142,39 @@ def storage_failure(exc):
         }:
             return detail
     return f"{type(exc).__name__}: {detail}"
+
+
+def separate_overflow(client, catalog, state, pos):
+    """Allow gear in the other confirmed single only while both remain separate."""
+    from .storage_organizer import _container_category, _managed_rows
+    from .warehouse_planner import _player_sites
+
+    owner = getattr(state, "checkpoint_dir", None)
+    if not owner:
+        return False
+    rows = [r for r in catalog.list_containers() if r["dimension"] in (_DIM, "overworld")]
+    if any(cell == pos for _, cell in _player_sites(rows)):
+        return False
+    managed = {_position(r): r for r in _managed_rows(catalog) if r["dimension"] == _DIM}
+    target = managed.get(pos)
+    if (not target or _container_category(target) or target.get("status") in ("missing", "legacy_empty")
+            or target.get("purpose") not in {"general_storage", "checkpointed_storage"}):
+        return False
+    for warehouse in catalog.list_warehouses():
+        if warehouse["dimension"] != _DIM or not _active_warehouse(warehouse):
+            continue
+        for pair, _ in _confirmed_pairs(catalog, warehouse, str(owner)):
+            if len(pair) != 2 or pos not in pair:
+                continue
+            neighbor = pair[1] if pair[0] == pos else pair[0]
+            row = managed.get(neighbor)
+            if (not row or neighbor[1] != pos[1] or not _container_category(row)
+                    or sum(abs(a - b) for a, b in zip(pos, neighbor)) != 1):
+                continue
+            if (all(r.get("container_type") == "minecraft:chest" and r.get("capacity_slots") == 27
+                    and not _metadata(r).get("paired_coordinates") for r in (target, row))
+                    and observed_dimension(client) == _DIM
+                    and _block(client, neighbor)[:2] == ("minecraft:chest", "single")
+                    and _block(client, pos)[:2] == ("minecraft:chest", "single")):
+                return True
+    return False

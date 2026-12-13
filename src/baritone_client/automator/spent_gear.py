@@ -262,13 +262,15 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         return 0  # nothing spent, or no evidence: never open a chest for it
     position = tuple(int(axis) for axis in chest)
     try:
-        reserved = reserved_home_cells(catalog_for(client, state), {item for item, _ in spent})
+        from ..common.warehouse_recovery import separate_overflow
+        catalog = catalog_for(client, state)
+        reserved = reserved_home_cells(catalog, {item for item, _ in spent})
+        if position in reserved and not separate_overflow(client, catalog, state, position):
+            return 0
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:
         print(f"IRON PREPARATION: gear storage assignment unavailable ({exc})")
-        return 0
-    if position in reserved:
         return 0
     moved = 0
     opened = open_verified_container(client, position, attempts=1, allow_recovery_access=False)
@@ -283,6 +285,15 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         if type(sync_id) is not int or sync_id <= 0:
             return 0
         chest_slots = len(data["slots"]) - 36
+        if position in reserved:
+            try:
+                if chest_slots != 27 or not separate_overflow(client, catalog, state, position):
+                    return 0
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
+            except Exception as exc:
+                print(f"IRON PREPARATION: gear chest separation unverified ({exc})")
+                return 0
         player = [s for s in data["slots"] if s["slot"] >= chest_slots]
         # Judge wear from the open screen itself: these are the stacks clicked.
         # A chest screen shows no armour slots, so the worn set comes from the
