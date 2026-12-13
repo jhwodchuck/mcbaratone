@@ -58,6 +58,8 @@ def test_unload_only_credits_more_verified_slots(monkeypatch, after, progress):
     assert ok == progress and (remaining < before) == progress
     signals = _signals(inventory={"minecraft:carrot": 42}, free_pack_slots=2)
     assert pack_upkeep.select_pack_opportunity(client, state, signals, True, now=101) is None
+    retry = pack_upkeep.select_pack_opportunity(client, state, signals, True, now=161)
+    assert (retry is not None) == progress
 
 
 @pytest.mark.parametrize("change", [dict(food=8), dict(observed=False), dict(nearby_hostiles=1)])
@@ -77,3 +79,25 @@ def test_keep_largest_wood_and_replanting_stacks_while_banking_odd_stacks():
     assert {"minecraft:lead", "minecraft:birch_sapling", "minecraft:spruce_planks"} <= items
     assert not items.intersection({"minecraft:oak_planks", "minecraft:oak_sapling",
                                    "minecraft:torch", "minecraft:iron_ingot", "minecraft:carrot"})
+
+
+@pytest.mark.parametrize("planks", [3, 4])
+def test_pressure_banks_incidental_loot_and_only_surplus_food(monkeypatch, planks):
+    raw = pack(2)
+    for slot, (name, count) in enumerate([
+        ("oak_planks", planks), ("oak_log", 2), ("carrot", 64), ("carrot", 30),
+        ("red_mushroom", 1), ("leather", 2), ("bread", 16),
+    ], start=2):
+        raw["inventory"][slot].update(id="minecraft:" + name, count=count)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: raw))
+    monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *_a, **_kw: HOME)
+
+    def bank(_client, _state, _anchor, required, items, retains):
+        assert {"minecraft:red_mushroom", "minecraft:leather", "minecraft:carrot"} <= items
+        assert ("minecraft:oak_log" in items) == (planks >= 4)
+        assert not {"minecraft:oak_planks", "minecraft:bread", "minecraft:iron_ingot"} & items
+        assert retains["minecraft:carrot"] == retains["minecraft:cobblestone"] == 64
+        raw.update(pack(required))
+
+    monkeypatch.setattr(mining_storage, "bank_home_excess", bank)
+    assert pack_upkeep.make_pack_space(client, _state())[0]

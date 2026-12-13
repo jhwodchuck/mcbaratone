@@ -75,7 +75,7 @@ JOB_COOLDOWNS = {
     OpportunityKind.HOUSE_UPKEEP: 600.0,
     OpportunityKind.GEAR_RECYCLING: 300.0,
     OpportunityKind.BASE_WALL: 300.0,
-    OpportunityKind.PACK_UPKEEP: 300.0,
+    OpportunityKind.PACK_UPKEEP: 60.0,
     OpportunityKind.BOW_KIT: 600.0,
 }
 
