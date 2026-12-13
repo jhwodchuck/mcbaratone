@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from baritone_client.common import husbandry
 
 
@@ -82,56 +84,131 @@ def test_feed_animal_fails_without_food(monkeypatch):
     assert husbandry.feed_animal(client, _cow(1), "minecraft:wheat") is False
 
 
-def test_breed_pair_requires_two_adults(monkeypatch):
-    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
-    monkeypatch.setattr(husbandry, "count_item", lambda _c, _i: 8)
-    # Only one adult present.
-    monkeypatch.setattr(
-        husbandry, "get_nearby_entities", lambda *_a, **_k: [_cow(1)]
-    )
-    assert husbandry.breed_pair(client, "cow") is False
+class Pasture:
+    """Animals on a field; feeding works only within reach, as on a real server."""
+
+    def __init__(self, animals, player=(0.0, 72.0, 0.0), food=8, calf=True, refuse=(), stuck=False, calf_after=0.0):
+        self.stuck = stuck
+        self.calf_after = calf_after
+        self.clock = {"t": 0.0}
+        self.calf_at = None
+        self.animals = {a["id"]: dict(a) for a in animals}
+        self.player = player
+        self.food = food
+        self.calf = calf
+        self.refuse = set(refuse)
+        self.fed = []
+        self.walks = []
+        self.feed_reach = []
+
+    def entities(self, *_a, **_k):
+        if self.calf_at is not None and self.clock["t"] >= self.calf_at:
+            self.animals[99] = _cow(99, baby=True)
+        out = []
+        for animal in self.animals.values():
+            pos = animal["position"]
+            here = dict(animal)
+            here["distance"] = husbandry._distance(self.player, (pos["x"], pos["y"], pos["z"]))
+            out.append(here)
+        return out
+
+    def goto(self, _client, x, y, z, **_k):
+        self.walks.append((x, y, z))
+        if not self.stuck:
+            self.player = (x + 1.0, y, z)
+        return not self.stuck
+
+    def feed(self, _client, animal, food, max_distance=6.0):
+        self.feed_reach.append(max_distance)
+        pos = animal["position"]
+        if husbandry._distance(self.player, (pos["x"], pos["y"], pos["z"])) > 3.0 or animal["id"] in self.refuse:
+            return False
+        self.fed.append(animal["id"])
+        self.food -= 1
+        if self.calf and len(self.fed) == 2:
+            self.calf_at = self.clock["t"] + self.calf_after  # the parents walk together first
+        return True
 
 
-def test_breed_pair_confirms_via_herd_growth(monkeypatch):
-    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
-    monkeypatch.setattr(husbandry, "count_item", lambda _c, _i: 8)
-    monkeypatch.setattr(husbandry, "select_item", lambda *_a, **_k: True)
-    monkeypatch.setattr(husbandry, "feed_animal", lambda *_a, **_k: True)
+def _pasture(monkeypatch, *animals, **kwargs):
+    field = Pasture(animals, **kwargs)
+    monkeypatch.setattr(husbandry, "get_nearby_entities", field.entities)
+    monkeypatch.setattr(husbandry, "goto", field.goto)
+    monkeypatch.setattr(husbandry, "feed_animal", field.feed)
+    monkeypatch.setattr(husbandry, "count_item", lambda _c, _i: field.food)
     monkeypatch.setattr(husbandry.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(husbandry.time, "monotonic", lambda: 0.0)
+    clock = field.clock
 
-    # Two adults before; a calf appears after breeding (herd 2 -> 3).
-    herd = {"n": 2}
-    seq = iter([
-        [_cow(1), _cow(2)],           # adults check
-        [_cow(1), _cow(2)],           # herd_before count
-        [_cow(1), _cow(2), _cow(3, baby=True)],  # after: grew
-    ])
-    def entities(*_a, **_k):
-        try:
-            return next(seq)
-        except StopIteration:
-            return [_cow(1), _cow(2), _cow(3, baby=True)]
-    monkeypatch.setattr(husbandry, "get_nearby_entities", entities)
-
-    assert husbandry.breed_pair(client, "cow") is True
-
-
-def test_breed_pair_fails_when_herd_does_not_grow(monkeypatch):
-    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
-    monkeypatch.setattr(husbandry, "count_item", lambda _c, _i: 8)
-    monkeypatch.setattr(husbandry, "feed_animal", lambda *_a, **_k: True)
-    monkeypatch.setattr(husbandry.time, "sleep", lambda _s: None)
-    t = {"v": 0.0}
     def monotonic():
-        t["v"] += 1.0
-        return t["v"]
+        clock["t"] += 0.5
+        return clock["t"]
+
     monkeypatch.setattr(husbandry.time, "monotonic", monotonic)
-    # Herd stays at 2 the whole time (no calf).
-    monkeypatch.setattr(
-        husbandry, "get_nearby_entities", lambda *_a, **_k: [_cow(1), _cow(2)]
-    )
-    assert husbandry.breed_pair(client, "cow") is False
+    return field
+
+
+CLIENT = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
+
+
+def test_breeding_walks_to_each_parent_and_feeds_within_reach(monkeypatch):
+    """Live A1 2026-09-27..11-26: fed from up to 16 m away; no calf in 12+ tries."""
+    field = _pasture(monkeypatch, _cow(1, x=10, y=72, z=0), _cow(2, x=16, y=72, z=1))
+    assert husbandry.breed_nearby(CLIENT, "cow", radius=16) == (True, "a cow calf was born")
+    assert field.walks == [(10, 72, 0), (16, 72, 1)]
+    assert field.fed == [1, 2] and set(field.feed_reach) == {husbandry.FEED_REACH}
+
+
+def test_breeding_waits_for_parents_to_walk_together(monkeypatch):
+    """A 4 s wait gave up before wild parents met; love mode lasts 30 s."""
+    _pasture(monkeypatch, _cow(1, x=1, y=72, z=0), _cow(2, x=1, y=72, z=1), calf_after=12.0)
+    assert husbandry.breed_nearby(CLIENT, "cow") == (True, "a cow calf was born")
+
+
+def test_a_parent_already_in_reach_is_fed_without_walking(monkeypatch):
+    field = _pasture(monkeypatch, _cow(1, x=1, y=72, z=0), _cow(2, x=1, y=72, z=3), player=(0.0, 72.0, 0.0))
+    assert husbandry.breed_nearby(CLIENT, "cow")[0]
+    assert field.walks == [(1, 72, 3)], "only the second, 3.2 m away, needed a step"
+
+
+def test_breeding_picks_the_two_closest_adults_and_skips_babies(monkeypatch):
+    field = _pasture(monkeypatch, _cow(1, x=-30, y=72, z=0), _cow(2, x=6, y=72, z=0),
+                     _cow(3, x=8, y=72, z=0), _cow(4, x=7, y=72, z=0, baby=True))
+    assert husbandry.breed_nearby(CLIENT, "cow", radius=32)[0]
+    assert field.fed == [2, 3]
+
+
+@pytest.mark.parametrize("animals, kwargs, reason", [
+    ([_cow(1)], {}, "only 1 adult cow within 8 m"),
+    ([_cow(1), _cow(2, x=-300)], {}, "the closest two adult cow are 20 m apart"),
+    ([_cow(1), _cow(2)], {"food": 1}, "carrying 1 wheat, need 2"),
+    ([_cow(1), _cow(2, x=-321)], {"refuse": {1}}, "could not feed cow 1 of 2: the food was not taken"),
+    ([_cow(1, x=-310), _cow(2, x=-309)], {"stuck": True}, "could not feed cow 1 of 2: could not get within reach"),
+    ([_cow(1), _cow(2, x=-321)], {"calf": False}, "both cow were fed but no calf appeared within 30 s"),
+])
+def test_a_failed_breeding_says_why(monkeypatch, animals, kwargs, reason):
+    _pasture(monkeypatch, *animals, player=(-320.0, 72.0, -202.0), **kwargs)
+    bred, why = husbandry.breed_nearby(CLIENT, "cow", radius=8 if len(animals) == 1 else 32)
+    assert not bred and why.startswith(reason)
+
+
+def test_a_parent_that_wanders_off_is_reported(monkeypatch):
+    field = _pasture(monkeypatch, _cow(1, x=4, y=72, z=0), _cow(2, x=6, y=72, z=0))
+    original = field.goto
+
+    def goto(client, x, y, z, **k):
+        field.animals.pop(1, None)  # it walked out of range while we approached
+        return original(client, x, y, z, **k)
+
+    monkeypatch.setattr(husbandry, "goto", goto)
+    assert husbandry.breed_nearby(CLIENT, "cow", radius=16) == (
+        False, "could not feed cow 1 of 2: it wandered out of range")
+
+
+def test_breed_pair_keeps_its_boolean_contract(monkeypatch):
+    _pasture(monkeypatch, _cow(1, x=1, y=72, z=0), _cow(2, x=2, y=72, z=0))
+    assert husbandry.breed_pair(CLIENT, "cow") is True
+    _pasture(monkeypatch, _cow(1))
+    assert husbandry.breed_pair(CLIENT, "cow") is False
 
 
 def test_breed_herd_travels_to_location_then_breeds(monkeypatch):
