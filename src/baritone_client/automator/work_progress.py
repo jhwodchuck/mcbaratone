@@ -77,6 +77,7 @@ _PRODUCTIVE_OPPORTUNITIES = {
     "base_wall",
     "gear_recycling",
     "pack_upkeep",
+    "bow_kit",
     "gold_trip",
     "mining_prep",
     "iron_refill",
