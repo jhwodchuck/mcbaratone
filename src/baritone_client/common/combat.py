@@ -1367,11 +1367,15 @@ def _choose_supervised_defense(
     health: float,
     armor_count: int,
     runtime: DefenseRuntime,
+    snapshot=None,
 ):
-    """Choose defense with the narrow shielded-blaze live override."""
-    has_weapon = False
-    shielded_blaze = False
+    """Check mining alerts before changing equipment for a fight."""
+    has_weapon = shielded_blaze = False
     if assessments:
+        from .mining_defense import mining_alert
+        alert = mining_alert(client, assessments, snapshot, health, armor_count)
+        if alert is not None:
+            return alert, False
         primary = assessments[0]
         urgent_count = sum(item.distance <= 10.0 for item in assessments)
         urgent = [item for item in assessments if item.distance <= 10.0]
@@ -1476,10 +1480,8 @@ def defend_or_flee(
         else len(get_equipped_armor(client)) if assessments else 0
     )
     decision, shielded_blaze = _choose_supervised_defense(
-        client, assessments,
-        health=health,
-        armor_count=armor_count,
-        runtime=runtime,
+        client, assessments, health=health, armor_count=armor_count,
+        runtime=runtime, snapshot=snapshot,
     )
     from .sheltered_alert import hold_sheltered_alert
     from .buried_creeper import check_buried_creeper
@@ -1490,9 +1492,7 @@ def defend_or_flee(
     runtime.transition(decision.mode, decision.reason)
     combat_telemetry.record_defense_decision(client, decision, state, threats)
 
-    if decision.mode == DefenseMode.CLEAR:
-        return False
-    if decision.mode == DefenseMode.ALERT:
+    if decision.mode in (DefenseMode.CLEAR, DefenseMode.ALERT):
         return False
     if decision.mode == DefenseMode.RECOVER:
         return _handle_defense_recovery(

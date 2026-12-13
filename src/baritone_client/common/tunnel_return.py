@@ -1,0 +1,88 @@
+"""Find a short, level, supported walk back to a displaced miner's saved route."""
+
+import time
+
+from .combat_action import exclusive_combat_action
+from .tunnel_travel_defense import _supported_open_cell
+from ..observability import emit_diagnostic
+
+
+def rejoin(miner, here, forward):
+    from .tunnel_miner import MineAbort
+
+    candidates = [p for p in forward if p[1] == here[1] and
+                  abs(p[0] - here[0]) + abs(p[2] - here[2]) <= 5]
+    deadline = time.monotonic() + 45
+    if candidates:
+        miner.check(returning=True)
+        with exclusive_combat_action(miner.client, blocking=False) as owned:
+            if not owned:
+                raise MineAbort("tunnel rejoin controls busy")
+            live = miner.state()
+        if (live["cell"] != here or live.get("is_on_ground") is not True
+                    or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
+            raise MineAbort("tunnel rejoin not settled")
+        route = _walk(miner, here, candidates, deadline)
+        if route:
+            emit_diagnostic("tunnel_rejoin", position=here, target=route[-1], steps=len(route))
+            miner._hop(route, timeout=8, returning=True, return_deadline=deadline)
+            if miner.cell() == route[-1]:
+                return route[-1]
+    raise MineAbort("off the recorded tunnel")
+
+
+def _walk(miner, here, targets, deadline):
+    """Search at most five steps without digging or leaving the current level."""
+    def distance(cell):
+        return min(abs(cell[0] - p[0]) + abs(cell[2] - p[2]) for p in targets)
+
+    queue = [(here, [])]
+    seen = {here}
+    while queue:
+        (x, y, z), path = queue.pop(0)
+        for cell in sorted(((x+1, y, z), (x-1, y, z), (x, y, z+1), (x, y, z-1)), key=distance):
+            if cell in seen or len(path) + 1 + distance(cell) > 5:
+                continue
+            if len(seen) > 24 or time.monotonic() >= deadline:
+                return []
+            seen.add(cell)
+            if not _supported_open_cell(cell, miner.block):
+                continue
+            if cell in targets:
+                return path + [cell]
+            queue.append((cell, path + [cell]))
+    return []
+
+
+def resume_return(client, state):
+    """Before starting surface jobs, retry an interrupted return near its deep route."""
+    from .tunnel_miner import TunnelMiner, MineAbort
+    from .combat import ensure_alive
+    from .tunnel_travel_defense import _valid_step
+
+    rec = (getattr(state, "custom_data", None) or {}).get("iron_stockpile")
+    if not isinstance(rec, dict) or rec.get("return_pending") is not True:
+        return None
+    spine = [tuple(p) for p in rec["spine"]]
+    if len(spine) < 2 or not all(_valid_step(a, b) for a, b in zip(spine, spine[1:])):
+        return "tunnel return route invalid"
+    miner = TunnelMiner(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
+    try:
+        live = miner.state()
+    except MineAbort:
+        return "tunnel return position unavailable"
+    ensure_alive(client, live)
+    here = live["cell"]
+    if (live.get("dimension") != "minecraft:overworld" or here[1] >= spine[0][1]
+            or not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine)):
+        rec.pop("return_pending")
+        return None
+    if miner.retreat():
+        rec.pop("return_pending")
+        return "tunnel return verified before local work"
+    # A permanently broken route must not trap the scheduler in endless retries.
+    rec["return_attempts"] = rec.get("return_attempts", 0) + 1
+    if rec["return_attempts"] >= 2:
+        rec.pop("return_pending")
+        return "tunnel return exhausted: " + miner.stats.retreat_reason
+    return "tunnel return pending: " + miner.stats.retreat_reason
