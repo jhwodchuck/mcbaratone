@@ -33,6 +33,8 @@ public class CommandHandlerFactory {
         // Inventory commands
         registerHandler("get_inventory", GetInventoryCommandHandler.class);
         registerHandler("inventory_click", InventoryClickCommandHandler.class);
+        registerHandler("workstation_action", WorkstationActionCommandHandler.class);
+        registerHandler("edit_sign", EditSignCommandHandler.class);
         registerHandler("select_enchantment", SelectEnchantmentCommandHandler.class);
         registerHandler("select_trade", SelectTradeCommandHandler.class);
 

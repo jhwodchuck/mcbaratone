@@ -1,5 +1,6 @@
 """Villager infrastructure built from registered bridge primitives."""
 
+import math
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -7,6 +8,7 @@ from .base import place_bed
 from .combat import entity_position, get_nearby_entities
 from .inventory import count_item, craft, select_item
 from .navigation import goto
+from .utility_blocks import response_data
 
 
 BED_BLOCKS = tuple(
@@ -26,6 +28,31 @@ _SEARCH_HEADINGS = (
     (1, 0), (0, 1), (-1, 0), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1),
 )
 
+# The 13 vanilla employable professions. Keep this mapping in step with the
+# bridge's block registry. Cauldrons are the leatherworker job site.
+VILLAGER_WORKSTATIONS = {
+    "armorer": "minecraft:blast_furnace",
+    "butcher": "minecraft:smoker",
+    "cartographer": "minecraft:cartography_table",
+    "cleric": "minecraft:brewing_stand",
+    "farmer": "minecraft:composter",
+    "fisherman": "minecraft:barrel",
+    "fletcher": "minecraft:fletching_table",
+    "leatherworker": "minecraft:cauldron",
+    "librarian": "minecraft:lectern",
+    "mason": "minecraft:stonecutter",
+    "shepherd": "minecraft:loom",
+    "toolsmith": "minecraft:smithing_table",
+    "weaponsmith": "minecraft:grindstone",
+}
+VILLAGER_WORKSTATION_BLOCKS = dict(VILLAGER_WORKSTATIONS)
+VILLAGER_WORKSTATION_BLOCKS["leatherworker"] = (
+    "minecraft:cauldron",
+    "minecraft:water_cauldron",
+    "minecraft:lava_cauldron",
+    "minecraft:powder_snow_cauldron",
+)
+
 
 def _villagers(client, radius: int = 32) -> List[Dict[str, Any]]:
     return [
@@ -40,7 +67,7 @@ def _find_blocks(client, block_ids, radius: int = 32) -> List[Dict[str, Any]]:
         "find_blocks",
         {"blocks": list(block_ids), "radius": min(128, max(1, int(radius))), "limit": 256},
     )
-    found = response.get("found") if isinstance(response, dict) else None
+    found = (response_data(response) or {}).get("found")
     return [value for value in found or [] if isinstance(value, dict)]
 
 
@@ -280,18 +307,192 @@ def locate_village(
     return None
 
 
-def find_villager_workstation(
-    client, profession: str = "librarian"
-) -> Optional[Tuple[int, int, int]]:
+def find_villager_workstation(client, profession: str = "librarian") -> Optional[Tuple[int, int, int]]:
     """Find the nearest registered workstation block for a known profession."""
-    workstation = {"librarian": "minecraft:lectern"}.get(profession)
-    if workstation is None:
+    profession = str(profession).strip().lower().removeprefix("minecraft:")
+    workstations = VILLAGER_WORKSTATION_BLOCKS.get(profession)
+    if workstations is None:
         return None
-    found = _find_blocks(client, [workstation], radius=32)
+    if isinstance(workstations, str):
+        workstations = (workstations,)
+    found = _find_blocks(client, workstations, radius=32)
     if not found:
         return None
-    nearest = min(found, key=lambda block: float(block.get("distance", 999999)))
-    return (int(nearest["x"]), int(nearest["y"]), int(nearest["z"]))
+    candidates = []
+    for block in found:
+        try:
+            if block.get("block") not in workstations:
+                continue
+            distance = float(block["distance"])
+            coords = (int(block["x"]), int(block["y"]), int(block["z"]))
+            if (
+                math.isfinite(distance)
+                and distance >= 0
+                and all(
+                    not isinstance(block[k], bool) and float(block[k]).is_integer()
+                    for k in ("x", "y", "z")
+                )
+            ):
+                candidates.append((distance, coords))
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+    return min(candidates, key=lambda row: row[0])[1] if candidates else None
+
+
+def establish_villager_profession(
+    client,
+    villager_uuid: str,
+    profession: str,
+    x: int,
+    y: int,
+    z: int,
+    *,
+    timeout: float = 30.0,
+    poll_interval: float = 1.0,
+) -> Optional[Dict[str, Any]]:
+    """Place a job site and verify the uniquely identified villager's job.
+
+    This records observed profession and workstation proximity only. The
+    bridge does not expose server-side POI ownership, so ownership is never
+    claimed. Existing blocks are preserved and placement cannot break blocks.
+    """
+    profession = str(profession).strip().lower().removeprefix("minecraft:")
+    workstation = VILLAGER_WORKSTATIONS.get(profession)
+    if not workstation or not isinstance(villager_uuid, str) or not villager_uuid:
+        return None
+    try:
+        coords = (int(x), int(y), int(z))
+        timeout, poll_interval = float(timeout), float(poll_interval)
+        if (
+            any(isinstance(v, bool) or int(v) != v for v in (x, y, z))
+            or not math.isfinite(timeout)
+            or not 0 <= timeout <= 120
+            or not math.isfinite(poll_interval)
+            or not 0 < poll_interval <= 5
+        ):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    try:
+        before = _villagers(client, radius=32)
+        matches = [v for v in before if str(v.get("uuid", "")) == villager_uuid]
+    except Exception:
+        return None
+    if (
+        len(matches) != 1
+        or not matches[0].get("uuid")
+        or not isinstance(matches[0].get("is_baby"), bool)
+        or matches[0]["is_baby"]
+        or not isinstance(matches[0].get("profession"), str)
+        or str(matches[0].get("profession", "")).strip().lower().removeprefix("minecraft:")
+        not in {"none", "unemployed"}
+    ):
+        return None
+    # Refuse ambiguous claims when another unassigned adult can reach this POI.
+    for entity in before:
+        if entity is matches[0]:
+            continue
+        if not entity.get("uuid") or not isinstance(entity.get("is_baby"), bool):
+            return None
+        if entity["is_baby"]:
+            continue
+        if not isinstance(entity.get("profession"), str):
+            return None
+        if str(entity.get("profession", "")).strip().lower().removeprefix("minecraft:") not in {
+            "none",
+            "unemployed",
+        }:
+            continue
+        pos = entity.get("position")
+        try:
+            entity_pos = tuple(float(pos[k]) for k in ("x", "y", "z"))
+            if not all(math.isfinite(v) for v in entity_pos):
+                return None
+            if math.dist(entity_pos, coords) <= 8:
+                return None
+        except (TypeError, KeyError, ValueError):
+            return None
+    pos = matches[0].get("position")
+    try:
+        entity_pos = tuple(float(pos[k]) for k in ("x", "y", "z")) if isinstance(pos, dict) else ()
+        if (
+            len(entity_pos) != 3
+            or not all(math.isfinite(v) for v in entity_pos)
+            or math.dist(entity_pos, coords) > 8
+        ):
+            return None
+    except (TypeError, KeyError, ValueError):
+        return None
+    try:
+        # Preserve any occupied site; do not retry a possibly accepted placement.
+        site = dict(zip(("x", "y", "z"), coords))
+        existing = response_data(client.transport.dispatch("get_block", site))
+        if (
+            not isinstance(existing, dict)
+            or existing.get("loaded") is not True
+            or existing.get("id") != "minecraft:air"
+        ):
+            return None
+        state = response_data(client.transport.dispatch("get_state", {}))
+        player_pos = state.get("position") if isinstance(state, dict) else None
+        if not isinstance(player_pos, dict):
+            return None
+        player_coords = tuple(float(player_pos[k]) for k in ("x", "y", "z"))
+        if not all(math.isfinite(v) for v in player_coords) or math.dist(player_coords, coords) > 4.5:
+            return None
+        placed = client.transport.dispatch(
+            "place_block", {"x": coords[0], "y": coords[1], "z": coords[2], "block": workstation}
+        )
+        if (
+            not isinstance(placed, dict)
+            or placed.get("placed") is not True
+            or placed.get("postcondition_verified") is not True
+            or placed.get("success") is False
+            or placed.get("status") == "error"
+            or placed.get("error")
+            or placed.get("errors")
+        ):
+            return None
+        block = response_data(client.transport.dispatch("get_block", site))
+        verified = isinstance(block, dict) and block.get("loaded") is True and block.get("id") == workstation
+    except Exception:
+        return None
+    if not verified:
+        return None
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            current = [
+                v for v in _villagers(client, radius=32) if str(v.get("uuid", "")) == villager_uuid
+            ]
+        except Exception:
+            current = []
+        if len(current) > 1:
+            return None
+        if (
+            current
+            and current[0].get("uuid") == villager_uuid
+            and isinstance(current[0].get("is_baby"), bool)
+            and not current[0]["is_baby"]
+            and str(current[0].get("profession", "")).lower().removeprefix("minecraft:") == profession
+        ):
+            try:
+                pos = tuple(float(current[0]["position"][axis]) for axis in ("x", "y", "z"))
+                if not math.isfinite(math.dist(pos, coords)) or math.dist(pos, coords) > 8:
+                    return None
+            except (KeyError, TypeError, ValueError):
+                return None
+            return {
+                "villager_uuid": villager_uuid,
+                "profession": profession,
+                "workstation": workstation,
+                "workstation_position": list(coords),
+                "profession_observed": True,
+                "poi_ownership_verified": False,
+            }
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(poll_interval)
 
 
 __all__ = [
@@ -299,6 +500,7 @@ __all__ = [
     "build_villager_breeder",
     "capture_villager",
     "find_villager_workstation",
+    "establish_villager_profession",
     "locate_village",
     "lock_librarian",
     "start_villager_multiplication",

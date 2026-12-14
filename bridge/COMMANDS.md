@@ -85,6 +85,8 @@ for brewing, enchanting, crafting, and validation examples.
 | `get_inventory` | Read 36 main slots, armor, offhand, selected_slot, snapshot_valid and observed_tick. |
 | `get_screen` | Read active menu, cursor, slots, merchant offers and workstation evidence. |
 | `inventory_click` | Click a menu slot with type, button and sync_id. Supply workstation_token at supported stations. |
+| `workstation_action` | Choose a menu action with sync_id and workstation_token. Read back before continuing. See [utility blocks](UTILITY_BLOCKS.md). |
+| `edit_sign` | Submit four lines in the matching open sign editor using x,y,z, front, expected_lines and lines. Wait for observed text. |
 | `select_enchantment` | Spend on one observed offer using index, sync_id and workstation_token. |
 | `select_trade` | Choose merchant index. Specify count for purchases and inspect the resulting trade evidence. |
 | `close_screen` | Close the current interface. Check cursor and inputs first. |
