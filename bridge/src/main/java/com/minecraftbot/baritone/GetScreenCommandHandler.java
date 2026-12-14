@@ -46,6 +46,10 @@ public class GetScreenCommandHandler extends AsyncCommandHandler {
                 data.add("slots", slots);
                 data.addProperty("total_slots", handler.slots.size());
 
+                data.addProperty("state_id", handler.getStateId());
+                data.add("cursor", ContainerEvidence.item(handler.getCarried()));
+                WorkstationEvidence.add(data, handler, client.player);
+
                 if (handler instanceof MerchantMenu merchantMenu) {
                     MerchantOffers offers = merchantMenu.getOffers();
                     JsonArray merchantOffers = new JsonArray();

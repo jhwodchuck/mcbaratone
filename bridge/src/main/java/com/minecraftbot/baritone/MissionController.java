@@ -89,6 +89,11 @@ public class MissionController {
         IBaritone baritone,
         Socket socket
     ) {
+        if ("mission".equals(command)) {
+            String action = params.has("action") ? params.get("action").getAsString() : "status";
+            if (!java.util.Set.of("status", "queue", "checkpoint").contains(action)) return false;
+            command = "mission_" + action;
+        }
         MissionHandler handler = handlers.get(command);
         if (handler == null) {
             return false;

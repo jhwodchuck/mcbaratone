@@ -377,7 +377,7 @@ class ResourceManager:
                         if output_item not in self.recipes:
                             self.recipes[output_item] = {
                                 "ingredients": parsed_ingredients,
-                                "yield": 1  # Bridge doesn't provide yield, use default
+                                "yield": max(1, int(r.get("yield", 1)))
                             }
                             fetched_count += 1
             

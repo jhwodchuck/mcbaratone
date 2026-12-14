@@ -40,6 +40,9 @@ public class InventoryClickCommandHandler extends AbstractBaseCommandHandler {
                 if (params.has("sync_id") && params.get("sync_id").getAsInt() != menu[0].containerId) {
                     return CommandResult.error("Stale sync_id; no click dispatched");
                 }
+                if (params.has("workstation_token") && !WorkstationEvidence.matches(menu[0], params)) {
+                    return CommandResult.error("Stale or invalid workstation snapshot; no click dispatched");
+                }
                 before[0] = ContainerEvidence.snapshot(menu[0]);
                 // Use current screen's sync_id if not provided
                 int syncId = params.has("sync_id") && params.get("sync_id").getAsInt() != 0 
