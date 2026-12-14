@@ -2,8 +2,10 @@
 
 Breeding wild animals failed for months on A1 (2026-09-27..11-26): herds
 wander, and the nearest pigs were often 50-60 m from home. A pen keeps a
-breeding pair where the bot lives. This module only builds it; luring
-animals in and breeding them inside comes separately.
+breeding pair where the bot lives. This module builds it and inspects it
+every ``DONE_RECHECK_SECONDS``; between inspections each pass tends it
+(``pen_herd``: lead animals in, breed them), and no hunt kills an animal
+inside it (``common.pen_guard``).
 
 Layout, ``SIZE`` by ``SIZE``: a floor at y (natural ground counts), a ring of
 fence posts at y+1 and an oak (or other wood) fence gate in the north side at
@@ -278,7 +280,7 @@ def select_pen_opportunity(state: Any, signals: Any, cooldown_ready: bool):
             or not pen_due(state)):
         return None
     record = _custom(state).get(KEY, {})
-    reason = ("inspect the animal pen" if isinstance(record, Mapping) and record.get("finished")
+    reason = ("tend the animal pen" if isinstance(record, Mapping) and record.get("finished")
               else "build a fenced animal pen at home")
     return LocalOpportunity(OpportunityKind.ANIMAL_PEN, SCORE, reason, location=origin)
 
@@ -529,6 +531,22 @@ def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -
     return done, ""
 
 
+def guard_pen(client: Any, state: Any) -> None:
+    """Tell the hunts where the pen is, so they leave its animals alone."""
+    from ..common import pen_guard
+
+    pen_guard.remember(client, origin_of(state), SIZE)
+
+
+def _tend(client: Any, state: Any, record: dict, origin: Position, current: float) -> Tuple[bool, str, int, int]:
+    from . import pen_herd
+
+    progress, detail, before, after = pen_herd.tend_pen(client, state, origin, SIZE, gate_cell(origin), record, current)
+    record["next_check"] = current + (pen_herd.TEND_SOON if progress else pen_herd.TEND_IDLE)
+    print(f"ANIMAL PEN: {detail}")
+    return progress, detail, before, after
+
+
 def _register(state: Any, origin: Position) -> None:
     structures = _custom(state).setdefault("structures", {})
     if isinstance(structures, dict):
@@ -565,6 +583,8 @@ def run_animal_pen(client: Any, state: Any, *, now: Optional[float] = None) -> T
         record.update(origin=list(origin), low=[list(c) for c in low], high=[list(c) for c in high],
                       finished=False, started_at=current)
         print(f"ANIMAL PEN: site chosen at {origin} ({len(high)} column(s) to cut, {len(low)} to fill)")
+    if record.get("finished") and current - _number(record, "inspected_at") < DONE_RECHECK_SECONDS:
+        return _tend(client, state, record, origin, current)
     plan = pen_plan(origin, record.get("low", ()), record.get("high", ()))
     goto(client, origin[0] + GATE_DX, origin[1] + 1, origin[2] - 2, timeout=60, tolerance=4.0)
     missing, before, unreadable = _survey(client, plan)
@@ -581,12 +601,13 @@ def run_animal_pen(client: Any, state: Any, *, now: Optional[float] = None) -> T
     after = before + placed + hung
     finished = laid and gate_ok
     record.update(finished=finished, last_run=current, built=after,
-                  next_check=current + (DONE_RECHECK_SECONDS if finished else 0.0 if placed else FAIL_RETRY_SECONDS))
+                  next_check=current + (0.0 if finished or placed else FAIL_RETRY_SECONDS))
     if finished:
+        record["inspected_at"] = current  # tended from the next pass on
         _register(state, origin)
     detail = (f"animal pen at {origin}: {after}/{total} cells"
               + (f"; {gate_detail}" if gate_detail else "") + (f"; stopped: {stop}" if stop else ""))
     print(f"ANIMAL PEN: {detail}")
     return after > before, detail, before, after
 
-__all__ = ["find_pen_site", "pen_plan", "run_animal_pen", "select_pen_opportunity"]
+__all__ = ["find_pen_site", "guard_pen", "pen_plan", "run_animal_pen", "select_pen_opportunity"]

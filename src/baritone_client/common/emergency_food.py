@@ -534,12 +534,12 @@ def select_target(
     surface instead of following fish through open water.
     ``unreachable`` holds entity ids already proven unapproachable.
     """
-    from . import combat as api
+    from . import combat as api, pen_guard
 
     blocked = unreachable or set()
 
     def usable(entity: Dict) -> bool:
-        return entity.get("id") not in blocked
+        return entity.get("id") not in blocked and not pen_guard.penned(client, entity)
 
     for animal_type in PRIMARY_LAND_FOOD + SECONDARY_LAND_FOOD:
         group = [

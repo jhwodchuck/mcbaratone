@@ -446,6 +446,7 @@ class AdaptiveScheduler:
     def observe(self) -> GameSignals:
         signals = collect_game_signals(self.client, self.resources, self.state)
         mutual_aid.publish_requests(self.state, signals)
+        animal_pen.guard_pen(self.client, self.state)
         return signals
 
     @job_attempt

@@ -5,7 +5,7 @@ Combat utilities - Mob engagement, retreat logic, and healing.
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
-from . import combat_telemetry
+from . import combat_telemetry, pen_guard
 from .food_recovery import (
     bounded_exploration_origin,
     collect_edible_drop,
@@ -161,7 +161,7 @@ def find_entity_by_type(
     entities = get_nearby_entities(client, radius, raise_on_error=raise_on_error)
 
     for entity in sorted(entities, key=lambda e: e.get("distance", 999)):
-        if matches_requested_mob(entity.get("type", ""), entity_types):
+        if matches_requested_mob(entity.get("type", ""), entity_types) and not pen_guard.penned(client, entity):
             return entity
 
     return None
