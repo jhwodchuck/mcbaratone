@@ -232,154 +232,180 @@ def run_production(client: Any, job: Mapping[str, Any], *, guard: Callable[[], A
     data, pos = _validate_job(job)
     _guarded(guard)
     _require_capability(client)
-    family, action = data["family"], data["action"]
-    quantity = data.get("quantity", 1)
+    family = data["family"]
     before_block = dict(_block(client, pos))
 
     if family in {"campfire", "soul_campfire"}:
-        block_id = "minecraft:" + family
-        if before_block.get("id") != block_id:
-            raise ValueError("Observed block does not match requested campfire family")
-        item, output = data["item_id"], data.get("expected_output")
-        if action == "collect":
-            if not output:
-                raise ValueError("campfire collect requires expected_output")
-            inv_before = _snapshot(client, (output,))
-            inv_initial = dict(inv_before)
-            _guarded(guard)
-            wait = poll_campfire_completion(client, pos, item, data.get("timeout", 30.0))
-            if wait.get("cooking_complete") is not True:
-                raise TimeoutError("Campfire cooking completion was not observed")
-            inv_after = _wait_inventory(
-                client,
-                output,
-                inv_before[output],
-                minimum_gain=quantity,
-                timeout=data.get("pickup_timeout", 8.0),
-                guard=guard,
-            )
-            inv_before = inv_after
-        else:
-            inv_before = _snapshot(client, (item, output))
-            if inv_before[item] < quantity:
-                raise RuntimeError("Insufficient campfire input for requested batch")
-            inv_initial = dict(inv_before)
-            for _ in range(quantity):
-                _guarded(guard)
-                if not select_item(client, item, allow_swap=True):
-                    raise RuntimeError(f"Could not select {item}")
-                _guarded(guard)
-                placed = add_campfire_item(client, pos, item)
-                if placed.get("placed") is not True:
-                    raise RuntimeError(f"Campfire input not observed: {placed.get('status')}")
-                complete = poll_campfire_completion(client, pos, item, data.get("timeout", 30.0))
-                if complete.get("cooking_complete") is not True:
-                    raise TimeoutError("Campfire cooking did not complete")
-                remaining = _wait_consumed(client, item, inv_before[item], guard=guard)
-                inv_before = _wait_inventory(
-                    client,
-                    output,
-                    inv_before[output],
-                    minimum_gain=1,
-                    timeout=data.get("pickup_timeout", 8.0),
-                    guard=guard,
-                )
-                inv_before[item] = remaining[item]
-        after_block = dict(_block(client, pos))
-        if after_block.get("id") != block_id:
-            raise RuntimeError("Campfire changed during production")
-        return {
-            "verified": True,
-            "family": family,
-            "action": action,
-            "requested": quantity,
-            "completed": quantity,
-            "evidence": {
-                "before_block": before_block,
-                "after_block": after_block,
-                "inventory_before": inv_initial,
-                "inventory_after": inv_before,
-                "output_id": output,
-            },
-        }
-
+        return _run_campfire(client, data, pos, before_block, guard)
     if family == "composter":
-        if before_block.get("id") != "minecraft:composter":
-            raise ValueError("Observed block is not a composter")
-        bone_meal = "minecraft:bone_meal"
-        if action == "collect":
-            inv_before = _snapshot(client, (bone_meal,))
-            _guarded(guard)
-            _select_empty_hand(client)
-            _guarded(guard)
-            receipt = extract_compost(client, pos)
-            if receipt.get("ok") is not True or receipt.get("extraction_attempted") is not True:
-                raise RuntimeError(f"Composter extraction failed: {receipt.get('status')}")
-            inv_after = _wait_inventory(
-                client,
-                bone_meal,
-                inv_before[bone_meal],
-                minimum_gain=1,
-                timeout=data.get("pickup_timeout", 8.0),
-                guard=guard,
-            )
-            after_block = dict(_block(client, pos))
-            if (
-                after_block.get("id") != "minecraft:composter"
-                or after_block.get("state", {}).get("level") != "0"
-            ):
-                raise RuntimeError("Composter extraction state change was not observed")
-            return {
-                "verified": True,
-                "family": family,
-                "action": action,
-                "requested": 1,
-                "completed": 1,
-                "evidence": {
-                    "before_block": before_block,
-                    "after_block": after_block,
-                    "inventory_before": inv_before,
-                    "inventory_after": inv_after,
-                    "bone_meal_gain": inv_after[bone_meal] - inv_before[bone_meal],
-                },
-            }
-        item = data["item_id"]
-        inv_before = _snapshot(client, (item,))
+        return _run_composter(client, data, pos, before_block, guard)
+    return _run_cauldron(client, data, pos, before_block, guard)
+
+
+def _run_campfire(
+    client: Any, data: Mapping[str, Any], pos: tuple[int, int, int],
+    before_block: dict[str, Any], guard: Callable[[], Any],
+) -> dict[str, Any]:
+    """Cook or collect a campfire batch; output counts only after an inventory gain."""
+    family, action = data["family"], data["action"]
+    quantity = data.get("quantity", 1)
+    block_id = "minecraft:" + family
+    if before_block.get("id") != block_id:
+        raise ValueError("Observed block does not match requested campfire family")
+    item, output = data["item_id"], data.get("expected_output")
+    if action == "collect":
+        if not output:
+            raise ValueError("campfire collect requires expected_output")
+        inv_before = _snapshot(client, (output,))
         inv_initial = dict(inv_before)
-        completed = 0
-        composted = 0
+        _guarded(guard)
+        wait = poll_campfire_completion(client, pos, item, data.get("timeout", 30.0))
+        if wait.get("cooking_complete") is not True:
+            raise TimeoutError("Campfire cooking completion was not observed")
+        inv_after = _wait_inventory(
+            client,
+            output,
+            inv_before[output],
+            minimum_gain=quantity,
+            timeout=data.get("pickup_timeout", 8.0),
+            guard=guard,
+        )
+        inv_before = inv_after
+    else:
+        inv_before = _snapshot(client, (item, output))
+        if inv_before[item] < quantity:
+            raise RuntimeError("Insufficient campfire input for requested batch")
+        inv_initial = dict(inv_before)
         for _ in range(quantity):
             _guarded(guard)
             if not select_item(client, item, allow_swap=True):
                 raise RuntimeError(f"Could not select {item}")
             _guarded(guard)
-            receipt = compost_item(client, pos, item)
-            if receipt.get("status") != "composted" or receipt.get("compost_success") is not True:
-                raise RuntimeError(f"Composter action was not accepted: {receipt.get('status')}")
-            inv_now = _wait_consumed(client, item, inv_before[item], guard=guard)
-            inv_before = inv_now
-            completed += 1
-            composted += 1
+            placed = add_campfire_item(client, pos, item)
+            if placed.get("placed") is not True:
+                raise RuntimeError(f"Campfire input not observed: {placed.get('status')}")
+            complete = poll_campfire_completion(client, pos, item, data.get("timeout", 30.0))
+            if complete.get("cooking_complete") is not True:
+                raise TimeoutError("Campfire cooking did not complete")
+            remaining = _wait_consumed(client, item, inv_before[item], guard=guard)
+            inv_before = _wait_inventory(
+                client,
+                output,
+                inv_before[output],
+                minimum_gain=1,
+                timeout=data.get("pickup_timeout", 8.0),
+                guard=guard,
+            )
+            inv_before[item] = remaining[item]
+    after_block = dict(_block(client, pos))
+    if after_block.get("id") != block_id:
+        raise RuntimeError("Campfire changed during production")
+    return {
+        "verified": True,
+        "family": family,
+        "action": action,
+        "requested": quantity,
+        "completed": quantity,
+        "evidence": {
+            "before_block": before_block,
+            "after_block": after_block,
+            "inventory_before": inv_initial,
+            "inventory_after": inv_before,
+            "output_id": output,
+        },
+    }
+
+
+def _run_composter(
+    client: Any, data: Mapping[str, Any], pos: tuple[int, int, int],
+    before_block: dict[str, Any], guard: Callable[[], Any],
+) -> dict[str, Any]:
+    """Compost items or extract bone meal, checked against the block and inventory."""
+    family, action = data["family"], data["action"]
+    quantity = data.get("quantity", 1)
+    if before_block.get("id") != "minecraft:composter":
+        raise ValueError("Observed block is not a composter")
+    bone_meal = "minecraft:bone_meal"
+    if action == "collect":
+        inv_before = _snapshot(client, (bone_meal,))
+        _guarded(guard)
+        _select_empty_hand(client)
+        _guarded(guard)
+        receipt = extract_compost(client, pos)
+        if receipt.get("ok") is not True or receipt.get("extraction_attempted") is not True:
+            raise RuntimeError(f"Composter extraction failed: {receipt.get('status')}")
+        inv_after = _wait_inventory(
+            client,
+            bone_meal,
+            inv_before[bone_meal],
+            minimum_gain=1,
+            timeout=data.get("pickup_timeout", 8.0),
+            guard=guard,
+        )
         after_block = dict(_block(client, pos))
-        if after_block.get("id") != "minecraft:composter":
-            raise RuntimeError("Composter identity changed during processing")
+        if (
+            after_block.get("id") != "minecraft:composter"
+            or after_block.get("state", {}).get("level") != "0"
+        ):
+            raise RuntimeError("Composter extraction state change was not observed")
         return {
             "verified": True,
             "family": family,
             "action": action,
-            "requested": quantity,
-            "completed": completed,
-            "composted": composted,
-            "input_consumed": completed,
+            "requested": 1,
+            "completed": 1,
             "evidence": {
                 "before_block": before_block,
                 "after_block": after_block,
-                "input_id": item,
-                "inventory_before": inv_initial,
-                "inventory_after": inv_before,
+                "inventory_before": inv_before,
+                "inventory_after": inv_after,
+                "bone_meal_gain": inv_after[bone_meal] - inv_before[bone_meal],
             },
         }
+    item = data["item_id"]
+    inv_before = _snapshot(client, (item,))
+    inv_initial = dict(inv_before)
+    completed = 0
+    composted = 0
+    for _ in range(quantity):
+        _guarded(guard)
+        if not select_item(client, item, allow_swap=True):
+            raise RuntimeError(f"Could not select {item}")
+        _guarded(guard)
+        receipt = compost_item(client, pos, item)
+        if receipt.get("status") != "composted" or receipt.get("compost_success") is not True:
+            raise RuntimeError(f"Composter action was not accepted: {receipt.get('status')}")
+        inv_now = _wait_consumed(client, item, inv_before[item], guard=guard)
+        inv_before = inv_now
+        completed += 1
+        composted += 1
+    after_block = dict(_block(client, pos))
+    if after_block.get("id") != "minecraft:composter":
+        raise RuntimeError("Composter identity changed during processing")
+    return {
+        "verified": True,
+        "family": family,
+        "action": action,
+        "requested": quantity,
+        "completed": completed,
+        "composted": composted,
+        "input_consumed": completed,
+        "evidence": {
+            "before_block": before_block,
+            "after_block": after_block,
+            "input_id": item,
+            "inventory_before": inv_initial,
+            "inventory_after": inv_before,
+        },
+    }
 
+
+def _run_cauldron(
+    client: Any, data: Mapping[str, Any], pos: tuple[int, int, int],
+    before_block: dict[str, Any], guard: Callable[[], Any],
+) -> dict[str, Any]:
+    """Move one bucket into or out of a cauldron, checked against the inventory."""
+    family, action = data["family"], data["action"]
     # Cauldrons are discrete one-bucket transfers. State change and inventory
     # deltas are both required before reporting a verified transfer.
     content, bucket = data["content"], data["item_id"]
