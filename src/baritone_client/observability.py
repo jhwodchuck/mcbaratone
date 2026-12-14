@@ -119,7 +119,7 @@ def _safe(value: Any, depth: int = 0) -> Any:
 def _mining_gates(gates):
     """Retain bounded reason codes and scheduling numbers only."""
     result = {}
-    for job in ("gold_trip", "iron_refill", "mining_prep"):
+    for job in ("gold_trip", "iron_refill", "mining_prep", "brewing", "enchanting"):
         gate = gates.get(job)
         reason = gate.get("reason") if isinstance(gate, dict) else None
         if not isinstance(reason, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", reason):

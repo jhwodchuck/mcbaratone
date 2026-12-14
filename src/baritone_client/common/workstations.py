@@ -74,7 +74,7 @@ def _identity(stack):
     return stack["id"], stack.get("components", {}).get("minecraft:potion_contents")
 
 
-def wait_for_brew(client, screen, *, timeout=35):
+def wait_for_brew(client, screen, *, timeout=35, guard=None):
     """Observe all predicted bottle changes from a loaded stand. Never clicks."""
     if screen.get("cursor_empty") is not True:
         raise ValueError("Brewing requires an empty cursor")
@@ -91,6 +91,8 @@ def wait_for_brew(client, screen, *, timeout=35):
         raise ValueError("Expected a valid mix with exactly one ingredient")
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if guard is not None:
+            guard()
         current = inspect(client, "brewing")
         if current["sync_id"] != screen["sync_id"]:
             raise RuntimeError("Brewing menu changed")

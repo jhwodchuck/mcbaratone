@@ -69,6 +69,7 @@ class DecisionTrace:
     mining_reasons: dict[str, str] = field(default_factory=dict)
     mining_stock: int | None = None
     mining_blocker: str = ""
+    station_gate: dict = field(default_factory=dict)
 
     def _clocks(self, custom, now):
         runtime = custom.get("adaptive_scheduler")
@@ -134,7 +135,7 @@ class DecisionTrace:
                 food["reason"] = "bootstrap_pending"
             else:
                 food["reason"] = "not_offered"
-        return {"balanced_food": food, "gold_trip": gold, "iron_refill": iron, "mining_prep": prep}
+        return {**self.station_gate, "balanced_food": food, "gold_trip": gold, "iron_refill": iron, "mining_prep": prep}
 
     def emit(self, *, local=None, objective=None, hold="", focus=""):
         try:

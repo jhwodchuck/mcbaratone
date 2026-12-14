@@ -119,7 +119,42 @@ inventory afterward. Discard display IDs on reload or reconnect.
 Furnace menus expose `lit`, `cooking_progress` and `fuel_progress`.
 Anvils expose `anvil_level_cost`. These readings do not implement renaming,
 automatic gear selection or a policy for spending levels. The controller
-must decide when to use these helpers.
+uses the policy below for enchanting and brewing.
+
+## Autonomous home visits
+
+[station_jobs.py](../src/baritone_client/automator/station_jobs.py) competes
+with other local work after bootstrap. It looks within 16 blocks of the bot,
+inside the home area, during safe Overworld daylight. It needs a clear
+inventory menu and two empty pack slots. It checks the actual block, uses
+the supervised approach, requires the bridge capabilities and takes the
+shared input lock. It only loads an empty station. No station or ingredients
+means other work proceeds. This job uses carried supplies and existing
+stations. It does not build a stand, fetch ingredients or drink potions.
+
+* Brewing scores 173. Maintain one carried fire resistance potion first,
+  then one healing potion. Long or strong variants satisfy the target.
+  Use an ordinary awkward potion or start from water with nether wart.
+  Finish with magma cream or a glistering melon slice respectively. A
+  single visit loads one bottle. Refuel only with spare powder after
+  reserving twelve Eyes of Ender equivalents across eyes, rods and powder.
+* Enchanting scores 168. Prefer pickaxes, boots, chestplates, leggings
+  and helmets in that order. For each prefer netherite, diamond, then iron.
+  Only consider plain unequipped gear with at least two thirds durability.
+  Skip a type already carried enchanted. Favor Fortune, Efficiency and
+  Unbreaking on picks. Favor Feather Falling on boots and Protection on
+  other armor. See the ordered lists in the policy for fallback clues.
+  Within a clue prefer higher levels then lower cost. Keep at least 30
+  levels and three lapis after the spend. Leave unsuitable offers alone.
+* The shared five-minute base cooldown and existing retry policy bound
+  attempts. After failed brewing, try eligible enchanting first next time.
+  No success credit until the resulting stack is back in the pack.
+
+Inspect scheduler decision gates named `brewing` and `enchanting` in
+`job_history.jsonl`. A `workstation_visit` diagnostic and job outcome
+distinguish deferred and verified work. If interrupted, reconcile the stand
+before reusing it. The bot leaves unfamiliar contents in place. A server
+can finish an already started brew after the controller stops waiting.
 
 ## In-game acceptance checklist
 
