@@ -27,6 +27,8 @@ from __future__ import annotations
 import math
 from typing import Any, Iterable, List, Set, Tuple
 
+from ..common.storage_machines import general_rows
+
 ARROWS = frozenset({"minecraft:arrow", "minecraft:spectral_arrow", "minecraft:tipped_arrow"})
 #: Armour retired by wear. Leather boots stop freezing and gold is the piglin
 #: ward, so a carried leather or golden piece is never retired, however worn.
@@ -173,7 +175,7 @@ def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
 
 
 def _home_rows(catalog, anchor):
-    for row in catalog.list_containers():
+    for row in general_rows(catalog):
         try:
             position = (int(row["x"]), int(row["y"]), int(row["z"]))
             capacity, used = row.get("capacity_slots"), row.get("occupied_slots")
@@ -197,7 +199,7 @@ def home_chests_with_room(catalog: Any, anchor) -> List[Tuple[int, int, int]]:
     return [position for _, _, position in sorted(found)]
 
 
-def reserved_home_cells(catalog, items=()):
+def reserved_home_cells(catalog, items=(), *, include_machines=True):
     """Protect allocated chests and potential joined halves from generic access.
 
     A neighboring chest may be the same inventory. Without live pair evidence
@@ -205,7 +207,7 @@ def reserved_home_cells(catalog, items=()):
     """
     from ..common.storage_organizer import _container_category, _metadata, category_for_item
 
-    reserved = set()
+    reserved = set(getattr(catalog, "machine_cells", ())) if include_machines else set()
     for row in catalog.list_containers():
         if row.get("dimension") not in ("minecraft:overworld", "overworld"):
             continue
@@ -331,6 +333,8 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
     try:
         from ..common.warehouse_recovery import separate_overflow
         catalog = catalog_for(client, state)
+        if position in getattr(catalog, "machine_cells", ()):
+            return 0
         reserved = reserved_home_cells(catalog, {item for item, _ in spent})
         if position in reserved and not separate_overflow(client, catalog, state, position):
             return 0

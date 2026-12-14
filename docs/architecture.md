@@ -25,8 +25,8 @@ Iron-tier mining and armour checks still require their usual equipment.
 #### Home works
 
 Long-running production at home is a set of home works in
-`automator/home_works.py`. Each work is a structure built from a
-`Blueprint` (`automator/blueprint.py`) and then tended on a timer. The
+`automator/home_works.py`. Jobs either use a structure from a
+`Blueprint` (`automator/blueprint.py`) or verify a designated machine site. The
 scheduler asks `home_works` for all of them at once. Every blueprint's
 footprint is recorded, and later builds keep clear of it.
 
@@ -37,6 +37,11 @@ footprint is recorded, and later builds keep clear of it.
 - **Charcoal supply:** fells grown grove trees when stored fuel runs low
   and burns the logs to charcoal in the bank.
 - **Composter:** turns surplus seeds, saplings and carrots into bone meal.
+
+[Optional home machines](home-machines.md) add an observer-driven cane
+harvester, a hopper-fed crafter, a charcoal XP kiln and verified collection
+from an existing iron farm. Local settings grant permission on resume.
+Checkpoints preserve machine progress with permission turned off.
 
 The pen culls a full kind back to a breeding stock, so it keeps yielding
 meat.

@@ -12,7 +12,7 @@ import time
 from importlib import import_module
 from typing import Any, Callable, List, Optional, Tuple
 
-from . import composting, farm_plot, furnace_bank
+from . import composting, farm_plot, furnace_bank, xp_farm
 from .local_opportunity import LocalOpportunity, OpportunityKind
 
 #: kind -> (module, select function, run function)
@@ -20,11 +20,15 @@ WORKS = {
     OpportunityKind.FURNACE_BANK: ("furnace_bank", "select_furnace_bank", "run_furnace_bank"),
     OpportunityKind.FARM_PLOT: ("farm_plot", "select_farm_plot", "run_farm_plot"),
     OpportunityKind.CHARCOAL_SUPPLY: ("charcoal_supply", "select_charcoal_supply", "run_charcoal_supply"),
+    OpportunityKind.CANE_MACHINE: ("cane_machine", "select", "run"),
+    OpportunityKind.CRAFTER_MACHINE: ("crafter_machine", "select", "run"),
+    OpportunityKind.IRON_FARM_WORK: ("iron_farm_work", "select", "run"),
+    OpportunityKind.XP_FARM: ("xp_farm", "select", "run"),
     OpportunityKind.COMPOSTING: ("composting", "select_composting", "run_composting"),
 }
 KINDS = frozenset(WORKS)
 #: Imported here so every blueprint is registered before any site is chosen.
-REGISTERED = (composting, farm_plot, furnace_bank)
+REGISTERED = (composting, farm_plot, furnace_bank, xp_farm)
 
 
 def _function(kind: OpportunityKind, index: int) -> Callable[..., Any]:
@@ -36,7 +40,16 @@ def select(state: Any, signals: Any, cooldown_ready: Callable[[OpportunityKind, 
            now: Optional[float] = None) -> List[LocalOpportunity]:
     """Every home work that wants a pass now."""
     current = time.time() if now is None else float(now)
-    picks = [_function(kind, 0)(state, signals, cooldown_ready(kind, current), now=current) for kind in WORKS]
+    from .machine_config import KEYS
+
+    picks = []
+    for kind in WORKS:
+        ready = cooldown_ready(kind, current)
+        if kind.value in KEYS:
+            config = (getattr(state, "custom_data", None) or {}).get(kind.value)
+            if not isinstance(config, dict) or config.get("enabled") is not True:
+                continue
+        picks.append(_function(kind, 0)(state, signals, ready, now=current))
     return [pick for pick in picks if pick is not None]
 
 

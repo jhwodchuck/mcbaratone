@@ -214,7 +214,10 @@ def keep_out_of(state: Any, house: Position, own_key: str) -> List[Rect]:
     """House, storehouse, pen and every other recorded blueprint's footprint."""
     from . import animal_pen
 
+    from .machine_config import reserved_sites
+
     rects = animal_pen._keep_out(state, house)
+    rects.extend(reserved_sites(state, own_key))
     pen = animal_pen.pen_bounds(state)
     if pen is not None:
         rects.append((pen[0] - PEN_CLEARANCE, pen[1] - PEN_CLEARANCE, pen[2] + PEN_CLEARANCE, pen[3] + PEN_CLEARANCE))

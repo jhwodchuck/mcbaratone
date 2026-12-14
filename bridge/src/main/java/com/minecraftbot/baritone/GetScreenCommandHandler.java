@@ -46,6 +46,14 @@ public class GetScreenCommandHandler extends AsyncCommandHandler {
                 }
                 data.add("slots", slots);
                 data.addProperty("total_slots", handler.slots.size());
+                if (handler instanceof net.minecraft.world.inventory.CrafterMenu crafter) {
+                    JsonArray disabled = new JsonArray();
+                    for (int i = 0; i < 9; i++) {
+                        if (crafter.isSlotDisabled(i)) disabled.add(i);
+                    }
+                    data.add("crafter_disabled_slots", disabled);
+                    data.addProperty("crafter_powered", crafter.isPowered());
+                }
 
                 data.addProperty("state_id", handler.getStateId());
                 data.add("cursor", ContainerEvidence.item(handler.getCarried()));

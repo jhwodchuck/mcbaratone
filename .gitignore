@@ -506,3 +506,6 @@ tests/functional/*_test_results.txt
 # Downloaded Gradle distribution
 bridge/gradle-8.12/
 bridge/gradle-8.12-bin.zip
+
+# Local, world-specific automation permissions
+home_machines.json

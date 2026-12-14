@@ -179,6 +179,12 @@ are temporarily deferred. Wall work needs finished material or a batch of
 four matching raw blocks. See [workstation policy](bridge/WORKSTATIONS.md)
 for station supplies and placement.
 
+## Home machines
+
+The [home machine guide](docs/home-machines.md) covers the opt-in cane
+harvester, hopper-fed crafter, charcoal XP kiln and iron farm collection.
+It includes site requirements and the evidence used to verify output.
+
 ## License and trademarks
 
 First-party source is available under the [MIT License](LICENSE). Bundled third-party components retain their own licenses; see [Third-party notices](THIRD_PARTY_NOTICES.md).

@@ -57,6 +57,9 @@ public class PlaceBlockCommandHandler extends AsyncCommandHandler {
         }
 
         try {
+            if (params.has("facing")) {
+                return DirectionalPlacement.parse(params).place(client);
+            }
             JsonObject coordinates = params.has("position") && params.get("position").isJsonObject()
                 ? params.getAsJsonObject("position") : params;
             if (!coordinates.has("x") || !coordinates.has("y") || !coordinates.has("z")) {

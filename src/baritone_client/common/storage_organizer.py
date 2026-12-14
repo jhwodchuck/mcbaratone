@@ -14,6 +14,7 @@ from .container_transfer import deposit_stack_respecting_reserve, withdraw_bound
 from .inventory import count_item, craft, get_inventory
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from .storage_catalog import StorageCatalog, catalog_for
+from .storage_machines import general_rows, reserved_sites
 from .storage_categories import category_for_item
 from .storage_access import AccessRefused, PlacementRefused, defer_access, unavailable
 from .storage_safety import storage_travel_safe
@@ -38,8 +39,7 @@ MAX_BATCH_STACKS = 12
 MANAGED_PURPOSES = {
     "checkpointed_storage",
     "emergency_overflow",
-    "general_storage",
-    "intake",
+    "general_storage", "intake",
     "legacy",
     "legacy_storage",
 }
@@ -121,7 +121,7 @@ def _near_home(position: Sequence[float], home: Position) -> bool:
 def _managed_rows(catalog):
     rows = list(catalog.list_containers())
     protected = _player_sites(rows)
-    return (row for row in rows if _fleet_managed(row)
+    return (row for row in general_rows(catalog, rows) if _fleet_managed(row)
             and (row.get("container_type") == "minecraft:barrel"
                  or (row["dimension"], _position(row)) not in protected))
 
@@ -388,10 +388,10 @@ def _create_category_storage(
     first, second = tuple(reservation["paired_coordinates"])
     if home is not None and not all(_near_home(pos, home) for pos in (first, second)):
         raise RuntimeError("planned storage lies outside the home area")
-    protected = _player_sites(catalog.list_containers())
+    protected = _player_sites(catalog.list_containers()) | reserved_sites(catalog)
     if any((dimension, pos) in protected for pos in (first, second)):
-        mark_slot_blocked(catalog, warehouse, reservation, "protected player storage")
-        raise RuntimeError("the planned warehouse site overlaps protected player storage")
+        mark_slot_blocked(catalog, warehouse, reservation, "protected player or machine storage")
+        raise RuntimeError("the planned warehouse site overlaps protected player or machine storage")
     reservation_metadata = dict(reservation["metadata"])
     confirmed = {
         tuple(position)
@@ -490,7 +490,7 @@ def _create_category_storage(
         raise RuntimeError("placed chest pair did not verify as a 54-slot container")
     try:
         slots = _checked_slots(data, 54, data.get("sync_id"))
-        protected = _player_sites(catalog.list_containers())
+        protected = _player_sites(catalog.list_containers()) | reserved_sites(catalog)
         if (any(s["slot"] < 54 and s["count"] for s in slots)
                 or chest_partner(client, first) != second or observed_dimension(client) != dimension
                 or any((dimension, p) in protected for p in (first, second))):

@@ -35,6 +35,7 @@ class _Stock(storage.StorageCatalog):
         if not getattr(state, "checkpoint_dir", None):
             raise ValueError("no_home_catalog")
         directory = storage._run_directory(state)
+        self.machine_cells = storage.machine_cells(None, state)
         self.path = storage._catalog_path(directory)
         self.world_id = storage._world_id(state, directory)
         if self.world_id == "unscoped-world":

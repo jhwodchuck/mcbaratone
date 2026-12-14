@@ -141,6 +141,37 @@ allows a matching wall sign, wall torch or wet sponge. Use
 waterlogging or dried ghast hydration. Verify movement, water removal,
 growth and other downstream effects independently.
 
+### Directional placement
+
+Check `get_version.capabilities.directional_placement_v1` before supplying
+`facing` to `place_block`. Older clients can omit it to keep ordinary
+placement. Provide top-level integer `x`, `y`, `z`, an explicit
+`support_face`, and identical namespaced `block`, `expected_item` and
+`expected_placed_block` values. Select the matching item before calling.
+
+| Block | Allowed facing and support |
+| --- | --- |
+| Piston, sticky piston, crafter | Horizontal, opposite the player's look. Crafters must be upright. |
+| Observer | Horizontal, along the player's look. |
+| Hopper | Horizontal or down, opposite the clicked support face. |
+| Stone button | Wall only, same direction as the horizontal support face. |
+
+The player must be in survival, on foot on the ground with no open menu,
+hold-to-crouch enabled and crouch released. The bridge crouches, aims at
+the support, checks a real ray and vanilla placement prediction, and uses
+the selected item once. It releases crouch when finished. The look direction
+remains changed. Choose a standing position that allows the requested
+orientation. A successful response includes `placed`, `postcondition_verified`,
+`observed_block`, `facing` and `state` after matching client observations on
+two distinct game ticks. Reconcile failures against the block and inventory
+before another attempt.
+
+With `crafter_feed_v1`, `get_screen` reports `crafter_disabled_slots` and
+`crafter_powered` on a CrafterMenu. Inputs occupy slots 0 through 8, player
+inventory 9 through 44 and the preview 45. The menu does not identify its
+world position. Serialized stacks mark `plain_for_feed` true only for
+nonempty stackable items matching their default components.
+
 `edit_sign` requires the current vanilla editor, exact position, boolean
 `front`, four matching `expected_lines` and four replacement `lines`.
 The bridge checks the visible text, draft, wax state, reach and line width,
