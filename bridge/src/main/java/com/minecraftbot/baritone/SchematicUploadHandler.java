@@ -63,25 +63,29 @@ public class SchematicUploadHandler implements CommandHandler {
         return CompletableFuture.supplyAsync(() -> {
             try {
                 String command = params.has("command") ? params.get("command").getAsString() : "";
-                JsonObject data = new JsonObject();
-                
-                switch (command) {
-                    case "schematic_init":
-                        return handleSchematicInit(params, clientSocket);
-                    case "schematic_chunk":
-                        return handleSchematicChunk(params);
-                    case "schematic_commit":
-                        return handleSchematicCommit(params);
-                    case "upload_progress":
-                        return handleUploadProgress(params);
-                    case "upload_list":
-                        return handleUploadList();
-                    case "upload_cancel":
-                        return handleUploadCancel(params);
-                    case "upload_stats":
-                        return handleUploadStats();
-                    default:
-                        return CommandResult.error("Unknown upload command: " + command);
+                synchronized (uploadManager) {
+                    if (("schematic_chunk".equals(command) || "schematic_commit".equals(command)
+                            || "upload_cancel".equals(command))
+                            && (!params.has("name") || !uploadManager.ownedTransfer(params.get("name").getAsString(), clientSocket)))
+                        return CommandResult.error("No upload owned by this connection");
+                    switch (command) {
+                        case "schematic_init":
+                            return handleSchematicInit(params, clientSocket);
+                        case "schematic_chunk":
+                            return handleSchematicChunk(params);
+                        case "schematic_commit":
+                            return handleSchematicCommit(params);
+                        case "upload_progress":
+                            return handleUploadProgress(params);
+                        case "upload_list":
+                            return handleUploadList();
+                        case "upload_cancel":
+                            return handleUploadCancel(params);
+                        case "upload_stats":
+                            return handleUploadStats();
+                        default:
+                            return CommandResult.error("Unknown upload command: " + command);
+                    }
                 }
             } catch (Exception e) {
                 LOGGER.error("Error in schematic upload handler", e);
@@ -105,7 +109,7 @@ public class SchematicUploadHandler implements CommandHandler {
                 UploadManager.UploadPriority.valueOf(params.get("priority").getAsString().toUpperCase()) :
                 UploadManager.UploadPriority.NORMAL;
             
-            boolean started = uploadManager.startUpload(name, expectedSize, clientSocket, priority);
+            boolean started = uploadManager.beginTransfer(name, expectedSize, clientSocket, priority);
             
             JsonObject data = new JsonObject();
             if (started) {
@@ -165,11 +169,7 @@ public class SchematicUploadHandler implements CommandHandler {
             JsonObject data = new JsonObject();
             if (success) {
                 data.addProperty("saved", true);
-                // Add SHA256 hash if available
-                Map<String, Object> progress = uploadManager.getUploadProgress(name);
-                if (progress.containsKey("sha256")) {
-                    data.addProperty("sha256", progress.get("sha256").toString());
-                }
+                if (expectedSha256 != null) data.addProperty("sha256", expectedSha256);
                 return CommandResult.success(data);
             } else {
                 return CommandResult.error("Failed to complete upload: " + name);

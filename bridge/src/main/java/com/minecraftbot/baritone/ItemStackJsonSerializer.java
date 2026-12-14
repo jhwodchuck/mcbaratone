@@ -50,6 +50,22 @@ final class ItemStackJsonSerializer {
         if (!storedEnchantments.isEmpty()) {
             components.add("minecraft:stored_enchantments", storedEnchantments.deepCopy());
         }
+        var potion = stack.get(DataComponents.POTION_CONTENTS);
+        if (potion != null) {
+            JsonObject contents = new JsonObject();
+            potion.potion().ifPresent(base -> contents.addProperty("id", base.getRegisteredName()));
+            JsonArray effects = new JsonArray();
+            for (var effect : potion.getAllEffects()) {
+                JsonObject entry = new JsonObject();
+                entry.addProperty("id", effect.getEffect().getRegisteredName());
+                entry.addProperty("amplifier", effect.getAmplifier());
+                entry.addProperty("duration_ticks", effect.getDuration());
+                effects.add(entry);
+            }
+            contents.add("effects", effects);
+            contents.addProperty("custom_effects", !potion.customEffects().isEmpty());
+            components.add("minecraft:potion_contents", contents);
+        }
         itemData.add("components", components);
         return itemData;
     }

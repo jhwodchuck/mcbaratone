@@ -1,4 +1,3 @@
-import base64
 import hashlib
 import logging
 import os
@@ -28,7 +27,7 @@ class SchematicManager:
         """
         Upload a schematic file to Baritone.
         
-        The file is uploaded in chunks with automatic retry logic.
+        Each chunk is sent once on the same connection.
         SHA-256 hash is calculated for verification.
         
         Args:
@@ -61,53 +60,19 @@ class SchematicManager:
                 sha256_hash.update(byte_block)
         file_hash = sha256_hash.hexdigest()
 
-        # 1. Init
-        logger.info(f"Initiating upload for {filename} ({file_size} bytes)")
-        init_resp = self.transport.dispatch("schematics.upload.init", {
-            "name": filename,
-            "size": file_size,
-            "hash": file_hash
-        })
-        
-        upload_id = init_resp["uploadId"]
-        max_chunk_size = init_resp.get("maxChunkSize", 65536)
-        
-        # 2. Upload Chunks
-        with open(file_path, "rb") as f:
-            offset = 0
-            while True:
-                chunk = f.read(max_chunk_size)
-                if not chunk:
-                    break
-                
-                chunk_b64 = base64.b64encode(chunk).decode("utf-8")
-                
-                # Simple retry logic (retry once)
-                try:
-                    self._send_chunk(upload_id, offset, chunk_b64)
-                except TransportError as e:
-                    logger.warning(f"Chunk upload failed at offset {offset}, retrying: {e}")
-                    self._send_chunk(upload_id, offset, chunk_b64)
-                
-                offset += len(chunk)
-                
-        # 3. Commit
-        logger.info(f"Committing upload {upload_id}")
-        commit_resp = self.transport.dispatch("schematics.upload.commit", {
-            "uploadId": upload_id
-        })
-        
-        if not commit_resp.get("verified"):
-            raise TransportError("Upload verification failed on server side")
-            
-        return commit_resp.get("fileId", upload_id)
+        from ...utils.upload_manager import UploadManager
 
-    def _send_chunk(self, upload_id: str, offset: int, data_b64: str) -> None:
-        self.transport.dispatch("schematics.upload.chunk", {
-            "uploadId": upload_id,
-            "offset": offset,
-            "data": data_b64
-        })
+        manager = UploadManager(self.transport)
+        if not manager.start_upload(filename, file_size):
+            raise TransportError("Upload was not accepted")
+        # An uncertain chunk may already have been appended. Never replay it.
+        with open(file_path, "rb") as source:
+            while chunk := source.read(65536):
+                if not manager.upload_chunk(filename, chunk):
+                    raise TransportError("Chunk receipt unverified")
+        if not manager.complete_upload(filename, file_hash):
+            raise TransportError("Upload verification failed on server side")
+        return filename
 
     def load_legacy_json(
         self,

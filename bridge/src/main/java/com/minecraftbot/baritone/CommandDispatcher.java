@@ -85,11 +85,23 @@ public class CommandDispatcher {
         "settings", "smelt_items", "craft", "auto_craft", "craft_advanced", "click_recipe",
         "place_fire", "place_recipe", "respawn", "screenshot",
         "come", "follow", "look", "look_at", "attack_block", "dig_block",
-        "select_trade", "entity_interact", "entity_transport", "advanced_goal",
+        "select_enchantment", "select_trade", "entity_interact", "entity_transport", "advanced_goal",
         "sequence", "axis", "strip", "quarry", "tunnel_wide", "place_torches",
         "mission", "close_screen", "schematic_init", "schematic_chunk",
         "schematic_commit", "upload_cancel"
     );
+
+    static JsonObject routeParams(String command, JsonObject request) {
+        JsonObject params = request.has("params") ? request.getAsJsonObject("params") : new JsonObject();
+        if (command.startsWith("upload_") || command.startsWith("schematic_")) {
+            params = params.deepCopy();
+            params.addProperty("command", command);
+        } else if ("sel".equals(command) && !params.has("action")) {
+            params = params.deepCopy();
+            params.addProperty("action", "status");
+        }
+        return params;
+    }
 
     private static final Set<String> READ_ONLY_COMMANDS = Set.of(
         "get_inventory", "get_state", "get_entities", "get_combat_snapshot",
@@ -203,7 +215,7 @@ public class CommandDispatcher {
             }
 
             String command = request.get("command").getAsString();
-            JsonObject params = request.has("params") ? request.getAsJsonObject("params") : new JsonObject();
+            JsonObject params = routeParams(command, request);
             if ("get_entities".equals(command) && !params.has("action")) {
                 params.addProperty("action", "entities");
             } else if ("get_combat_snapshot".equals(command) && !params.has("action")) {
@@ -251,7 +263,9 @@ public class CommandDispatcher {
                 JsonObject missionData = new JsonObject();
                 if (missionController.tryHandle(command, params, missionData, client, baritone, clientSocket)) {
                     logger.debug("Command handled by mission controller: {}", command);
-                    result = CommandResult.success(missionData);
+                    result = missionData.has("error")
+                        ? new CommandResult(false, missionData, missionData.get("error").getAsString())
+                        : CommandResult.success(missionData);
                 } else {
                     result = null;
                 }
@@ -374,7 +388,7 @@ public class CommandDispatcher {
         JsonObject request = pCmd.request;
         Socket clientSocket = pCmd.clientSocket;
         String command = request.get("command").getAsString();
-        JsonObject params = request.has("params") ? request.getAsJsonObject("params") : new JsonObject();
+        JsonObject params = routeParams(command, request);
 
         long startTime = System.currentTimeMillis();
 
@@ -414,7 +428,9 @@ public class CommandDispatcher {
                 JsonObject missionData = new JsonObject();
                 if (missionController.tryHandle(command, params, missionData, client, baritone, clientSocket)) {
                     logger.debug("Command handled by mission controller: {}", command);
-                    result = CommandResult.success(missionData);
+                    result = missionData.has("error")
+                        ? new CommandResult(false, missionData, missionData.get("error").getAsString())
+                        : CommandResult.success(missionData);
                 } else {
                     result = null;
                 }

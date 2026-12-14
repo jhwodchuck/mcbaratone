@@ -70,6 +70,7 @@ public class UploadManager {
         private long lastActivity;
         private long expectedSize;
         private long receivedBytes;
+        private File staging;
         private OutputStream outputStream;
         private MessageDigest digest;
         private String sha256Hash;
@@ -158,9 +159,34 @@ public class UploadManager {
         LOGGER.info("UploadManager initialized with schematic directory: {}", schematicDir.getAbsolutePath());
     }
 
-    /**
-     * Initialize a new upload
-     */
+    /** Wire uploads publish once, on explicit commit. Never truncate existing builds. */
+    synchronized boolean beginTransfer(String name, long size, Socket owner, UploadPriority priority) {
+        if (isShutdown || owner == null || size < -1 || activeUploads.size() >= MAX_CONCURRENT_UPLOADS
+                || activeUploads.containsKey(name) || name.isBlank() || name.contains("/")
+                || name.contains("\\") || name.contains(":") || name.startsWith(".")
+                || name.endsWith(".") || !name.equals(name.strip())) return false;
+        File target = new File(schematicDir, name);
+        if (target.exists()) return false;
+        UploadTask task = new UploadTask(name, target, owner, priority);
+        task.setExpectedSize(size);
+        try {
+            task.digest = MessageDigest.getInstance("SHA-256");
+            task.staging = File.createTempFile(".incoming-", ".part", schematicDir);
+            task.outputStream = new FileOutputStream(task.staging);
+            task.setStatus(UploadStatus.IN_PROGRESS);
+            activeUploads.put(name, task);
+            return true;
+        } catch (IOException | NoSuchAlgorithmException e) {
+            if (task.staging != null) cleanupTask(task);
+            return false;
+        }
+    }
+
+    synchronized boolean ownedTransfer(String name, Socket owner) {
+        UploadTask task = activeUploads.get(name);
+        return task != null && task.staging != null && task.owner == owner;
+    }
+
     public boolean startUpload(String name, long expectedSize, Socket owner, UploadPriority priority) {
         if (isShutdown) {
             LOGGER.warn("UploadManager is shut down, rejecting upload: {}", name);
@@ -218,12 +244,14 @@ public class UploadManager {
         }
 
         try {
+            if (task.staging != null && task.expectedSize >= 0
+                    && data.length > task.expectedSize - task.receivedBytes) return false;
             task.outputStream.write(data);
             task.digest.update(data);
             task.addBytes(data.length);
 
             // Check if upload is complete (if expected size was provided)
-            if (task.expectedSize > 0 && task.receivedBytes >= task.expectedSize) {
+            if (task.staging == null && task.expectedSize > 0 && task.receivedBytes >= task.expectedSize) {
                 completeUpload(task);
             }
 
@@ -248,6 +276,8 @@ public class UploadManager {
         }
 
         try {
+            if (task.staging != null && task.expectedSize >= 0 && task.receivedBytes != task.expectedSize)
+                return false;
             // Close the output stream
             if (task.outputStream != null) {
                 task.outputStream.close();
@@ -267,6 +297,8 @@ public class UploadManager {
                 return false;
             }
 
+            if (task.staging != null)
+                java.nio.file.Files.move(task.staging.toPath(), task.targetFile.toPath());
             task.setStatus(UploadStatus.COMPLETED);
             activeUploads.remove(name);
 
@@ -336,7 +368,7 @@ public class UploadManager {
                 "received_bytes", task.getReceivedBytes(),
                 "expected_size", task.getExpectedSize(),
                 "priority", task.getPriority().toString(),
-                "owner", task.getOwner() != null ? task.getOwner().getRemoteSocketAddress().toString() : "unknown"
+                "owner", task.getOwner() != null ? String.valueOf(task.getOwner().getRemoteSocketAddress()) : "unknown"
             ));
         }
         return uploads;
@@ -441,8 +473,9 @@ public class UploadManager {
         }
 
         // Delete partial file if it exists
-        if (task.targetFile.exists() && task.getStatus() != UploadStatus.COMPLETED) {
-            if (task.targetFile.delete()) {
+        File partial = task.staging == null ? task.targetFile : task.staging;
+        if (partial.exists() && task.getStatus() != UploadStatus.COMPLETED) {
+            if (partial.delete()) {
                 LOGGER.debug("Deleted partial upload file: {}", task.targetFile.getName());
             } else {
                 LOGGER.warn("Failed to delete partial upload file: {}", task.targetFile.getName());
@@ -461,7 +494,7 @@ public class UploadManager {
     /**
      * Clean up expired uploads
      */
-    private void cleanupExpiredUploads() {
+    private synchronized void cleanupExpiredUploads() {
         List<String> expiredUploads = new ArrayList<>();
 
         for (Map.Entry<String, UploadTask> entry : activeUploads.entrySet()) {
@@ -488,7 +521,7 @@ public class UploadManager {
     /**
      * Clean up uploads owned by a disconnected client
      */
-    public void cleanupClientUploads(Socket clientSocket) {
+    public synchronized void cleanupClientUploads(Socket clientSocket) {
         List<String> clientUploads = new ArrayList<>();
 
         for (Map.Entry<String, UploadTask> entry : activeUploads.entrySet()) {

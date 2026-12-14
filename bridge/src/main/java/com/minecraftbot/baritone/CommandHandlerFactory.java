@@ -33,6 +33,7 @@ public class CommandHandlerFactory {
         // Inventory commands
         registerHandler("get_inventory", GetInventoryCommandHandler.class);
         registerHandler("inventory_click", InventoryClickCommandHandler.class);
+        registerHandler("select_enchantment", SelectEnchantmentCommandHandler.class);
         registerHandler("select_trade", SelectTradeCommandHandler.class);
 
         // State commands
@@ -192,7 +193,8 @@ public class CommandHandlerFactory {
      * @return Array of command names
      */
     public static String[] getRegisteredCommands() {
-        return handlerRegistry.keySet().toArray(new String[0]);
+        return java.util.stream.Stream.concat(handlerRegistry.keySet().stream(), handlerInstances.keySet().stream())
+            .distinct().sorted().toArray(String[]::new);
     }
 
     /**
@@ -211,6 +213,6 @@ public class CommandHandlerFactory {
      * @return The number of registered handlers
      */
     public static int getRegisteredHandlerCount() {
-        return handlerRegistry.size();
+        return getRegisteredCommands().length;
     }
 }

@@ -38,9 +38,6 @@ public class BuildCommandHandler extends AbstractCommandHandler {
         switch (action) {
             case "build":
                 return handleBuild(params, baritone);
-            case "select":
-            case "selection":
-                return handleSelection(params, baritone);
             case "status":
                 return handleStatus(baritone);
             default:
@@ -91,31 +88,29 @@ public class BuildCommandHandler extends AbstractCommandHandler {
         }
     }
 
-    private CommandResult handleSelection(JsonObject params, IBaritone baritone) {
-        if (!params.has("action")) {
-            return CommandResult.error("Missing selection action");
-        }
-
-        String action = params.get("action").getAsString();
-
-        executeOnMainThread(Minecraft.getInstance(), () -> {
+    @Override
+    public java.util.concurrent.CompletableFuture<CommandResult> handle(
+            JsonObject params, Minecraft client, IBaritone baritone, Socket socket) {
+        String action = params.has("action") ? params.get("action").getAsString() : "build";
+        if (!java.util.Set.of("set", "clear", "expand", "contract", "shift").contains(action))
+            return super.handle(params, client, baritone, socket);
+        return executeOnMainThread(client, () -> {
+            if (client == null || client.player == null || baritone == null)
+                return CommandResult.error("Selection requires player and Baritone");
             if ("set".equals(action)) {
                 handleSelectionSet(params, baritone);
             } else if ("clear".equals(action)) {
                 baritone.getSelectionManager().removeAllSelections();
             } else {
+                if (baritone.getSelectionManager().getSelections().length == 0)
+                    return CommandResult.error("No selection to modify");
                 handleSelectionModify(params, baritone, action);
             }
+            JsonObject data = new JsonObject();
+            data.addProperty("set".equals(action) ? "set" : "updated", true);
+            data.addProperty("action", action);
+            return CommandResult.success(data);
         });
-
-        JsonObject data = new JsonObject();
-        if ("set".equals(action)) {
-            data.addProperty("set", true);
-        } else {
-            data.addProperty("updated", true);
-        }
-        data.addProperty("action", action);
-        return CommandResult.success(data);
     }
 
     private void handleSelectionSet(JsonObject params, IBaritone baritone) {

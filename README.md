@@ -89,6 +89,9 @@ The default Pytest configuration excludes tests marked `live_readonly` and `live
 
 ## Build the bridge
 
+See the [bridge guide](bridge/README.md), [command reference](bridge/COMMANDS.md)
+and [brewing, enchanting and crafting examples](bridge/WORKSTATIONS.md).
+
 The bridge targets Minecraft 26.2 and requires Java 25. Its pinned Baritone Fabric API dependency, exact upstream source reference, hash, and LGPL-3.0 notice are documented under [`bridge/libs/`](bridge/libs/README.md).
 
 ```powershell

@@ -16,7 +16,7 @@ class CommandCacheTest {
         CommandCache cache = new CommandCache(10, 30_000);
         try {
             assertTrue(cache.isIdempotentCommand("get_version"));
-            assertTrue(cache.isIdempotentCommand("get_recipes"));
+            assertFalse(cache.isIdempotentCommand("get_recipes"));
 
             List<String> liveCommands = List.of(
                 "get_state",

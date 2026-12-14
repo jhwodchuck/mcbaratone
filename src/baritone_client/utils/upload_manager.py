@@ -1,6 +1,7 @@
 """UploadManager facade for schematic uploads with progress tracking."""
 
 import logging
+import base64
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -32,13 +33,13 @@ class UploadProgress:
 
     def __init__(self, data: Dict[str, Any]):
         self.name = data.get("name", "")
-        self.status = UploadStatus(data.get("status", "initializing"))
+        self.status = UploadStatus(data.get("status", "initializing").lower())
         self.progress_percentage = data.get("progress_percentage", 0.0)
         self.received_bytes = data.get("received_bytes", 0)
         self.expected_size = data.get("expected_size", 0)
         self.start_time = data.get("start_time", 0)
         self.last_activity = data.get("last_activity", 0)
-        self.priority = UploadPriority(data.get("priority", "normal"))
+        self.priority = UploadPriority(data.get("priority", "normal").lower())
         self.error_message = data.get("error_message")
 
     def to_dict(self) -> Dict[str, Any]:
@@ -79,12 +80,12 @@ class UploadManager:
         Returns:
             True if started successfully
         """
-        response = self.transport.dispatch("upload/start", {
+        response = self.transport.dispatch("schematic_init", {
             "name": name,
-            "expected_size": expected_size,
+            "size": expected_size,
             "priority": priority.value
         })
-        return response.get("success", False)
+        return response.get("ready") is True
 
     def upload_chunk(self, name: str, data: bytes) -> bool:
         """
@@ -97,13 +98,10 @@ class UploadManager:
         Returns:
             True if processed successfully
         """
-        # For binary data, we might need to encode as base64 or similar
-        # For now, assume the transport handles it
-        response = self.transport.dispatch("upload/chunk", {
-            "name": name,
-            "data": data  # Transport should handle serialization
+        response = self.transport.dispatch("schematic_chunk", {
+            "name": name, "data": base64.b64encode(data).decode("ascii"),
         })
-        return response.get("success", False)
+        return type(response.get("received")) is int and response["received"] == len(data)
 
     def complete_upload(self, name: str, expected_sha256: Optional[str] = None) -> bool:
         """
@@ -118,9 +116,9 @@ class UploadManager:
         """
         payload = {"name": name}
         if expected_sha256:
-            payload["expected_sha256"] = expected_sha256
-        response = self.transport.dispatch("upload/complete", payload)
-        return response.get("success", False)
+            payload["sha256"] = expected_sha256
+        response = self.transport.dispatch("schematic_commit", payload)
+        return response.get("saved") is True
 
     def cancel_upload(self, name: str) -> bool:
         """
@@ -132,8 +130,8 @@ class UploadManager:
         Returns:
             True if cancelled
         """
-        response = self.transport.dispatch("upload/cancel", {"name": name})
-        return response.get("success", False)
+        response = self.transport.dispatch("upload_cancel", {"name": name})
+        return response.get("cancelled") is True
 
     def get_upload_progress(self, name: str) -> Optional[UploadProgress]:
         """
@@ -145,7 +143,7 @@ class UploadManager:
         Returns:
             UploadProgress object or None if not found
         """
-        response = self.transport.dispatch("upload/progress", {"name": name})
+        response = self.transport.dispatch("upload_progress", {"name": name})
         if "error" in response:
             return None
         return UploadProgress(response)
@@ -157,7 +155,7 @@ class UploadManager:
         Returns:
             List of UploadProgress objects
         """
-        response = self.transport.dispatch("upload/active", {})
+        response = self.transport.dispatch("upload_list", {})
         uploads_data = response.get("uploads", [])
         return [UploadProgress(data) for data in uploads_data]
 
@@ -168,5 +166,5 @@ class UploadManager:
         Returns:
             Statistics dictionary
         """
-        response = self.transport.dispatch("upload/stats", {})
-        return response.get("stats", {})
+        response = self.transport.dispatch("upload_stats", {})
+        return response

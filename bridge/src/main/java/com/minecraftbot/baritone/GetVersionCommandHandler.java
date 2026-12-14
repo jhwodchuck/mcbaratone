@@ -67,6 +67,14 @@ public class GetVersionCommandHandler extends AbstractCommandHandler {
             capabilities.addProperty("mutation_auto_retry", false);
             capabilities.addProperty("shared_death_tracker", true);
             capabilities.addProperty("legacy_event_drain", true);
+            capabilities.addProperty("brewing_v1", true);
+            capabilities.addProperty("enchanting_v1", true);
+            capabilities.addProperty("workstation_click_guard_v1", true);
+            capabilities.addProperty("explicit_schematic_commit_v1", true);
+            capabilities.addProperty("crafting_displays_v1", true);
+            var commands = new com.google.gson.JsonArray();
+            for (String route : CommandHandlerFactory.getRegisteredCommands()) commands.add(route);
+            data.add("registered_handlers", commands);
             data.add("capabilities", capabilities);
             return CommandResult.success(data);
         } catch (Exception e) {

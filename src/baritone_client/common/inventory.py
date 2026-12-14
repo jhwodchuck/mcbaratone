@@ -1136,8 +1136,8 @@ def get_recipes_for(client, item_id: str) -> List[Dict]:
             "limit": 5,
         })
         
-        if response.get("status") == "ok":
-            return response.get("data", {}).get("recipes", [])
+        if response.get("status", "ok") == "ok" and not response.get("error"):
+            return response.get("data", response).get("recipes", [])
         return []
         
     except Exception:

@@ -35,7 +35,7 @@ def is_traced_command(route: str) -> bool:
         "command/cancel",
         "place_block",
         "interact_block", "use_bucket", "use_item", "smelt_items",
-        "inventory_click", "dig_block", "place_fire", "throw_item", "select_slot",
+        "click_recipe", "select_enchantment", "inventory_click", "dig_block", "place_fire", "throw_item", "select_slot",
         "break_block",
         "set_fast_break",
         "craft",
@@ -136,7 +136,7 @@ def translate_route(route: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             "init": "schematic_init",
             "chunk": "schematic_chunk",
             "commit": "schematic_commit",
-        }.get(suffix, "schematic_init")
+        }.get(suffix, route)
     elif route in {"goal/apply", "goal/clear"}:
         mapped_route = "goal"
         if route == "goal/clear":
