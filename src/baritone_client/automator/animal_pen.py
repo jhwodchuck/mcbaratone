@@ -17,6 +17,12 @@ fill. Ground just outside the ring is cut down to the floor as well: a mob
 standing one block higher would step straight over a fence. Rock and old
 cobblestone paving are dug like earth; trees and placed blocks are not.
 
+Fill and floor are plain cobblestone (or dirt the cut dug up), fetched from
+home: they lie under the pen where nothing needs protecting. Polished stone,
+which only the base wall and buildings can use, is kept for them. Live A1
+2026-12-13: the first pen pass stopped at 44/92 cells with no polished stone
+at home and 772 cobblestone in its chests.
+
 Work is bounded and resumable: one pass lays up to ``BATCH`` cells.
 """
 
@@ -62,6 +68,9 @@ DIGGABLE_ROCK = frozenset({
     "minecraft:calcite", "minecraft:cobblestone", "minecraft:mossy_cobblestone",
     "minecraft:cobbled_deepslate",
 })
+
+#: Fill and floor blocks, in using order: cobblestone from home, then dug dirt.
+FILL_BLOCKS = ("minecraft:cobblestone", "minecraft:dirt")
 
 
 def _custom(state: Any) -> dict:
@@ -439,18 +448,44 @@ def _survey(client: Any, plan: List[Tuple[Position, str]]) -> Tuple[List[Tuple[P
     return missing, done, ""
 
 
+def _carried_fill(client: Any) -> List[str]:
+    from ..common.inventory import get_inventory
+
+    counts = get_inventory(client)
+    return [item for item in FILL_BLOCKS if isinstance(counts, Mapping)
+            and type(counts.get(item)) is int and counts[item] > 0]
+
+
+def _fetch_fill(client: Any, state: Any, wanted: int) -> None:
+    """Carry ``wanted`` fill blocks, topping cobblestone up from home storage."""
+    from ..common.food_supply import _base_anchor
+    from ..common.home_respawn import withdraw_from_home_containers
+    from ..common.inventory import count_item
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    carried = {item: count_item(client, item) for item in FILL_BLOCKS}
+    short = wanted - sum(carried.values())
+    anchor = _base_anchor(state)
+    if short <= 0 or anchor is None:
+        return
+    cobble = FILL_BLOCKS[0]
+    try:
+        withdraw_from_home_containers(client, state, cobble, carried[cobble] + short, origin=anchor,
+                                      radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True)
+    except Exception as exc:
+        print(f"ANIMAL PEN: could not fetch cobblestone ({exc})")
+
+
 def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -> Tuple[int, str]:
     """Dig, fill and fence up to one batch; ``(done, stop reason)``."""
     from ..common import base
     from ..common.build_safety import has_build_survival_margin
     from ..common.house_clearing import break_house_block
-    from ..common.inventory import get_inventory
-    from .stone_house import fetch_stone, spare_stone
     from .storehouse import _block, _get_in_reach, _soft, _unsafe_stop
 
-    stone_cells = sum(role in ("fill", "floor") for _cell, role in batch)
-    if stone_cells:
-        fetch_stone(client, state, stone_cells)
+    fill_cells = sum(role in ("fill", "floor") for _cell, role in batch)
+    if fill_cells:
+        _fetch_fill(client, state, fill_cells)
     fences = sum(role == "fence" for _cell, role in batch)
     if fences and _ensure_fences(client, state, fences) <= 0:
         return 0, "no fences, and too few planks at home to craft them"
@@ -464,11 +499,11 @@ def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -
                 carried = _carried_fences(client)
                 material = carried[0][1] if carried else None
             elif role != "dig":
-                material = next(iter(spare_stone(get_inventory(client))), None)
+                material = next(iter(_carried_fill(client)), None)
             else:
                 material = ""
             if material is None:
-                return done, "out of fences" if role == "fence" else "out of spare stone"
+                return done, "out of fences" if role == "fence" else "out of cobblestone"
             if not _get_in_reach(client, cell, [c for c, _r in batch[index + 1:]], keep_off):
                 stop = "a defensive stop" if _unsafe_stop(client) else "no stand within reach"
                 return done, f"{stop} at {cell}"

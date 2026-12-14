@@ -8,12 +8,13 @@ import pytest
 from baritone_client.automator import animal_pen, house_upkeep, stone_house, storehouse
 from baritone_client.automator.adaptive_scheduler import GameSignals
 from baritone_client.automator.local_opportunity import OpportunityKind
-from baritone_client.common import base, build_safety, harness_ops, house_clearing, inventory, navigation
+from baritone_client.common import base, build_safety, harness_ops, home_respawn, house_clearing, inventory, navigation
 
 HOUSE = (100, 64, 100)  # placeholder starter house origin
 ANCHOR = (103, 65, 103)  # placeholder base anchor inside the house
 GROUND_Y = 64
 GRASS, AIR, POLISHED = "minecraft:grass_block", "minecraft:air", "minecraft:polished_andesite"
+COBBLE, DIRT = "minecraft:cobblestone", "minecraft:dirt"
 FENCE, GATE = "minecraft:oak_fence", "minecraft:oak_fence_gate"
 
 
@@ -176,10 +177,12 @@ def test_only_fence_height_blocks_count_as_fence(block, fenced):
 class Yard:
     """Blocks of a grass world; placing, digging, crafting and the gate's facing."""
 
-    def __init__(self, monkeypatch, pack=None, height=lambda _x, _z: GROUND_Y):
+    def __init__(self, monkeypatch, pack=None, height=lambda _x, _z: GROUND_Y, home=None):
         self.blocks = {}
         self.height = height
-        self.pack = {POLISHED: 200, "minecraft:oak_planks": 64, **(pack or {})}
+        self.pack = {COBBLE: 200, POLISHED: 200, "minecraft:oak_planks": 64, **(pack or {})}
+        self.home = dict(home or {})
+        self.withdrawals = []
         self.stood = (103, 65, 98)
         self.yaw = None
         self.placed = []
@@ -189,7 +192,8 @@ class Yard:
         mp = monkeypatch
         mp.setattr(storehouse, "_get_in_reach", lambda *_a, **_k: True)
         mp.setattr(storehouse, "_withdraw_planks", lambda *_a, **_k: None)
-        mp.setattr(stone_house, "fetch_stone", lambda *_a, **_k: None)
+        mp.setattr(stone_house, "fetch_stone", self.refuse)
+        mp.setattr(home_respawn, "withdraw_from_home_containers", self.withdraw)
         mp.setattr(build_safety, "has_build_survival_margin", lambda *_a, **_k: True)
         mp.setattr(base, "robust_place", self.place)
         mp.setattr(house_clearing, "break_house_block", self.dig)
@@ -205,6 +209,16 @@ class Yard:
     def _walk(self, cell):
         self.stood = cell
         return True
+
+    @staticmethod
+    def refuse(*_a, **_k):
+        raise AssertionError("the pen must not fetch the polished stone the wall and buildings need")
+
+    def withdraw(self, _client, _state, item, wanted, **_k):
+        self.withdrawals.append((item, wanted))
+        taken = min(self.home.get(item, 0), max(0, wanted - self.pack.get(item, 0)))
+        self.home[item] = self.home.get(item, 0) - taken
+        self.pack[item] = self.pack.get(item, 0) + taken
 
     def block(self, cell):
         return self.blocks.get(cell, GRASS if cell[1] <= self.height(cell[0], cell[2]) else AIR)
@@ -323,6 +337,48 @@ def test_an_existing_full_block_on_the_ring_is_replaced_by_a_fence(monkeypatch):
     yard.blocks[rubble] = "minecraft:cobblestone"
     _build(yard, state)
     assert yard.blocks[rubble] == FENCE
+
+
+def _hillside(x, _z):
+    return GROUND_Y + (1 if x % 2 else 0)
+
+
+def test_fill_and_floor_are_cobblestone_fetched_from_home_and_polished_stone_is_kept(monkeypatch):
+    # Live A1 2026-12-13: no polished stone at home stopped the pen at 44/92 cells.
+    yard = Yard(monkeypatch, pack={COBBLE: 0}, height=_hillside, home={COBBLE: 772})
+    state = _state()
+    _build(yard, state, passes=10)
+    assert state.custom_data[animal_pen.KEY]["finished"]
+    laid = [item for _cell, item in yard.placed if item != FENCE]
+    assert laid and set(laid) == {COBBLE}
+    assert yard.pack[POLISHED] == 200, "polished stone is for the wall and buildings"
+    assert yard.withdrawals and {item for item, _n in yard.withdrawals} == {COBBLE}
+    assert yard.home[COBBLE] == 772 - len(laid) + yard.pack[COBBLE]
+
+
+def test_a_pass_fetches_only_what_its_batch_is_short(monkeypatch):
+    yard = Yard(monkeypatch, pack={COBBLE: 3, DIRT: 2}, height=_hillside, home={COBBLE: 772})
+    animal_pen._fetch_fill(yard.client, _state(), 20)
+    assert yard.withdrawals == [(COBBLE, 3 + 20 - 5)]
+    animal_pen._fetch_fill(yard.client, _state(), 20)
+    assert len(yard.withdrawals) == 1, "carrying enough already: no trip to the chests"
+
+
+def test_dug_dirt_fills_once_the_cobblestone_runs_out(monkeypatch):
+    yard = Yard(monkeypatch, pack={COBBLE: 5, DIRT: 200}, height=_hillside)
+    state = _state()
+    _build(yard, state, passes=10)
+    assert state.custom_data[animal_pen.KEY]["finished"]
+    laid = [item for _cell, item in yard.placed if item != FENCE]
+    assert laid[:5] == [COBBLE] * 5 and set(laid[5:]) == {DIRT}
+
+
+def test_no_fill_anywhere_stops_the_pass_and_says_so(monkeypatch):
+    yard = Yard(monkeypatch, pack={COBBLE: 0}, height=_hillside)
+    state = _state()
+    ok, detail, _b, _a = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
+    assert detail.endswith("stopped: out of cobblestone")
+    assert not any(item == POLISHED for _cell, item in yard.placed)
 
 
 def test_the_pen_is_not_finished_until_the_gate_hangs(monkeypatch):
