@@ -41,6 +41,7 @@ class OpportunityKind(str, Enum):
     CRAFTER_MACHINE = "crafter_machine"
     IRON_FARM_WORK = "iron_farm_work"
     XP_FARM = "xp_farm"
+    MACHINE_SITE = "machine_site"
     GEAR_RECYCLING = "gear_recycling"
     PACK_UPKEEP = "pack_upkeep"
     BOW_KIT = "bow_kit"
@@ -91,6 +92,7 @@ JOB_COOLDOWNS = {
     OpportunityKind.CRAFTER_MACHINE: 90.0,
     OpportunityKind.IRON_FARM_WORK: 900.0,
     OpportunityKind.XP_FARM: 90.0,
+    OpportunityKind.MACHINE_SITE: 300.0,
     OpportunityKind.GEAR_RECYCLING: 300.0,
     OpportunityKind.BASE_WALL: 300.0,
     OpportunityKind.ANIMAL_PEN: 300.0,

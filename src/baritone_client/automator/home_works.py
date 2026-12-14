@@ -12,7 +12,7 @@ import time
 from importlib import import_module
 from typing import Any, Callable, List, Optional, Tuple
 
-from . import composting, farm_plot, furnace_bank, xp_farm
+from . import composting, farm_plot, furnace_bank, machine_sites, xp_farm
 from .local_opportunity import LocalOpportunity, OpportunityKind
 
 #: kind -> (module, select function, run function)
@@ -25,10 +25,11 @@ WORKS = {
     OpportunityKind.IRON_FARM_WORK: ("iron_farm_work", "select", "run"),
     OpportunityKind.XP_FARM: ("xp_farm", "select", "run"),
     OpportunityKind.COMPOSTING: ("composting", "select_composting", "run_composting"),
+    OpportunityKind.MACHINE_SITE: ("machine_sites", "select_machine_site", "run_machine_site"),
 }
 KINDS = frozenset(WORKS)
 #: Imported here so every blueprint is registered before any site is chosen.
-REGISTERED = (composting, farm_plot, furnace_bank, xp_farm)
+REGISTERED = (composting, farm_plot, furnace_bank, machine_sites, xp_farm)
 
 
 def _function(kind: OpportunityKind, index: int) -> Callable[..., Any]:

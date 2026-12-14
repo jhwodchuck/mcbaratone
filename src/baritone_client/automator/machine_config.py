@@ -58,7 +58,7 @@ def _validated(raw, signature, data):
         previous = data.get(key, {})
         if not isinstance(previous, dict):
             raise ValueError(f"unreadable {key} ledger")
-        if key in ("cane_machine", "crafter_machine"):
+        if key in ("cane_machine", "crafter_machine") and "origin" in settings:
             if not _position(settings.get("origin")):
                 raise ValueError(f"{key} needs integer XYZ coordinates")
             if "origin" in previous and previous["origin"] != settings["origin"]:
@@ -76,9 +76,14 @@ def _validated(raw, signature, data):
                 if not _position(settings.get("farm_location")) or not isinstance(settings.get("structure_witnesses"), dict):
                     raise ValueError("incomplete iron site")
         proposed[key] = {k: v for k, v in previous.items() if k not in _FIELDS[key]}
+        if key in ("cane_machine", "crafter_machine") and "origin" not in settings and "origin" in previous:
+            proposed[key]["origin"] = previous["origin"]  # a site the controller chose (machine_sites)
         proposed[key].update(settings)
     for key in proposed.keys() - {"xp_farm"}:
-        x1, z1, x2, z2 = next(_sites({key: proposed[key]}, None))
+        own = next(_sites({key: proposed[key]}, None), None)
+        if own is None:
+            continue  # the controller will choose a site clear of the others
+        x1, z1, x2, z2 = own
         for left, top, right, bottom in _sites({**data, **proposed}, key):
             if x1 <= right and x2 >= left and z1 <= bottom and z2 >= top:
                 raise ValueError("overlapping machine sites")

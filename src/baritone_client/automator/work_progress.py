@@ -84,6 +84,7 @@ _PRODUCTIVE_OPPORTUNITIES = {
     "crafter_machine",
     "iron_farm_work",
     "xp_farm",
+    "machine_site",
     "composting",
     "gear_recycling",
     "pack_upkeep",

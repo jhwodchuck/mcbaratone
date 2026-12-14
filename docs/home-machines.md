@@ -23,6 +23,24 @@ dedicated locations. Omit jobs you don't want. Keep this file out of Git.
 }
 ```
 
+Leave `origin` out of `cane_machine` or `crafter_machine` to let the
+controller choose the site. It searches within 22 m of home for ground it
+can level with little digging and filling. It keeps clear of the house,
+pen, storehouse, farm plots and other builds, and stays inside the base
+wall. It then levels the floor, clears everything above it to air, and
+pours the cane collector's source water. Finally it records the machine's
+origin. A chosen origin persists across restarts, and naming a different
+`origin` later is refused like any other move.
+
+```json
+{
+  "world_signature": "<current world signature>",
+  "cane_machine": {"enabled": true},
+  "crafter_machine": {"enabled": true, "recipe": "gold_ingot"},
+  "xp_farm": {"enabled": true}
+}
+```
+
 The controller reads the file on resume. A seed and a world name or endpoint
 must be available, with a matching signature. Duplicate keys, unsupported
 settings, overlapping designated sites, or invalid permissions disable the

@@ -72,7 +72,12 @@ class Blueprint:
     (grass for a soil cell, say). ``max_earthwork`` caps the cut and fill,
     ``max_cut`` how deep a column may be dug, and
     ``max_rise`` how far the floor may sit above or below home.
-    ``view_radius`` is how far round home the ground is read (32 at most).
+    ``view_radius`` is how far round home the ground is read (32 at most),
+    and ``max_from_home`` how far the footprint's middle may be from home.
+    ``clear`` empties every cell above the floor, plants included, up to
+    ``height``. ``owner`` names the job a site is prepared for: that job
+    does not keep out of it. ``avoid(state)`` lists more rectangles to keep
+    clear of.
     """
 
     key: str
@@ -88,6 +93,10 @@ class Blueprint:
     max_cut: int = MAX_CUT
     max_rise: int = MAX_RISE
     view_radius: int = VIEW_RADIUS
+    max_from_home: float = MAX_FROM_HOME
+    clear: bool = False
+    owner: str = ""
+    avoid: Optional[Callable[[Any], Iterable[Rect]]] = None
 
 
 # --- record ---------------------------------------------------------------------
@@ -192,7 +201,7 @@ def find_site(blueprint: Blueprint, voxels: Iterable[Mapping[str, Any]], center:
         for oz in range(cz - reach + 3, cz + reach - d):
             rect = (ox, oz, ox + w - 1, oz + d - 1)
             mid = (ox + (w - 1) / 2, oz + (d - 1) / 2)
-            if math.hypot(mid[0] - anchor[0], mid[1] - anchor[2]) > MAX_FROM_HOME:
+            if math.hypot(mid[0] - anchor[0], mid[1] - anchor[2]) > blueprint.max_from_home:
                 continue
             if inside is not None and not _within(rect, inside):
                 continue
@@ -230,7 +239,7 @@ def keep_out_of(state: Any, house: Position, own_key: str) -> List[Rect]:
         rects.append((pen[0] - PEN_CLEARANCE, pen[1] - PEN_CLEARANCE, pen[2] + PEN_CLEARANCE, pen[3] + PEN_CLEARANCE))
     for blueprint in REGISTRY.values():
         origin = origin_of(state, blueprint.key)
-        if blueprint.key != own_key and origin is not None:
+        if own_key not in (blueprint.key, blueprint.owner) and origin is not None:
             rects.append((origin[0], origin[2], origin[0] + blueprint.width - 1, origin[2] + blueprint.depth - 1))
     return rects
 
@@ -258,8 +267,9 @@ def _choose_site(client: Any, state: Any, blueprint: Blueprint, house: Position,
         inside = tuple(int(v) for v in ring) if ring is not None and len(ring) == 4 else None
     except (TypeError, ValueError):
         inside = None
+    keep_out = keep_out_of(state, house, blueprint.key) + list(blueprint.avoid(state) if blueprint.avoid else ())
     return find_site(blueprint, _view(client, blueprint.view_radius), center, anchor=anchor,
-                     keep_out=keep_out_of(state, house, blueprint.key), keep_clear=base_points(state), inside=inside)
+                     keep_out=keep_out, keep_clear=base_points(state), inside=inside)
 
 
 # --- plan and build ---------------------------------------------------------------
@@ -270,6 +280,11 @@ def plan(blueprint: Blueprint, origin: Position, low: Iterable[Sequence[int]] = 
     x, y, z = origin
     cells: List[Cell] = [((hx, cy, hz), "dig", "") for hx, hz, ground in (tuple(map(int, c)) for c in high)
                          for cy in range(ground, y, -1)]
+    if blueprint.clear:
+        dug = {cell for cell, _role, _block in cells}
+        cells += [((x + dx, y + dy, z + dz), "clear", "") for dy in range(blueprint.height, 0, -1)
+                  for dx in range(blueprint.width) for dz in range(blueprint.depth)
+                  if (x + dx, y + dy, z + dz) not in dug]
     own_floor = {(x + dx, y, z + dz) for dx, dy, dz, _block in blueprint.blocks if dy == 0}
     cells += [((lx, cy, lz), "fill", "") for lx, lz, ground in (tuple(map(int, c)) for c in low)
               for cy in range(ground + 1, y + 1) if (lx, cy, lz) not in own_floor]
@@ -286,6 +301,8 @@ def matches(block: str, role: str, want: str, accepts: Mapping[str, frozenset] =
 
     if role == "dig":
         return _soft(block) or block in CROPS
+    if role == "clear":
+        return block in ("minecraft:air", "minecraft:cave_air")
     if role in ("floor", "fill"):
         return harness_ops._is_solid_support_block(block) and not any(
             token in block for token in ("leaves", "_log", "torch"))
@@ -381,7 +398,7 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
                 return done, "health or hunger fell below the construction margin"
             if role == "block":
                 material = want if count_item(client, want) > 0 else None
-            elif role != "dig":
+            elif role not in ("dig", "clear"):
                 material = next(iter(carried_fill(client)), None)
             else:
                 material = ""
@@ -395,11 +412,11 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
                 return done, f"unverified cell at {cell}"
             if matches(current, role, want, blueprint.accepts):
                 continue
-            if role == "dig" or not (_soft(current) or "water" in current):
+            if role in ("dig", "clear") or not (_soft(current) or "water" in current):
                 break_house_block(client, *cell, current)
                 cleared = _block(client, cell)
-                if role == "dig":
-                    if not cleared or not matches(cleared, "dig", ""):
+                if role in ("dig", "clear"):
+                    if not cleared or not matches(cleared, role, ""):
                         return done, f"could not dig out {current.split(':')[-1]} at {cell}"
                     done += 1
                     continue
@@ -433,7 +450,7 @@ def run(client: Any, state: Any, blueprint: Blueprint, *, now: Optional[float] =
         if site is None:
             record["next_check"] = current + NO_SITE_RETRY_SECONDS
             detail = (f"no level {blueprint.width}x{blueprint.depth} site for the {blueprint.name}"
-                      f" within {MAX_FROM_HOME:.0f} m of home")
+                      f" within {blueprint.max_from_home:.0f} m of home")
             print(f"{label}: {detail}")
             return False, detail, 0, 0
         origin, low, high = site
