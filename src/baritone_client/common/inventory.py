@@ -584,6 +584,15 @@ def _ensure_wooden_tool_ingredients(client, item_id: str, count: int) -> bool:
     return _ensure_raw_planks(client, mat_planks + stick_planks)
 
 
+_RECIPE_WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo")
+
+
+def _wood_recipe(wood: str, plank_slots, stick_slots, output: int) -> Dict:
+    """One wood's shaped recipe: literal planks (never another wood) and sticks."""
+    return {"placements": [*((f"minecraft:{wood}_planks", slot) for slot in plank_slots),
+                           *(("minecraft:stick", slot) for slot in stick_slots)], "output": output}
+
+
 # Progression recipes the bridge cannot craft: native `craft` depends on
 # recipe listing (broken on the live 1.21.x client) and `auto_craft` only
 # knows a hardcoded slice (planks, sticks, stone/wood tools, iron
@@ -670,31 +679,12 @@ _MANUAL_GRID_RECIPES: Dict[str, Dict] = {
     },
     # The starter-house repair path derives the door id from the carried
     # plank family. Keep these selectors literal so mixed planks cannot craft
-    # a different door from the expected output.
-    **{
-        f"minecraft:{wood}_door": {
-            "placements": [
-                (f"minecraft:{wood}_planks", 1),
-                (f"minecraft:{wood}_planks", 2),
-                (f"minecraft:{wood}_planks", 4),
-                (f"minecraft:{wood}_planks", 5),
-                (f"minecraft:{wood}_planks", 7),
-                (f"minecraft:{wood}_planks", 8),
-            ],
-            "output": 3,
-        }
-        for wood in (
-            "oak",
-            "spruce",
-            "birch",
-            "jungle",
-            "acacia",
-            "dark_oak",
-            "mangrove",
-            "cherry",
-            "bamboo",
-        )
-    },
+    # a different door from the expected output. Fences and gates (the animal
+    # pen) are not in the bridge's slice either: live A1 2026-12-13 failed
+    # "Recipe not found" for oak_fence with 45 oak planks and 27 sticks carried.
+    **{f"minecraft:{wood}_door": _wood_recipe(wood, (1, 2, 4, 5, 7, 8), (), 3) for wood in _RECIPE_WOODS},
+    **{f"minecraft:{wood}_fence": _wood_recipe(wood, (4, 6, 7, 9), (5, 8), 3) for wood in _RECIPE_WOODS},
+    **{f"minecraft:{wood}_fence_gate": _wood_recipe(wood, (5, 8), (4, 6, 7, 9), 1) for wood in _RECIPE_WOODS},
     # BOOT_SEQUENCE tools and farm equipment.
     "minecraft:wooden_hoe": {
         "placements": [
