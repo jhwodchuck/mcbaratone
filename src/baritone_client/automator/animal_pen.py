@@ -34,6 +34,9 @@ import math
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+# Rock dug like earth, and fill blocks in using order: shared with every blueprint.
+from .blueprint import DIGGABLE_ROCK, carried_fill as _carried_fill, fetch_fill
+
 Position = Tuple[int, int, int]
 Column = Tuple[int, int]
 Rect = Tuple[int, int, int, int]
@@ -64,15 +67,6 @@ NO_SITE_RETRY_SECONDS = 86400.0
 SITE_RULE = 2
 DONE_RECHECK_SECONDS = 6 * 3600.0
 STICK = "minecraft:stick"
-#: Rock the earthwork digs like earth (old cobblestone paths and pillars included).
-DIGGABLE_ROCK = frozenset({
-    "minecraft:andesite", "minecraft:granite", "minecraft:diorite", "minecraft:tuff",
-    "minecraft:calcite", "minecraft:cobblestone", "minecraft:mossy_cobblestone",
-    "minecraft:cobbled_deepslate",
-})
-
-#: Fill and floor blocks, in using order: cobblestone from home, then dug dirt.
-FILL_BLOCKS = ("minecraft:cobblestone", "minecraft:dirt")
 
 
 def _custom(state: Any) -> dict:
@@ -450,32 +444,8 @@ def _survey(client: Any, plan: List[Tuple[Position, str]]) -> Tuple[List[Tuple[P
     return missing, done, ""
 
 
-def _carried_fill(client: Any) -> List[str]:
-    from ..common.inventory import get_inventory
-
-    counts = get_inventory(client)
-    return [item for item in FILL_BLOCKS if isinstance(counts, Mapping)
-            and type(counts.get(item)) is int and counts[item] > 0]
-
-
 def _fetch_fill(client: Any, state: Any, wanted: int) -> None:
-    """Carry ``wanted`` fill blocks, topping cobblestone up from home storage."""
-    from ..common.food_supply import _base_anchor
-    from ..common.home_respawn import withdraw_from_home_containers
-    from ..common.inventory import count_item
-    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
-
-    carried = {item: count_item(client, item) for item in FILL_BLOCKS}
-    short = wanted - sum(carried.values())
-    anchor = _base_anchor(state)
-    if short <= 0 or anchor is None:
-        return
-    cobble = FILL_BLOCKS[0]
-    try:
-        withdraw_from_home_containers(client, state, cobble, carried[cobble] + short, origin=anchor,
-                                      radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True)
-    except Exception as exc:
-        print(f"ANIMAL PEN: could not fetch cobblestone ({exc})")
+    fetch_fill(client, state, wanted, "ANIMAL PEN")
 
 
 def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -> Tuple[int, str]:

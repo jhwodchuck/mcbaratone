@@ -77,6 +77,7 @@ _PRODUCTIVE_OPPORTUNITIES = {
     "base_wall",
     "utility",
     "workstation",
+    "furnace_bank",
     "gear_recycling",
     "pack_upkeep",
     "bow_kit",

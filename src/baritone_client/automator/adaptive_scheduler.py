@@ -21,7 +21,7 @@ from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
 from . import utility_jobs
 from . import station_jobs
-from . import animal_pen, bow_kit, gear_recycling, iron_stockpile, mining_prep, storm_rest
+from . import animal_pen, bow_kit, furnace_bank, gear_recycling, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
     role_focused_candidates,
@@ -599,6 +599,7 @@ class AdaptiveScheduler:
                                 self._cooldown_ready(OpportunityKind.UTILITY, current_time), trace),
             station_jobs.select(self.client, self.state, signals,
                                 self._cooldown_ready(OpportunityKind.WORKSTATION, current_time), trace),
+            furnace_bank.select_furnace_bank(self.state, signals, self._cooldown_ready(OpportunityKind.FURNACE_BANK, current_time)),
             gear_recycling.select_gear_recycling(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.GEAR_RECYCLING, current_time)),
             pack_upkeep.select_pack_opportunity(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.PACK_UPKEEP, current_time)),
             bow_kit.select_bow_kit(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.BOW_KIT, current_time)),
@@ -730,6 +731,8 @@ class AdaptiveScheduler:
                 result = OpportunityResult(opportunity, *utility_jobs.run(self.client, self.state, opportunity))
             elif opportunity.kind is OpportunityKind.WORKSTATION:
                 result = OpportunityResult(opportunity, *station_jobs.run(self.client, self.state, opportunity))
+            elif opportunity.kind is OpportunityKind.FURNACE_BANK:
+                result = OpportunityResult(opportunity, *furnace_bank.run_furnace_bank(self.client, self.state))
             elif opportunity.kind is OpportunityKind.GEAR_RECYCLING:
                 result = OpportunityResult(opportunity, *gear_recycling.run_gear_recycling(self.client, self.state))
             elif opportunity.kind is OpportunityKind.HOUSE_UPKEEP:

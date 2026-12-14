@@ -225,13 +225,18 @@ def _recover_from_storage(client: Any, state: Any) -> list[str]:
     return fetched
 
 
-def _smelt_raw_iron(client: Any, state: Any) -> int:
+def _smelt_raw_iron(client: Any, state: Any, *, later: bool = False) -> int:
+    """Smelt carried raw iron now; with ``later``, leave it in the furnace bank
+    when there is one and return only the ingots the bank had finished."""
     from ..common.livestock_food import _home_furnace
     from ..common.resources import _smelt_with_furnace
+    from .furnace_bank import load_later
 
     raw = _count(client, RAW_IRON)
     if raw <= 0:
         return 0
+    if later and (finished := load_later(client, state)) is not None:
+        return finished
     before = _count(client, IRON_INGOT)
     try:
         _smelt_with_furnace(client, IRON_INGOT, before + raw, _home_furnace(client, state))

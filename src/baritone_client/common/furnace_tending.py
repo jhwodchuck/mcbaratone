@@ -1,0 +1,174 @@
+"""Load a furnace and walk away; collect what it made on a later visit.
+
+``smelt_in_furnace`` stands at the furnace until the whole batch is done,
+about ten seconds an item: five minutes for a stack of raw iron. A furnace
+keeps smelting with nobody beside it, so ``tend_furnace`` does one visit:
+
+1. take out finished output (slot 2);
+2. put a carried stack of ``load`` in the input slot when it is empty or
+   holds the same item, using the bridge's ``smelt_items``, which checks the
+   transfer landed;
+3. top the fuel slot up to what the input needs, one coal at a time: a
+   whole stack in one furnace would leave the next one with none;
+4. close the furnace and report what is in it now.
+
+It never evicts another item from the input, so a batch already smelting
+finishes. Input goes in only with fuel to burn it, carried or in the slot.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from typing import Any, Dict, Mapping, Optional, Tuple
+
+FURNACE_MENUS = {"FurnaceMenu", "FurnaceScreenHandler", "BlastFurnaceMenu", "SmokerMenu"}
+#: A furnace smelts one item in ten seconds; coal and charcoal burn for eight.
+SECONDS_PER_ITEM = 10.0
+FUEL_SMELTS = {"minecraft:coal": 8, "minecraft:charcoal": 8}
+
+Slots = Dict[int, Mapping[str, Any]]
+
+
+@dataclass
+class FurnaceVisit:
+    opened: bool = False
+    collected: Dict[str, int] = field(default_factory=dict)
+    loaded: int = 0
+    fuelled: int = 0
+    input_item: str = ""
+    input_count: int = 0
+    fuel_count: int = 0
+    output_left: int = 0
+    problem: str = ""
+
+    @property
+    def seconds_left(self) -> float:
+        return self.input_count * SECONDS_PER_ITEM
+
+
+def _count(slot: Optional[Mapping[str, Any]]) -> int:
+    if not slot or slot.get("id") in (None, "", "minecraft:air"):
+        return 0
+    try:
+        return max(0, int(slot.get("count", 0) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _read(client: Any) -> Tuple[Optional[int], Slots]:
+    screen = client.transport.dispatch("get_screen", {})
+    data = screen.get("data", screen) if isinstance(screen, Mapping) else {}
+    if data.get("type") not in FURNACE_MENUS or data.get("sync_id") is None:
+        return None, {}
+    slots = {int(s["slot"]): s for s in data.get("slots", []) if isinstance(s, Mapping) and "slot" in s}
+    return (int(data["sync_id"]), slots) if all(i in slots for i in (0, 1, 2)) else (None, {})
+
+
+def _source(slots: Slots, item: Optional[str]) -> Optional[int]:
+    """The largest carried stack of ``item``."""
+    found = [(_count(s), i) for i, s in slots.items() if i >= 3 and item and s.get("id") == item and _count(s)]
+    return max(found)[1] if found else None
+
+
+def _click(client: Any, sync_id: int, slot: int, button: int) -> None:
+    client.transport.dispatch("inventory_click", {"slot": slot, "type": "PICKUP", "button": button,
+                                                  "sync_id": sync_id})
+
+
+def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -> Tuple[int, Slots, str]:
+    """Move ``wanted`` of the carried ``fuel`` into slot 1 one at a time.
+
+    Picks the stack up, right-clicks single items onto the fuel slot and puts
+    the rest back where it came from. Returns ``(moved, slots, problem)``.
+
+    The pack stack must shrink by exactly ``wanted``: a lost click shows
+    there. The fuel slot may read one short, because a furnace with input
+    lights as soon as its first coal lands and burns that coal at once.
+    """
+    source = _source(slots, fuel)
+    if source is None or wanted <= 0:
+        return 0, slots, ""
+    before_fuel, before_source = _count(slots[1]), _count(slots[source])
+    wanted = min(wanted, before_source)
+    _click(client, sync_id, source, 0)
+    for _ in range(wanted):
+        _click(client, sync_id, 1, 1)
+    _click(client, sync_id, source, 0)
+    _sync, after = _read(client)
+    if not after:
+        return 0, slots, "the furnace screen closed while fuelling"
+    gained = _count(after[1]) - before_fuel
+    if _count(after.get(source)) != before_source - wanted or not wanted - 1 <= gained <= wanted:
+        return max(0, gained), after, "the fuel transfer was not verified"
+    return wanted, after, ""
+
+
+def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[str] = None,
+                 output: Optional[str] = None, fuel: Optional[str] = None) -> FurnaceVisit:
+    """One visit: collect, load, fuel, close. Never waits for smelting."""
+    from . import harness_ops
+
+    visit = FurnaceVisit()
+    if not harness_ops.open_container(client, position):
+        visit.problem = f"could not open the furnace at {position}"
+        return visit
+    try:
+        sync_id, slots = _read(client)
+        if sync_id is None:
+            visit.problem = "no furnace screen"
+            return visit
+        visit.opened = True
+        made = _count(slots[2])
+        if made:
+            item = str(slots[2]["id"])
+            client.transport.dispatch("inventory_click", {"slot": 2, "type": "QUICK_MOVE", "button": 0,
+                                                          "sync_id": sync_id})
+            sync_id, slots = _read(client)
+            if sync_id is None:
+                visit.problem = "the furnace screen closed"
+                return visit
+            if made - _count(slots[2]) > 0:
+                visit.collected[item] = made - _count(slots[2])
+            if _count(slots[2]):
+                visit.problem = "no room in the pack for all the output"
+        burn = FUEL_SMELTS.get(fuel or "", 0)
+        fuel_free = not _count(slots[1]) or slots[1].get("id") == fuel
+        can_fuel = bool(burn) and fuel_free and _source(slots, fuel) is not None
+        current, waiting = slots[0], slots[2]
+        room = 64 - _count(current)
+        same = not _count(current) or current.get("id") == load
+        output_free = not _count(waiting) or waiting.get("id") == output
+        source = _source(slots, load) if load and same and room > 0 and output_free else None
+        if source is not None and (_count(slots[1]) or can_fuel):
+            before = _count(current)
+            payload: Dict[str, Any] = {"sync_id": sync_id, "input_slot": source}
+            if output:
+                payload["expected_output"] = output
+            response = client.transport.dispatch("smelt_items", payload)
+            result = response.get("data", response) if isinstance(response, Mapping) else {}
+            sync_id, slots = _read(client)
+            if sync_id is None:
+                visit.problem = "the furnace screen closed"
+                return visit
+            visit.loaded = max(0, _count(slots[0]) - before) or (1 if result.get("input_consumed") else 0)
+            if result.get("moved") is not True:
+                visit.problem = "the furnace load was not verified"
+        if can_fuel:
+            # Fuel for what waits in the input (none for an empty one): a lit furnace's current item is paid for.
+            wanted = math.ceil(_count(slots[0]) / burn) - _count(slots[1])
+            visit.fuelled, slots, problem = _add_fuel(client, sync_id, slots, str(fuel), wanted)
+            visit.problem = visit.problem or problem
+        visit.input_item = str(slots[0].get("id", "")) if _count(slots[0]) else ""
+        visit.input_count = _count(slots[0])
+        visit.fuel_count = _count(slots[1])
+        visit.output_left = _count(slots[2])
+        return visit
+    finally:
+        try:
+            client.transport.dispatch("close_screen", {})
+        except Exception:
+            pass
+
+
+__all__ = ["FUEL_SMELTS", "FurnaceVisit", "SECONDS_PER_ITEM", "tend_furnace"]
