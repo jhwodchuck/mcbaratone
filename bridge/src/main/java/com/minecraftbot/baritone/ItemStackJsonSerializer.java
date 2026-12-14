@@ -33,6 +33,7 @@ final class ItemStackJsonSerializer {
         itemData.addProperty("id", BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
         itemData.addProperty("count", stack.getCount());
         itemData.addProperty("max_count", stack.getMaxStackSize());
+        itemData.addProperty("component_hash", java.util.Objects.hashCode(stack.getComponents()));
         itemData.addProperty("damage", stack.getDamageValue());
         itemData.addProperty("max_damage", stack.getMaxDamage());
         itemData.addProperty("name", stack.getItem().toString());
@@ -66,6 +67,40 @@ final class ItemStackJsonSerializer {
             contents.addProperty("custom_effects", !potion.customEffects().isEmpty());
             components.add("minecraft:potion_contents", contents);
         }
+        var mapId = stack.get(DataComponents.MAP_ID);
+        if (mapId != null) components.addProperty("minecraft:map_id", mapId.id());
+        var processing = stack.get(DataComponents.MAP_POST_PROCESSING);
+        if (processing != null)
+            components.addProperty("minecraft:map_post_processing", processing.name().toLowerCase(java.util.Locale.ROOT));
+        var trim = stack.get(DataComponents.TRIM);
+        if (trim != null) {
+            JsonObject detail = new JsonObject();
+            detail.addProperty("material", trim.material().getRegisteredName());
+            detail.addProperty("pattern", trim.pattern().getRegisteredName());
+            components.add("minecraft:trim", detail);
+        }
+        var name = stack.get(DataComponents.CUSTOM_NAME);
+        if (name != null) itemData.addProperty("custom_name", name.getString());
+        var layers = stack.get(DataComponents.BANNER_PATTERNS);
+        if (layers != null && !layers.layers().isEmpty()) {
+            JsonArray patterns = new JsonArray();
+            for (var layer : layers.layers()) {
+                JsonObject pattern = new JsonObject();
+                pattern.addProperty("pattern", layer.pattern().getRegisteredName());
+                pattern.addProperty("color", layer.color().getName());
+                patterns.add(pattern);
+            }
+            components.add("minecraft:banner_patterns", patterns);
+        }
+        var tracker = stack.get(DataComponents.LODESTONE_TRACKER);
+        if (tracker != null) tracker.target().ifPresent(target -> {
+            JsonObject place = new JsonObject();
+            place.addProperty("dimension", target.dimension().identifier().toString());
+            place.addProperty("x", target.pos().getX());
+            place.addProperty("y", target.pos().getY());
+            place.addProperty("z", target.pos().getZ());
+            components.add("minecraft:lodestone_tracker", place);
+        });
         itemData.add("components", components);
         return itemData;
     }

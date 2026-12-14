@@ -459,6 +459,8 @@ downloads/
 /.claude/settings.local.json
 *_checkpoint.json
 checkpoint_*.json
+utility_jobs.json
+utility_receipts/
 checkpoint_storage.json
 endgame_checkpoint.json
 HOME_LOCATION_*.json

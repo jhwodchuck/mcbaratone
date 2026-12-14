@@ -85,7 +85,7 @@ public class CommandDispatcher {
         "settings", "smelt_items", "craft", "auto_craft", "craft_advanced", "click_recipe",
         "place_fire", "place_recipe", "respawn", "screenshot",
         "come", "follow", "look", "look_at", "attack_block", "dig_block",
-        "select_enchantment", "select_trade", "entity_interact", "entity_transport", "advanced_goal",
+        "workstation_action", "edit_sign", "minecart_rider", "select_enchantment", "select_trade", "entity_interact", "entity_transport", "advanced_goal",
         "sequence", "axis", "strip", "quarry", "tunnel_wide", "place_torches",
         "mission", "close_screen", "schematic_init", "schematic_chunk",
         "schematic_commit", "upload_cancel"

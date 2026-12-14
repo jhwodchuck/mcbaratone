@@ -40,6 +40,11 @@ public class GetBlockCommandHandler extends AbstractBaseCommandHandler {
                     data.add("state", properties);
                 }
                 data.addProperty("id", id);
+                boolean loaded = client.level.hasChunkAt(pos);
+                data.addProperty("loaded", loaded);
+                data.addProperty("observed_tick", client.level.getGameTime());
+                if (loaded && state != null)
+                    UtilityBlockEvidence.append(data, client.level, pos, state, client.isTextFilteringEnabled());
                 BlockLightEvidence.append(data, client.level, pos);
                 return CommandResult.success(data);
             });

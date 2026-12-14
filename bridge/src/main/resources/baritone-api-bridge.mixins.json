@@ -4,7 +4,8 @@
   "package": "com.minecraftbot.baritone.mixin",
   "compatibilityLevel": "JAVA_25",
   "client": [
-    "BlockOptionalMetaMixin"
+    "BlockOptionalMetaMixin",
+    "SignEditorAccess"
   ],
   "injectors": {
     "defaultRequire": 1

@@ -9,7 +9,7 @@ import java.util.function.Supplier;
 final class MutationLedger {
     static final long WINDOW_MS = 600_000;
     static final Set<String> ROUTES = Set.of("place_block", "place_fire", "use_bucket",
-        "click_recipe", "select_enchantment", "smelt_items", "inventory_click", "interact_block");
+        "click_recipe", "workstation_action", "edit_sign", "minecart_rider", "select_enchantment", "smelt_items", "inventory_click", "interact_block");
     private record Entry(String fingerprint, long created, CompletableFuture<CommandResult> result) {}
     record Response(CommandResult result, boolean replayed) {}
     private final Map<String, Entry> entries = new HashMap<>();
