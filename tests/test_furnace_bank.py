@@ -383,12 +383,11 @@ def test_the_bank_waits(signals, ready):
 
 
 def test_the_scheduler_runs_a_bank_pass(monkeypatch):
-    from baritone_client.automator import adaptive_scheduler as adaptive
     from baritone_client.automator.adaptive_scheduler import AdaptiveScheduler
     from baritone_client.automator.local_opportunity import LocalOpportunity
 
     calls = []
-    monkeypatch.setattr(adaptive.furnace_bank, "run_furnace_bank",
+    monkeypatch.setattr(furnace_bank, "run_furnace_bank",
                         lambda client, state: calls.append(state) or (True, "furnace bank: loaded 8", 0, 8))
     state = _state()
     scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)

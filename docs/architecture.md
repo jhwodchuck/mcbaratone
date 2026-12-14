@@ -22,6 +22,25 @@ across the pack and known nearby storage. The furnace bank processes copper
 after iron, gold and food. A copper pickaxe can meet a stone requirement.
 Iron-tier mining and armour checks still require their usual equipment.
 
+#### Home works
+
+Long-running production at home is a set of home works in
+`automator/home_works.py`. Each work is a structure built from a
+`Blueprint` (`automator/blueprint.py`) and then tended on a timer. The
+scheduler asks `home_works` for all of them at once. Every blueprint's
+footprint is recorded, and later builds keep clear of it.
+
+- **Furnace bank:** smelts ore, food and copper left in it.
+- **Farm plot:** a 9 x 9 wheat bed inside a flush cobblestone ring, with a
+  lit post at each corner. It is surveyed and repaired daily, then the crop
+  job harvests it.
+- **Charcoal supply:** fells grown grove trees when stored fuel runs low
+  and burns the logs to charcoal in the bank.
+- **Composter:** turns surplus seeds, saplings and carrots into bone meal.
+
+The pen culls a full kind back to a breeding stock, so it keeps yielding
+meat.
+
 ### Fabric bridge
 
 The Java bridge runs inside the Minecraft client. It validates and dispatches

@@ -34,6 +34,9 @@ class OpportunityKind(str, Enum):
     UTILITY = "utility"
     WORKSTATION = "workstation"
     FURNACE_BANK = "furnace_bank"
+    FARM_PLOT = "farm_plot"
+    CHARCOAL_SUPPLY = "charcoal_supply"
+    COMPOSTING = "composting"
     GEAR_RECYCLING = "gear_recycling"
     PACK_UPKEEP = "pack_upkeep"
     BOW_KIT = "bow_kit"
@@ -84,6 +87,9 @@ JOB_COOLDOWNS = {
     OpportunityKind.BASE_WALL: 300.0,
     OpportunityKind.ANIMAL_PEN: 300.0,
     OpportunityKind.FURNACE_BANK: 120.0,
+    OpportunityKind.FARM_PLOT: 300.0,
+    OpportunityKind.CHARCOAL_SUPPLY: 600.0,
+    OpportunityKind.COMPOSTING: 300.0,
     OpportunityKind.PACK_UPKEEP: 60.0,
     OpportunityKind.BOW_KIT: 600.0,
 }

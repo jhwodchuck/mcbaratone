@@ -20,7 +20,7 @@ brings it forward.
 from __future__ import annotations
 
 import time
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from . import blueprint
 from .blueprint import Blueprint
@@ -159,18 +159,24 @@ def _stock_up(client: Any, state: Any) -> None:
             _withdraw(client, state, raw, FETCH_RAW)
 
 
-def _pick(client: Any, held: str) -> Optional[Tuple[str, str]]:
+def _pick(client: Any, held: str, extra: Sequence[Tuple[str, str]] = ()) -> Optional[Tuple[str, str]]:
     """What to load into a furnace: more of what it holds, else the first raw item carried."""
-    for raw, product in SMELTS:
+    smelts = SMELTS + tuple(extra)
+    for raw, product in smelts:
         if raw == held:
             return (raw, product) if _count(client, raw) else None
     if held:
         return None  # another item is still smelting; leave it be
-    return next(((raw, product) for raw, product in SMELTS if _count(client, raw)), None)
+    return next(((raw, product) for raw, product in smelts if _count(client, raw)), None)
 
 
-def tend_bank(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
-    """One visit to every furnace: collect, load, fuel. ``(progressed, detail, before, after)``."""
+def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
+              extra: Sequence[Tuple[str, str]] = ()) -> Tuple[bool, str, int, int]:
+    """One visit to every furnace: collect, load, fuel. ``(progressed, detail, before, after)``.
+
+    ``extra`` adds ``(raw, product)`` pairs this visit may load too, after
+    the usual ones: logs for charcoal, which are otherwise kept for crafting.
+    """
     from ..common.furnace_tending import tend_furnace
     from ..common.navigation import goto
 
@@ -189,7 +195,7 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[
     for position in furnaces(origin):
         key = ",".join(map(str, position))
         held = slots.get(key, {}).get("item", "") if isinstance(slots.get(key), Mapping) else ""
-        choice = _pick(client, held)
+        choice = _pick(client, held, extra)
         visit = tend_furnace(client, position, load=choice[0] if choice else None,
                              output=choice[1] if choice else None, fuel=fuel)
         if not visit.opened:
