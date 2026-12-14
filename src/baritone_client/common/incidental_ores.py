@@ -7,7 +7,7 @@ only 5 diamonds in storage, enough for the table or a diamond pickaxe for its
 obsidian, not both. So trips also dig the ores below that are in view and
 safe, while carried plus banked-near-home stock is under the cap.
 
-Redstone and copper are left: no phase uses them, and every kind kept costs
+Copper for equipment is capped across raw ore and ingots. Each kind kept costs
 pack space, which already ends trips early. Diamond, emerald and gold drop
 nothing to a stone pickaxe: they are only sought with an iron-tier one
 carried, only ever dug with one, and routes go around any the trip is not
@@ -17,6 +17,8 @@ taking, so a diamond is never broken with stone.
 from __future__ import annotations
 
 from typing import Any, Dict, FrozenSet, NamedTuple
+
+from .copper import COPPER, RAW_COPPER, STOCK_CAP
 
 
 class OreWant(NamedTuple):
@@ -37,6 +39,7 @@ WANTS: Dict[str, OreWant] = {
     "emerald": OreWant("minecraft:emerald", _ores("emerald"), 16, True),
     # Three per level-30 enchanting roll.
     "lapis": OreWant("minecraft:lapis_lazuli", _ores("lapis"), 64, False),
+    "copper": OreWant(RAW_COPPER, _ores("copper"), STOCK_CAP, False),
     # Torches and smelting fuel.
     "coal": OreWant("minecraft:coal", _ores("coal"), 64, False),
 }
@@ -66,13 +69,14 @@ def _wanted(client: Any, state: Any, want: OreWant) -> bool:
     from .inventory import count_item
     from .piglin_ward import _banked_near_home
 
+    items = (RAW_COPPER, COPPER) if want.drop == RAW_COPPER else (want.drop,)
     try:
-        carried = count_item(client, want.drop)
+        carried = sum(count_item(client, item) for item in items)
     except Exception:
         return False  # a detour, never a reason to fail
     if carried >= want.cap:
         return False
-    return carried + _banked_near_home(state, (want.drop,)) < want.cap
+    return carried + _banked_near_home(state, items) < want.cap
 
 
 def wanted_ores(client: Any, state: Any, *, iron_tier: bool) -> FrozenSet[str]:

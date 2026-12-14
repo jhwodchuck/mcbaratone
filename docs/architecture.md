@@ -9,6 +9,19 @@ checkpoint state, transport abstraction, and observed-effect verification.
 Policies are separated from transport mechanics so the same controller logic
 can be exercised with deterministic fakes.
 
+#### Copper equipment
+
+Routine upkeep compares ready ingots in the pack before each recipe. It
+prefers copper when copper exceeds iron, reserves each ingredient once,
+and keeps a usable metal sword and serviceable armour. Missing equipment
+can use a bounded copper top-up at home. Catalog counts guide that trip.
+Only a verified increase in carried ingots counts as a successful transfer.
+
+Incidental mining stops seeking copper at 64 raw copper and ingots combined
+across the pack and known nearby storage. The furnace bank processes copper
+after iron, gold and food. A copper pickaxe can meet a stone requirement.
+Iron-tier mining and armour checks still require their usual equipment.
+
 ### Fabric bridge
 
 The Java bridge runs inside the Minecraft client. It validates and dispatches

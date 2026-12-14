@@ -58,7 +58,7 @@ BACKTRACK_STEPS = 6
 REJOIN_SECONDS = 90
 MIN_FREE_SLOTS = 3
 PICKAXE_RETURN_RESERVE = 32
-MINING_PICKAXES = {f"minecraft:{tier}_pickaxe" for tier in ("stone", "iron", "diamond", "netherite")}
+MINING_PICKAXES = {f"minecraft:{tier}_pickaxe" for tier in ("stone", "copper", "iron", "diamond", "netherite")}
 #: Gold ore drops nothing to a stone pickaxe. Live A1 2026-12-11: five gold
 #: ore dug with stone gave no raw gold at all.
 IRON_TIER_PICKAXES = frozenset(f"minecraft:{tier}_pickaxe" for tier in ("iron", "diamond", "netherite"))

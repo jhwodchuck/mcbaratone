@@ -1461,6 +1461,16 @@ def test_manual_grid_recipe_shapes_match_vanilla():
         # Remaining hoe tiers.
         "minecraft:stone_hoe": {"minecraft:cobblestone": 2, "minecraft:stick": 2},
         "minecraft:iron_hoe": {"minecraft:iron_ingot": 2, "minecraft:stick": 2},
+        # Copper tools and armour.
+        "minecraft:copper_hoe": {"minecraft:copper_ingot": 2, "minecraft:stick": 2},
+        "minecraft:copper_sword": {"minecraft:copper_ingot": 2, "minecraft:stick": 1},
+        "minecraft:copper_shovel": {"minecraft:copper_ingot": 1, "minecraft:stick": 2},
+        "minecraft:copper_pickaxe": {"minecraft:copper_ingot": 3, "minecraft:stick": 2},
+        "minecraft:copper_axe": {"minecraft:copper_ingot": 3, "minecraft:stick": 2},
+        "minecraft:copper_helmet": {"minecraft:copper_ingot": 5},
+        "minecraft:copper_chestplate": {"minecraft:copper_ingot": 8},
+        "minecraft:copper_leggings": {"minecraft:copper_ingot": 7},
+        "minecraft:copper_boots": {"minecraft:copper_ingot": 4},
         # Iron tools and armour.
         "minecraft:iron_sword": {"minecraft:iron_ingot": 2, "minecraft:stick": 1},
         "minecraft:iron_shovel": {"minecraft:iron_ingot": 1, "minecraft:stick": 2},

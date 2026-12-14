@@ -8,14 +8,17 @@ cobblestone and sticks -- a stone sword is one craft away -- and died to a
 single zombie beside its own house. It had no pickaxe at all either, so the
 armour-recovery mining stage could never produce iron.
 
-Stone is the default: cobblestone is plentiful at any base and the bot's few
-ingots are reserved for armour. Wood is the fallback when no cobblestone is
-carried.
+Prefer spare copper to stone for missing kit. Keep iron for armour until
+dressed and retain the cobblestone and wood fallbacks.
 """
 
 from __future__ import annotations
 
-from typing import Any, List, Optional
+from typing import Any, List
+
+from ..common.copper import COPPER, IRON, prefer_copper
+from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+from ..inventory_evidence import unwrap_inventory, valid_inventory
 
 #: Remaining uses at or below which a tool counts as already gone. Well above
 #: `weapon_score`'s own floor of 3 so a replacement exists *before* the fight
@@ -30,20 +33,36 @@ KIT = (
 STICK_PLANKS = 2
 
 
-def _entries(client: Any) -> list:
+def observed_entries(client: Any) -> list | None:
     try:
         response = client.transport.dispatch("get_inventory", {})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
-        return []
-    data = response.get("data", response) if isinstance(response, dict) else {}
-    items = data.get("inventory", []) if isinstance(data, dict) else []
-    return [i for i in items if isinstance(i, dict) and int(i.get("count", 0) or 0) > 0]
+        return None
+    data = unwrap_inventory(response)
+    if not valid_inventory(data) or not isinstance(data.get("inventory"), list):
+        return None
+    if not all("id" in i and "count" in i for i in data["inventory"]):
+        return None
+    return [i for i in data["inventory"] if i["count"] > 0]
+
+
+def _entries(client: Any) -> list:
+    return observed_entries(client) or []
 
 
 def _durable(item: dict, minimum_uses: int = WORN_OUT_USES) -> bool:
     from ..common.combat_loadout import remaining_durability
 
-    remaining = remaining_durability(item)
+    try:
+        remaining = remaining_durability(item)
+        if remaining is None and item.get("id") in {
+            "minecraft:copper_sword", "minecraft:copper_pickaxe", "minecraft:copper_axe"
+        }:
+            remaining = 190 - int(item.get("damage", 0))
+    except (TypeError, ValueError):
+        return False
     return remaining is None or remaining > minimum_uses
 
 
@@ -59,80 +78,115 @@ def has_usable(entries: list, role: str) -> bool:
 
 def has_mining_pickaxe(client: Any) -> bool:
     """Iron requires a durable stone-or-better pickaxe, not wood or gold."""
-    from ..common.tunnel_miner import PICKAXE_RETURN_RESERVE
+    return _mining_pickaxe(_entries(client))
 
-    return any(
-        item.get("id") in {f"minecraft:{tier}_pickaxe" for tier in ("stone", "iron", "diamond", "netherite")}
-        and _durable(item, PICKAXE_RETURN_RESERVE) for item in _entries(client)
-    )
+
+def _mining_pickaxe(entries: list) -> bool:
+    from ..common.tunnel_miner import MINING_PICKAXES, PICKAXE_RETURN_RESERVE
+
+    return any(item.get("id") in MINING_PICKAXES and _durable(item, PICKAXE_RETURN_RESERVE)
+               for item in entries)
 
 
 def _count(entries: list, predicate) -> int:
     return sum(int(i.get("count", 0) or 0) for i in entries if predicate(str(i.get("id", ""))))
 
 
-def _recipe(entries: list, stone: str, cobble: int, wood: str, planks: int) -> Optional[str]:
-    """The affordable recipe for one gap, stone first, or None."""
-    if _count(entries, lambda i: i == "minecraft:cobblestone") >= cobble:
-        return stone
-    wood_planks = _count(entries, lambda i: i.endswith("_planks")) + 4 * _count(
-        entries, lambda i: i.endswith("_log") and "stripped" not in i
-    )
-    return wood if wood_planks >= planks + STICK_PLANKS else None
+def _amount(entries: list, item: str) -> int:
+    return _count(entries, lambda i: i == item)
 
 
 def kit_gaps(client: Any) -> List[str]:
-    """Affordable recipes that would restore a missing weapon or pickaxe."""
-    entries = _entries(client)
-    if not entries:
-        return []  # unknown inventory: never offer work on a guess
-    return [
-        recipe
-        for role, stone, cobble, wood, planks in KIT
-        if (not has_usable(entries, role) or (
-            role == "pickaxe" and not has_mining_pickaxe(client)
-            and _count(entries, lambda i: i == "minecraft:cobblestone") >= cobble
-        ))
-        and (recipe := _recipe(entries, stone, cobble, wood, planks))
-    ]
+    """Plan both gaps from one observation, reserving each ingredient once."""
+    return _kit_recipes(_entries(client))
+
+
+def _kit_recipes(entries: list) -> List[str]:
+    copper, iron = _amount(entries, COPPER), _amount(entries, IRON)
+    cobble = _amount(entries, "minecraft:cobblestone")
+    sticks = _amount(entries, "minecraft:stick")
+    planks = _count(entries, lambda i: i.endswith("_planks")) + 4 * _count(
+        entries, lambda i: i.endswith("_log") and "stripped" not in i
+    )
+    recipes = []
+    for role, stone, cost, wood, wood_cost in KIT:
+        usable = has_usable(entries, role)
+        if usable and (role == "weapon" or _mining_pickaxe(entries)):
+            continue
+        handles = 1 if role == "weapon" else 2
+        if sticks < handles and planks >= STICK_PLANKS:
+            sticks += 4
+            planks -= STICK_PLANKS
+        if prefer_copper(copper, iron, cost) and sticks >= handles:
+            recipes.append(stone.replace("stone_", "copper_"))
+            copper -= cost
+        elif cobble >= cost:
+            # The existing stone bootstrap can gather wood for handles.
+            recipes.append(stone)
+            cobble -= cost
+        elif not usable and sticks >= handles and planks >= wood_cost:
+            recipes.append(wood)
+            planks -= wood_cost
+        else:
+            continue
+        sticks = max(0, sticks - handles)
+    return recipes
 
 
 #: Iron and better; a stone sword is still worth replacing once iron is spare.
 STRONG_SWORDS = frozenset(f"minecraft:{t}_sword" for t in ("iron", "diamond", "netherite"))
 IRON_SWORD = "minecraft:iron_sword"
+COPPER_SWORD = "minecraft:copper_sword"
 SWORD_INGOTS = 2
 
 
-def sword_upgrade_ready(client: Any) -> bool:
-    """No durable iron-or-better sword, but two ingots and stick wood carried.
+def sword_upgrade_target(client: Any) -> str:
+    """Improve a dressed worker's weapon without replacing serviceable metal."""
+    return _sword_target(_entries(client))
 
-    Live A1 2026-12-13 fought with a stone sword at 91/131 uses while
-    carrying 31 iron ingots and six sticks: one craft from twice the
-    durability and a fifth more damage. Wood must already be carried, or the
-    crafter would set off to gather it.
-    """
+
+def _sword_target(entries: list) -> str:
+    if any(i["id"] in STRONG_SWORDS | {COPPER_SWORD} and _durable(i) for i in entries):
+        return ""
+    if not _amount(entries, "minecraft:stick") and _count(entries, lambda i: i.endswith("_planks")) < 2:
+        return ""
+    iron = _amount(entries, IRON)
+    if prefer_copper(_amount(entries, COPPER), iron, SWORD_INGOTS):
+        return COPPER_SWORD
+    return IRON_SWORD if iron >= SWORD_INGOTS else ""
+
+
+def sword_upgrade_ready(client: Any) -> bool:
+    return bool(sword_upgrade_target(client))
+
+
+def _made_copper(client: Any, recipe: str, before: int) -> bool:
+    from ..common.tunnel_miner import PICKAXE_RETURN_RESERVE
+
     entries = _entries(client)
-    if not entries or any(i.get("id") in STRONG_SWORDS and _durable(i) for i in entries):
-        return False
-    sticks = _count(entries, lambda i: i == "minecraft:stick")
-    planks = _count(entries, lambda i: i.endswith("_planks"))
-    return (_count(entries, lambda i: i == "minecraft:iron_ingot") >= SWORD_INGOTS
-            and (sticks >= 1 or planks >= 2))
+    sword = recipe == COPPER_SWORD
+    minimum = WORN_OUT_USES if sword else PICKAXE_RETURN_RESERVE
+    return (_amount(entries, COPPER) == before - (SWORD_INGOTS if sword else 3)
+            and any(i["id"] == recipe and _durable(i, minimum) for i in entries))
 
 
 def upgrade_sword(client: Any) -> str:
-    """Craft one iron sword when ready; return "iron_sword" once one is carried."""
+    """Report the upgrade only after observing a usable sword."""
     from ..common.inventory import craft
-    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
-    if not sword_upgrade_ready(client):
+    entries = _entries(client)
+    target = _sword_target(entries)
+    if not target:
         return ""
+    before = _amount(entries, COPPER)
     try:
-        craft(client, IRON_SWORD, 1)
+        craft(client, target, 1)
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
         return ""
+    if target == COPPER_SWORD:
+        return "copper_sword" if _made_copper(client, target, before) else ""
     made = any(i.get("id") == IRON_SWORD and _durable(i) for i in _entries(client))
     return "iron_sword" if made else ""
 
@@ -140,16 +194,25 @@ def upgrade_sword(client: Any) -> str:
 def restore_kit(client: Any) -> List[str]:
     """Craft what `kit_gaps` names; return the short names actually made."""
     from ..common.inventory import craft
-    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     made = []
     for recipe in kit_gaps(client):
         try:
-            if craft(client, recipe, 1):
-                made.append(recipe.split(":")[1])
+            if recipe.startswith("minecraft:copper_"):
+                entries = _entries(client)
+                if recipe not in _kit_recipes(entries):
+                    break
+                before = _amount(entries, COPPER)
+                if not craft(client, recipe, 1) or not _made_copper(client, recipe, before):
+                    break
+            elif not craft(client, recipe, 1):
+                continue
+            made.append(recipe.split(":")[1])
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception:
+            if recipe.startswith("minecraft:copper_"):
+                break
             continue
     return made
 

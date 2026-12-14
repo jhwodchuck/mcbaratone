@@ -280,6 +280,18 @@ def test_a_visit_loads_each_carried_raw_stack_into_its_own_furnace(monkeypatch):
     assert "loaded 42" in detail
 
 
+def test_copper_can_be_taken_from_storage_and_smelted_after_iron(monkeypatch):
+    raw, ingot = "minecraft:raw_copper", "minecraft:copper_ingot"
+    bank = Bank(monkeypatch, pack=[(RAW, 8), (COAL, 16)], stored={raw: 12})
+    state = _built_state()
+    ok, _, _, loaded = furnace_bank.tend_bank(bank.client, state, now=1000.0)
+    assert ok and loaded == 20 and bank.stored[raw] == 0
+    assert [f[0] for f in bank.furnaces.values() if f[0]] == [[RAW, 8], [raw, 12]]
+    bank.smelt(120)
+    ok, _, _, _ = furnace_bank.tend_bank(bank.client, state, now=1120.0)
+    assert ok and bank.carried(ingot) == 12 and bank.banked == [8]
+
+
 def test_the_booked_visit_collects_ingots_and_banks_the_iron(monkeypatch):
     bank = Bank(monkeypatch, pack=[(RAW, 30), (COAL, 20)])
     state = _built_state()

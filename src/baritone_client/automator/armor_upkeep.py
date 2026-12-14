@@ -24,10 +24,11 @@ from __future__ import annotations
 
 from typing import Any, Mapping, Optional, Sequence, Tuple
 
+from ..common.copper import COPPER, IRON, prefer_copper
 from ..common.inventory import craft
 from .local_opportunity import LocalOpportunity, OpportunityKind
 
-#: Iron cost of each piece, cheapest first. Boots and helmet come first on
+#: Ingot cost of each piece, cheapest first. Boots and helmet come first on
 #: purpose: three cheap pieces beat one expensive one for survival, and the
 #: defence runtime already treats armour count as its threshold.
 ARMOR_PLAN: Tuple[Tuple[str, int], ...] = (
@@ -101,16 +102,49 @@ def spendable_iron(client: Any) -> int:
     return _count(client, "minecraft:iron_ingot")
 
 
-def missing_pieces(client: Any) -> list[Tuple[str, int]]:
-    """Pieces the bot neither carries nor wears, so crafting is warranted.
+def copper_piece(piece: str) -> str:
+    return piece.replace("iron_", "copper_")
 
-    Affordability is applied later, against the run's iron budget.
-    """
+
+def missing_pieces(client: Any) -> list[Tuple[str, int]]:
+    """Use the iron recipe name as a slot key, regardless of material."""
+    from ..common.inventory import get_equipped_armor
+
+    try:
+        worn = get_equipped_armor(client)
+    except Exception:
+        return []
     return [
-        (piece, cost)
-        for piece, cost in ARMOR_PLAN
-        if _count(client, piece) < 1
+        (piece, cost) for piece, cost in ARMOR_PLAN
+        if piece.rsplit("_", 1)[-1] not in worn
+        and not _count(client, piece) and not _count(client, copper_piece(piece))
     ]
+
+
+def armor_recipes(client: Any, targets: Sequence[Tuple[str, int]]) -> list[Tuple[str, int]]:
+    """Budget one pass. Copper can fill empty slots or renew worn copper."""
+    from ..common.inventory import count_item, get_equipped_armor
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    if not targets:
+        return []
+    try:
+        worn = get_equipped_armor(client)
+        copper, iron = count_item(client, COPPER), count_item(client, IRON)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return []
+    plan = []
+    for piece, cost in targets:
+        current = worn.get(piece.rsplit("_", 1)[-1])
+        if current in (None, copper_piece(piece)) and prefer_copper(copper, iron, cost):
+            plan.append((copper_piece(piece), cost))
+            copper -= cost
+        elif iron >= cost:
+            plan.append((piece, cost))
+            iron -= cost
+    return plan
 
 
 def worn_out_pieces(client: Any) -> list[Tuple[str, int]]:
@@ -163,12 +197,18 @@ def unworn_carried_pieces(client: Any) -> list[str]:
         worn = set(get_equipped_armor(client).values())
     except Exception:
         worn = set()
-    return [
-        piece
-        for piece, _cost in ARMOR_PLAN
-        if _count(client, piece) > (1 if piece in worn else 0)
-        and (piece not in worn or _spare_is_fresher(client, piece))
-    ]
+    pieces = []
+    for iron, _cost in ARMOR_PLAN:
+        slot = iron.rsplit("_", 1)[-1]
+        for piece in (iron, copper_piece(iron)):
+            if piece not in worn and any(item.endswith("_" + slot) for item in worn):
+                continue
+            if _count(client, piece) > int(piece in worn) and (
+                piece not in worn or _spare_is_fresher(client, piece)
+            ):
+                pieces.append(piece)
+                break
+    return pieces
 
 
 def _spare_is_fresher(client: Any, piece: str) -> bool:
@@ -297,13 +337,11 @@ def needs_armor(client: Any) -> bool:
     still equipped, so that count alone hides exactly the case that needs
     the most urgent replacement.
     """
-    if worn_out_pieces(client) and spendable_iron(client) >= MIN_IRON_TO_EQUIP:
+    if armor_recipes(client, worn_out_pieces(client)):
         return True
     if equipped_pieces(client) >= TARGET_ARMOR_PIECES:
         return False
-    if not missing_pieces(client):
-        return False  # carried but unequipped: equipping alone will fix it
-    return spendable_iron(client) >= MIN_IRON_TO_EQUIP
+    return bool(armor_recipes(client, missing_pieces(client)))
 
 
 def armor_work_allowed(signals: Any) -> bool:
@@ -338,6 +376,11 @@ def select_armor_opportunity(
     # stone sword is one craft from cobblestone it almost always carries.
     from .weapon_upkeep import kit_gaps
 
+    if state is not None and getattr(signals, "safe_for_local_work", False):
+        from .copper_supply import restock_opportunity
+
+        if supply := restock_opportunity(client, state, signals):
+            return supply
     if gaps := kit_gaps(client):
         names = ", ".join(g.split(":")[1] for g in gaps)
         return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 195, f"no usable weapon/pickaxe; can craft {names}")
@@ -359,19 +402,18 @@ def select_armor_opportunity(
     # helmet at 153/165 damage is still counted in `worn`, so that count
     # alone would hide the one piece about to break outright.
     worn_out = worn_out_pieces(client)
-    if worn_out and spendable_iron(client) >= MIN_IRON_TO_EQUIP:
+    if armor_recipes(client, worn_out):
         return LocalOpportunity(
             OpportunityKind.ARMOR_UPKEEP,
             180,
-            f"{len(worn_out)} armour piece(s) nearly broken "
-            f"with {carried_iron(client)} iron carried",
+            f"{len(worn_out)} armour piece(s) nearly broken with replacement ingots available",
         )
     if worn >= TARGET_ARMOR_PIECES:
-        from .weapon_upkeep import sword_upgrade_ready
+        from .weapon_upkeep import sword_upgrade_target
 
-        # Armour comes first; once dressed, spare iron buys a better sword.
-        if sword_upgrade_ready(client):
-            return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 175, "fully armoured; can craft an iron sword")
+        if target := sword_upgrade_target(client):
+            name = target.split(":")[1].replace("_", " ")
+            return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 175, f"fully armoured; can craft {name}")
         return None
     # Carrying an unworn piece is worth a tick even with no iron at all:
     # equipping it is free, and grave recovery routinely leaves armour in
@@ -389,18 +431,28 @@ def select_armor_opportunity(
     return LocalOpportunity(
         OpportunityKind.ARMOR_UPKEEP,
         170 + (TARGET_ARMOR_PIECES - worn) * 10,
-        f"{worn}/4 armour worn with {carried_iron(client)} iron carried",
+        f"{worn}/4 armour worn with {carried_iron(client)} iron carried "
+        f"({spendable_iron(client)} ingots) and {_count(client, COPPER)} copper ingots",
     )
+
+
+def run_opportunity(client: Any, state: Any, opportunity: LocalOpportunity):
+    if opportunity.target_item == COPPER:
+        from .copper_supply import restock
+
+        return restock(client, state)
+    return run_armor_upkeep(client, state)
 
 
 def run_armor_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     """Restore a usable weapon and pickaxe, then do the armour work below."""
-    from .weapon_upkeep import restore_kit
+    from .weapon_upkeep import kit_gaps, restore_kit, upgrade_sword
 
-    from .weapon_upkeep import upgrade_sword
-
+    restoring_sword = any(item.endswith("_sword") for item in kit_gaps(client))
     made = restore_kit(client)
-    if equipped_pieces(client) >= TARGET_ARMOR_PIECES and (sword := upgrade_sword(client)):
+    if (not restoring_sword
+            and equipped_pieces(client) >= TARGET_ARMOR_PIECES
+            and not worn_out_pieces(client) and (sword := upgrade_sword(client))):
         made.append(sword)
     success, detail, before, after = _run_armor(client, state)
     if made:
@@ -415,7 +467,7 @@ def _run_armor(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     requires the worn count to actually rise: crafting that changes nothing is
     not progress, and must not reset a no-progress streak.
     """
-    from ..common.inventory import equip_best_armor
+    from ..common.inventory import count_item, equip_best_armor, get_equipped_armor
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     before = equipped_pieces(client)
@@ -462,6 +514,8 @@ def _run_armor(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     worn_out_before = worn_out_pieces(client)
     if equipped_pieces(client) >= TARGET_ARMOR_PIECES and not worn_out_before:
         after = equipped_pieces(client)
+        if after == before:
+            return False, "armour already equipped", before, after
         return True, f"equipped carried armour ({before}->{after})", before, after
 
     # Nothing carried to finish the set: fetch armour or iron from home
@@ -477,18 +531,14 @@ def _run_armor(client: Any, state: Any) -> Tuple[bool, str, int, int]:
         except Exception:
             pass
 
-    # Armour recipes consume ingots, not raw ore.  Leave raw-iron conversion
-    # to FOOD_AND_IRON instead of burning a timeout on unaffordable recipes.
-    # A worn-out piece is a craft target even at 4/4 equipped -- the count
-    # alone hides the one about to break outright, and equip_best_armor
-    # already swaps in a fresher same-tier piece once one is crafted.
-    budget = min(spendable_iron(client), FULL_SET_IRON)
-    targets = list(missing_pieces(client))
-    targets += [item for item in worn_out_before if item not in targets]
+    targets = missing_pieces(client)
+    targets += [item for item in worn_out_pieces(client) if item not in targets]
     crafted = []
-    for piece, cost in targets:
-        if budget < cost:
-            continue
+    for piece, cost in armor_recipes(client, targets):
+        copper = piece.startswith("minecraft:copper_")
+        available = _count(client, COPPER if copper else IRON)
+        if available < cost:
+            break
         try:
             success = craft(client, piece, 1)
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -499,15 +549,25 @@ def _run_armor(client: Any, state: Any) -> Tuple[bool, str, int, int]:
             # "Move aborted: player is dead".
             raise
         except Exception:
+            if copper:
+                break
             continue
-        if success:
-            # A successful craft may not immediately show up in the
-            # inventory count (the item could go straight into an armour
-            # slot). We still attempt to equip, then rely on the after
-            # count to detect real progress.
-            crafted.append(piece.split(":")[1])
-            budget -= cost
-            equip_best_armor(client)
+        if not success:
+            if copper:
+                break
+            continue
+        equip_best_armor(client)
+        if copper:
+            try:
+                consumed = available - count_item(client, COPPER)
+                equipped = get_equipped_armor(client).get(piece.rsplit("_", 1)[-1])
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
+            except Exception:
+                break
+            if consumed != cost or equipped != piece:
+                break
+        crafted.append(piece.split(":")[1])
 
     after = equipped_pieces(client)
     # A durability swap leaves the equipped count unchanged -- one worn iron
@@ -520,7 +580,8 @@ def _run_armor(client: Any, state: Any) -> Tuple[bool, str, int, int]:
         return True, f"armour {before}->{after} ({made}){note}", before, after
     return (
         False,
-        f"armour unchanged at {before}/4 with {carried_iron(client)} iron carried{note}",
+        f"armour unchanged at {before}/4 with {carried_iron(client)} iron carried "
+        f"and {_count(client, COPPER)} copper ingots{note}",
         before,
         after,
     )
@@ -548,5 +609,6 @@ __all__ = [
     "spendable_iron",
     "unworn_carried_pieces",
     "run_armor_upkeep",
+    "run_opportunity",
     "select_armor_opportunity",
 ]

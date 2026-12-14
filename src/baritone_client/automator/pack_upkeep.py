@@ -31,6 +31,8 @@ CARRY_LIMITS: Mapping[str, int] = {
     CARROT: 64,  # the iron prep's STORAGE_FOOD_RESERVE
     "minecraft:potato": 64,
     "minecraft:beetroot": 64,
+    "minecraft:raw_copper": 64,
+    "minecraft:copper_ingot": 64,
     "minecraft:wheat": 64,
     "minecraft:bread": 64,  # twice the prepared-food target of 32
     "minecraft:cobblestone": 64,  # the iron prep's retain floor

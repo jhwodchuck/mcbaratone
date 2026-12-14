@@ -2,9 +2,11 @@
 Resource Manager - Inventory monitoring and requirement tracking.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..common.copper import COPPER_RECIPES
 from ..common.tasks import TaskResult
 from .state_manager import Phase
 
@@ -169,6 +171,10 @@ class ResourceManager:
         "minecraft:stone_shovel": {"ingredients": [("minecraft:cobblestone", 1), ("minecraft:stick", 2)], "yield": 1},
         "minecraft:stone_hoe": {"ingredients": [("minecraft:cobblestone", 2), ("minecraft:stick", 2)], "yield": 1},
         # Iron tools
+        **{
+            item: {"ingredients": list(Counter(material for material, _ in slots).items()), "yield": 1}
+            for item, slots in COPPER_RECIPES.items()
+        },
         "minecraft:iron_pickaxe": {"ingredients": [("minecraft:iron_ingot", 3), ("minecraft:stick", 2)], "yield": 1},
         "minecraft:iron_sword": {"ingredients": [("minecraft:iron_ingot", 2), ("minecraft:stick", 1)], "yield": 1},
         "minecraft:iron_axe": {"ingredients": [("minecraft:iron_ingot", 3), ("minecraft:stick", 2)], "yield": 1},

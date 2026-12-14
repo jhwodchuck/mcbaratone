@@ -140,7 +140,8 @@ class Kitchen:
                     furnace[1] = furnace[1] if furnace[1][1] else None
                     self.burn[pos] = 8
                 self.burn[pos] -= 1
-                product = INGOT if furnace[0][0] == RAW else "minecraft:gold_ingot"
+                product = {RAW: INGOT, GOLD: "minecraft:gold_ingot",
+                           "minecraft:raw_copper": "minecraft:copper_ingot"}[furnace[0][0]]
                 furnace[0][1] -= 1
                 furnace[0] = furnace[0] if furnace[0][1] else None
                 furnace[2] = [product, (furnace[2][1] if furnace[2] else 0) + 1]
