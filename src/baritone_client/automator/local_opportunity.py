@@ -110,9 +110,11 @@ def record_opportunity_result(runtime: dict[str, Any], result: Any, now: float) 
         runtime["opportunities"] = opportunities
     prior = opportunities.get(result.opportunity.kind.value, {})
     prior = prior if isinstance(prior, Mapping) else {}
-    from .work_progress import verified_opportunity_delta
+    from .work_progress import durable_delta
+    from .work_retry import note_retries
 
-    delta = verified_opportunity_delta(result)
+    delta = durable_delta(runtime, result)
+    note_retries(runtime, result, prior, delta)
     opportunities[result.opportunity.kind.value] = {
         "last_attempt": now,
         "success": result.success,

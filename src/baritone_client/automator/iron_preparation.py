@@ -24,6 +24,30 @@ def deposit_allowed(client, state, chest, items=()):
         return False
 
 
+def _report_capacity(client, required):
+    """Explain admission using one physical inventory, independent of chest space."""
+    from collections import Counter
+    from ..inventory_evidence import observed_free_slots, unwrap_inventory
+    from ..observability import emit_diagnostic
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+    from .spent_gear import _spare_picks
+
+    try:
+        raw = client.transport.dispatch("get_inventory", {})
+        free = observed_free_slots(raw)
+        if free is None:
+            return
+        slots = unwrap_inventory(raw)["inventory"]
+        occupied = Counter(s["id"] for s in slots if s["count"])
+        emit_diagnostic("mining_capacity", free_after=free, required=required,
+                        spare_picks=len(_spare_picks(slots)),
+                        items={item: n for item, n in occupied.items() if n > 1})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        pass  # Telemetry must not change trip admission.
+
+
 def prepare_iron_inventory(client, state):
     """Bank surplus food, retrieve stone locally, then verify space and tool."""
     from ..common.home_respawn import WOOL_ITEMS, withdraw_from_home_containers
@@ -73,6 +97,11 @@ def prepare_iron_inventory(client, state):
     }
     if free_slots(client) < ROOM_WANTED:
         inventory = get_inventory(client)  # Unknown inventory must abort before banking.
+        # The furnace job can leave an entire stack of copper in the pack.
+        # Bank it only under pressure and with the full iron reserve carried.
+        from .iron_stockpile import CARRY_RESERVE
+        if inventory.get("minecraft:iron_ingot", 0) >= CARRY_RESERVE:
+            prep_bank_items.add("minecraft:copper_ingot")
         planks = [item for item in PLANK_ITEMS if inventory.get(item, 0) > 0]
         if planks:
             retains[max(planks, key=lambda item: inventory[item])] = 4
@@ -137,6 +166,7 @@ def prepare_iron_inventory(client, state):
             client, sorted(set(DIGGING_JUNK) | LAST_RESORT_JUNK | set(wool[1:]) | {"minecraft:wheat_seeds"}),
             max_stacks=missing, retain_counts=retains,  # seeds keep SEED_CARRY_CAP
         )
+    _report_capacity(client, ROOM_WANTED)
     if free_slots(client) < ROOM_WANTED:
         return "not enough verified inventory space for iron"
     return ""

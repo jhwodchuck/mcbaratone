@@ -155,6 +155,30 @@ Return trips count toward visits but skip lighting work. Checks resume after
 Look for `path_light_due` and `path_light_check` in the event log. A mining
 summary includes `torches_placed` and a breakdown in `path_light_checks`.
 
+## Diagnosing a stalled mining trip
+
+In `telemetry/job_history.jsonl`, join records by `attempt_id`. Read the
+`scheduler_decision` gates first. A mining job can stop during preparation
+before any navigation. Check `mining_capacity` for free pack slots, required
+slots, eligible spare picks and the number of slots per repeated item ID.
+The `items` values here count occupied slots, not individual items.
+Transfer free-space readings refer to the container. Check `mining_trip`
+for movement, ore blocks, raw counts and return status before claiming yield.
+
+When short of ten pack slots, the controller can store plain duplicate
+stone picks while keeping a usable iron pick and the best stone backup.
+Leftover fencing can be banked. A mining trip can also bank copper ingots
+when a full iron reserve is carried. The controller rechecks actual room
+after transfers. Repeated space refusals promote eligible unloading and
+mining work. Recovering the same slots repeatedly earns no further progress
+until a verified mining yield. Repeated optional chores back off.
+
+A joined chest with unsafe footing on one side can be opened via a
+verified partner. Failed home storage visits and failed category placements
+are temporarily deferred. Wall work needs finished material or a batch of
+four matching raw blocks. See [workstation policy](bridge/WORKSTATIONS.md)
+for station supplies and placement.
+
 ## License and trademarks
 
 First-party source is available under the [MIT License](LICENSE). Bundled third-party components retain their own licenses; see [Third-party notices](THIRD_PARTY_NOTICES.md).

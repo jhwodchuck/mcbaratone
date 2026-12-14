@@ -4,7 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from baritone_client.automator import refined_stone
+from baritone_client.automator import base_wall, refined_stone, stone_house
+from baritone_client.common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from baritone_client.common.house_clearing import STONE_SHELL_BLOCKS
 
 DEEPSLATE, POLISHED = "minecraft:cobbled_deepslate", "minecraft:polished_deepslate"
@@ -52,6 +53,7 @@ def bot(monkeypatch):
                             lambda *_a, **_k: b.table)
         monkeypatch.setattr("baritone_client.common.harness_ops.craft_recipe_manual", craft_grid)
         monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", withdraw)
+        monkeypatch.setattr(refined_stone, "home_counts", lambda _s: dict(b.home))
         return b
     return build
 
@@ -104,5 +106,69 @@ def test_fetch_takes_banked_polished_stone_then_raw_in_whole_crafts(bot):
 
 
 def test_usable_stone_counts_polished_and_refinable_raw():
-    assert refined_stone.usable_stone({POLISHED: 2, ANDESITE: 7, COBBLE: 50, "minecraft:dirt": 9}) == 9
+    assert refined_stone.usable_stone({POLISHED: 2, ANDESITE: 7, COBBLE: 50, "minecraft:dirt": 9}) == 6
+    assert refined_stone.usable_stone({ANDESITE: 3, DEEPSLATE: 1}) == 0
     assert list(refined_stone.refined_counts({P_ANDESITE: 1, POLISHED: 2})) == [POLISHED, P_ANDESITE]
+
+
+def test_incomplete_raw_does_not_hide_next_recipe(bot):
+    b = bot({ANDESITE: 2})
+    b.home = {DEEPSLATE: 3, ANDESITE: 5}
+    assert refined_stone.fetch_refined(b, _state(), 8) == 4
+    assert b.home == {DEEPSLATE: 3, ANDESITE: 3}
+    assert b.crafts == [(P_ANDESITE, 1)]
+
+
+def test_carry_partial_batch_and_add_only_missing_matching_raw(bot):
+    b = bot({DEEPSLATE: 7, ANDESITE: 3})
+    b.home = {DEEPSLATE: 1, ANDESITE: 1}
+    assert refined_stone.fetch_refined(b, _state(), 8) == 8
+    assert b.home == {DEEPSLATE: 0, ANDESITE: 1}
+
+
+def test_home_counts_exclude_player_paired_distant_and_cross_dimension(monkeypatch, tmp_path):
+    state = _state()
+    state.checkpoint_dir = str(tmp_path)
+
+    def row(x, y=64, dimension="minecraft:overworld"):
+        return {"dimension": dimension, "x": x, "y": y, "z": 0, "count": 2}
+
+    rows = [row(0), row(1), row(4), row(8), row(100), row(3, 99), row(7, dimension="minecraft:the_nether")]
+    catalog = SimpleNamespace(
+        list_containers=lambda: [dict(row(0), metadata_json={"player_owned": True})],
+        find_item=lambda item: rows if item == ANDESITE else [],
+    )
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", lambda *_: catalog)
+    assert refined_stone.home_counts(state) == {ANDESITE: 4}
+
+
+@pytest.mark.parametrize("fetch", [base_wall._material, stone_house.fetch_stone])
+@pytest.mark.parametrize("signal", [PlayerDeathDetected, SurvivalRecoveryRequired])
+@pytest.mark.parametrize("route", ["inventory.get_inventory", "harness_ops.craft_recipe_manual",
+                                   "home_respawn.withdraw_from_home_containers"])
+def test_builders_propagate_survival_signals(bot, monkeypatch, fetch, signal, route):
+    b = bot({})
+    b.home = {DEEPSLATE: 4}
+
+    def interrupt(*args, **kwargs):
+        raise signal("stop")
+
+    monkeypatch.setattr("baritone_client.common." + route, interrupt)
+    with pytest.raises(signal, match="stop"):
+        fetch(b, _state(), 4)
+    assert not b.crafts
+
+
+def test_storage_abort_stops_before_another_withdrawal_or_craft(bot, monkeypatch):
+    b = bot({DEEPSLATE: 4})
+    b.home = {POLISHED: 1, ANDESITE: 4}
+    attempts = []
+
+    def interrupt(client, state, item, target, **kwargs):
+        attempts.append(item)
+        client._storage_survival_abort = True
+
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", interrupt)
+    with pytest.raises(SurvivalRecoveryRequired):
+        base_wall._material(b, _state(), 9)
+    assert attempts == [POLISHED] and not b.crafts

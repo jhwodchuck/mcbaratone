@@ -14,6 +14,7 @@ from .container_transfer import deposit_stack_respecting_reserve, withdraw_bound
 from .inventory import count_item, craft, get_inventory
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from .storage_catalog import StorageCatalog, catalog_for
+from .storage_access import AccessRefused, PlacementRefused, defer_access, unavailable
 from .storage_safety import storage_travel_safe
 from .warehouse_planner import (
     _active_warehouse,
@@ -168,6 +169,7 @@ def plan_storage_job(
     *,
     dimension: Optional[str] = None,
     home: Optional[Position] = None,
+    deferred=frozenset(),
 ) -> Optional[StorageJob]:
     """Choose the highest-value safe job from last-known catalog state."""
     if home is not None:
@@ -178,8 +180,13 @@ def plan_storage_job(
         if (home is None or _near_home(_position(record), home))
         and (dimension is None or str(record["dimension"]) == str(dimension))
     ]
+    # Filter only after ownership and possible player halves were resolved.
+    # An inaccessible category chest is not evidence that we need a new one.
+    exhausted = {(r["dimension"], _container_category(r)) for r in records if _position(r) in deferred}
+    exhausted.update(("minecraft:overworld", key) for key in deferred if isinstance(key, str))
+    all_records = records
+    records = [r for r in records if _position(r) not in deferred]
     warehouses = catalog.list_warehouses()
-    exhausted = set()
     record_dimensions = tuple(dict.fromkeys(str(record["dimension"]) for record in records))
     for dimension in record_dimensions:
         matching_warehouses = [
@@ -190,11 +197,16 @@ def plan_storage_job(
         if home is not None and matching_warehouses and not _near_home(matching_warehouses[0]["anchor"], home):
             return None
         if not matching_warehouses:
+            if "intake" in deferred:
+                return None
             pressure_source = None
             if home is not None:
-                scanned = [r for r in records if r.get("capacity_slots") in (27, 54)]
+                scanned = [r for r in all_records if r.get("capacity_slots") in (27, 54)]
                 capacity = sum(r["capacity_slots"] for r in scanned)
                 if not capacity or sum(_free_slots(r) for r in scanned) * 5 > capacity:
+                    return None
+                scanned = [r for r in scanned if _position(r) not in deferred]
+                if not scanned:
                     return None
                 pressure_source = _position(min(scanned, key=lambda r: _free_slots(r) / r["capacity_slots"]))
             return StorageJob(
@@ -207,6 +219,8 @@ def plan_storage_job(
         warehouse = matching_warehouses[0]
         unavailable, needs_intake = warehouse_row_status(catalog, str(warehouse["warehouse_id"]))
         exhausted.update((dimension, key) for key in unavailable)
+        if needs_intake and "intake" in deferred:
+            return None
         if needs_intake:
             return StorageJob(
                 str(warehouse["dimension"]),
@@ -288,13 +302,16 @@ def _home_job(client: Any, catalog: StorageCatalog, home: Position, state=None) 
     here = _fresh_safe_position(client, require_grounded=True)
     if here is None or not _near_home(here, home) or here[1] < home[1] - 2:
         return None
-    job = plan_storage_job(catalog, dimension="minecraft:overworld", home=home)
+    deferred = unavailable(state)
+    job = plan_storage_job(catalog, dimension="minecraft:overworld", home=home, deferred=deferred)
     if job and job.category == "intake" and job.capacity_only:
         # A new warehouse is anchored near the player. Start it at the base.
         if not at_base(here, home):
             return None
     if state is not None and (job is None or job.destination is None):
-        return recovery_job(catalog, state, home) or job
+        recovery = recovery_job(catalog, state, home)
+        if recovery and recovery.destination not in deferred:
+            return recovery
     return job
 
 
@@ -321,7 +338,7 @@ def _open_snapshot(client: Any, position: Position) -> tuple[dict[str, Any], int
         raise RuntimeError("storage work is below the health or hunger margin")
     screen = open_verified_container(client, position, attempts=1, allow_recovery_access=False)
     if screen is None:
-        raise RuntimeError(f"could not open storage at {position}")
+        raise AccessRefused(position)
     try:
         data = dict(complete_screen(screen))
     except ValueError:
@@ -421,10 +438,16 @@ def _create_category_storage(
     }
     runtime_confirmed = set(getattr(state, "_warehouse_partial_coordinates", ()))
     confirmed &= runtime_confirmed
-    for position in sorted(confirmed):
+    # A previous attempt can have placed both halves but failed to open
+    # them. Reinspect that exact pair instead of treating it as a partial.
+    complete = confirmed == {first, second} and chest_partner(client, first) == second
+    for position in (() if complete else sorted(confirmed)):
         if "chest" not in harness_ops._block_at(client, *position):
             continue
-        data, container_slots = _open_snapshot(client, position)
+        try:
+            data, container_slots = _open_snapshot(client, position)
+        except AccessRefused as exc:
+            raise PlacementRefused(category) from exc
         contents = any(s["count"] for s in data["slots"] if s["slot"] < container_slots)
         harness_ops.close_container(client)
         if container_slots != 27 or contents:
@@ -474,7 +497,7 @@ def _create_category_storage(
     for _ in range(required_chests - carried):
         if not craft(client, "minecraft:chest", 1):
             raise RuntimeError("could not craft the chests needed for warehouse expansion")
-    created = create_double_chest_at(
+    created = complete or create_double_chest_at(
         client,
         first,
         second,
@@ -490,8 +513,11 @@ def _create_category_storage(
                 "obstructed or unsupported exact coordinates",
                 metadata=reservation_metadata,
             )
-        raise RuntimeError("could not place or resume the planned warehouse double chest")
-    data, container_slots = _open_snapshot(client, first)
+        raise PlacementRefused(category)
+    try:
+        data, container_slots = _open_snapshot(client, first)
+    except AccessRefused as exc:
+        raise PlacementRefused(category) from exc
     if container_slots != 54:
         harness_ops.close_container(client)
         mark_slot_blocked(
@@ -500,6 +526,15 @@ def _create_category_storage(
             metadata=reservation_metadata,
         )
         raise RuntimeError("placed chest pair did not verify as a 54-slot container")
+    try:
+        slots = _checked_slots(data, 54, data.get("sync_id"))
+        protected = _player_sites(catalog.list_containers())
+        if (any(s["slot"] < 54 and s["count"] for s in slots)
+                or chest_partner(client, first) != second or observed_dimension(client) != dimension
+                or any((dimension, p) in protected for p in (first, second))):
+            raise PlacementRefused(category)
+    finally:
+        harness_ops.close_container(client)
     logical_id = f"{warehouse['warehouse_id']}:{category}:{reservation['slot_index']}"
     metadata = {
         "fleet_managed": True,
@@ -535,7 +570,6 @@ def _create_category_storage(
         "verified",
         metadata={**reservation_metadata, "logical_container_id": logical_id},
     )
-    harness_ops.close_container(client)
     return first
 
 
@@ -783,6 +817,8 @@ def run_quartermaster_cycle(client: Any, state: Any, *, home: Optional[Position]
         raise
     except Exception as exc:
         harness_ops.close_container(client)
+        if home is not None and isinstance(exc, (AccessRefused, PlacementRefused)):
+            defer_access(state, exc)
         _add(metrics, "migration_failures")
         return QuartermasterCycleResult(False, storage_failure(exc))
     finally:

@@ -24,7 +24,7 @@ from typing import Any, Dict, Mapping, Optional, Tuple
 
 CARROT = "minecraft:carrot"
 BANKABLE_PICKUPS = frozenset({
-    "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
+    "minecraft:oak_fence", "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
 })
 #: Most an item may be carried before the surplus is banked at home.
 CARRY_LIMITS: Mapping[str, int] = {

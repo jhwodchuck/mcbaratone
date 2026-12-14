@@ -1,4 +1,4 @@
-"""Bounded survival workstation jobs. Only use empty stations at home."""
+"""Provision missing home stations and use verified empty stations."""
 
 import time
 
@@ -14,6 +14,7 @@ from ..observability import emit_diagnostic
 from .gear_recycling import _inventory
 from .local_opportunity import LocalOpportunity, OpportunityKind
 from .pack_upkeep import _at_home
+from . import station_supplies, station_provision
 
 MC = "minecraft:"
 LAPIS = MC + "lapis_lazuli"
@@ -99,18 +100,19 @@ def select(client, state, signals, ready, trace=None):
         return None
     try:
         candidates = []
+        storage = bool(getattr(state, "checkpoint_dir", None))
         for kind, block in STATIONS.items():
             gate = reasons[kind]
-            if kind == "brewing" and not (signals.count(POTION) and any(signals.count(i) for i in MIXES.values())):
+            if kind == "brewing" and not storage and not (signals.count(POTION) and any(signals.count(i) for i in MIXES.values())):
                 gate["reason"] = "need_bottle_or_ingredient"
-            elif kind == "enchanting" and (signals.experience_level < 31 or signals.count(LAPIS) < 4):
+            elif kind == "enchanting" and (signals.experience_level < 31 or not storage and signals.count(LAPIS) < 4):
                 gate["reason"] = "xp_or_lapis_reserve"
             else:
                 gate["reason"] = "station_unverified"
                 candidates.append(block)
         if not candidates:
             return None
-        found = _data(client.transport.dispatch("find_blocks", {"blocks": candidates, "radius": 16, "limit": 32}))
+        found = station_provision.scan(client, anchor, candidates)
         if found.get("dimension") != MC + "overworld":
             return None
         # A busy stand or a poor table offer should not monopolize future visits.
@@ -118,6 +120,7 @@ def select(client, state, signals, ready, trace=None):
         order = list(STATIONS)
         if last.get("success") is False and last.get("target") in MIXES:
             order.reverse()
+        build = None
         for kind in order:
             block = STATIONS[kind]
             if block not in candidates:
@@ -126,22 +129,24 @@ def select(client, state, signals, ready, trace=None):
             nearby = [tuple(row[a] for a in "xyz") for row in found["found"] if row["block"] == block]
             nearby = [p for p in nearby if _at_home(p, anchor)]
             if not nearby:
-                if found.get("complete") is True:
+                if station_provision.complete(found, anchor):
                     gate["reason"] = "no_home_station"
+                    if build is None:
+                        build = station_provision.offer(client, state, anchor, kind, block, found, gate)
                 continue
             pack = _inventory(client)[9:45]
             if sum(s["count"] == 0 for s in pack) < 2:
                 gate["reason"] = "need_pack_space"
                 continue
-            plan = brew_plan(pack) if kind == "brewing" else tool(pack)
-            if not plan:
+            target = station_supplies.plan(client, state, pack, kind)
+            if not target:
                 gate["reason"] = "no_useful_mix" if kind == "brewing" else "no_eligible_gear"
                 continue
-            target = plan[0] if kind == "brewing" else plan["id"]
             gate["reason"] = "offered"
             pos = min(nearby, key=lambda p: sum((a-b)**2 for a, b in zip(p, signals.position)))
             return LocalOpportunity(OpportunityKind.WORKSTATION, SCORES[kind],
                                     f"{kind} at home for {target}", location=pos, target_item=target)
+        return build
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
@@ -292,6 +297,8 @@ def visit(client, kind, pos, target, guard):
 
 def run(client, state, job):
     anchor = _base_anchor(state)
+    if job.target_item in STATIONS.values():
+        return station_provision.run(client, state, job, anchor)
     kind = "brewing" if job.target_item in MIXES else "enchanting"
 
     def guard():
@@ -302,6 +309,9 @@ def run(client, state, job):
         caps = _data(client.transport.dispatch("get_version", {}))["capabilities"]
         require(caps.get(kind + "_v1") is True and caps.get("workstation_click_guard_v1") is True,
                 "unsupported_bridge")
+        guard()
+        require(_stand_block(client, *job.location) == STATIONS[kind], "station_changed")
+        station_supplies.acquire(client, state, kind, job.target_item)
         guard()
         _inventory(client)
         require(approach_container(client, job.location), "station_unreachable")

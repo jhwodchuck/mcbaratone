@@ -106,6 +106,8 @@ def world(monkeypatch):
         monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(w.pack))
         monkeypatch.setattr(build_safety, "has_build_survival_margin", lambda _c: w.margin)
         monkeypatch.setattr(home_respawn, "withdraw_from_home_containers", w.withdraw)
+        monkeypatch.setattr("baritone_client.automator.refined_stone.home_counts",
+                            lambda _: {"minecraft:polished_deepslate": 64} if w.banked else {})
         monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda *_a, **_k: True)
         monkeypatch.setattr(harness_ops, "craft_recipe_manual", w.craft_grid)
         return w

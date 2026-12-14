@@ -44,7 +44,7 @@ from .scheduler_diagnostics import DecisionTrace
 from .state_manager import Phase
 from .specialty_scheduler import select_profile_specialty_opportunities, select_specialty_opportunity
 from .work_progress import productive_snapshot, record_productive_attempt
-from .work_retry import retry_cooldown
+from .work_retry import prioritize_recovery, retry_cooldown
 CROP_BLOCKS = (
     "minecraft:wheat",
     "minecraft:carrots",
@@ -603,6 +603,7 @@ class AdaptiveScheduler:
         ):
             if upkeep is not None:
                 specialty_candidates.append(upkeep)
+        prioritize_recovery(runtime, specialty_candidates, signals)
         if role is not FleetRole.BALANCED or not signals.safe_for_local_work:
             return max(specialty_candidates, key=lambda c: c.score) if specialty_candidates else None
         candidates = specialty_candidates

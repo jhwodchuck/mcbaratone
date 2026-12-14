@@ -114,6 +114,25 @@ def verified_opportunity_delta(result: Any) -> int:
     return max(0, before - after if kind == "pack_upkeep" else after - before)
 
 
+def durable_delta(runtime, result):
+    """Credit newly recovered pack space once between verified mining yields.
+
+    A cleanup reports missing slots. Repeatedly filling and freeing the
+    same few slots cannot demonstrate further progress towards departure.
+    """
+    gain = verified_opportunity_delta(result)
+    kind = result.opportunity.kind.value
+    if gain and kind in ("gold_trip", "iron_refill"):
+        runtime.pop("best_pack_deficit", None)
+    if not gain or kind != "pack_upkeep" or result.opportunity.target_item != "pack_space":
+        return gain
+    best = runtime.get("best_pack_deficit")
+    if type(best) is not int or best < 0:
+        best = result.before
+    runtime["best_pack_deficit"] = min(best, result.after)
+    return max(0, min(best, result.before) - result.after)
+
+
 def _number(value: Any) -> int | None:
     if isinstance(value, bool):
         return int(value)
