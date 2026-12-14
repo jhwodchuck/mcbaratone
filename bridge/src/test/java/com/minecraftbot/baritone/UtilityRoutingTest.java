@@ -11,6 +11,17 @@ class UtilityRoutingTest {
         assertTrue(MutationLedger.ROUTES.containsAll(java.util.List.of("workstation_action", "edit_sign")));
     }
 
+    @Test void tradeSnapshotRejectsChangedMenuOrPrice() {
+        var params = JsonParser.parseString("{\"sync_id\":8,\"expected_offer\":{\"cost_a\":{\"count\":3}}}").getAsJsonObject();
+        var offer = params.getAsJsonObject("expected_offer").deepCopy();
+        assertTrue(SelectTradeCommandHandler.acceptsOffer(params, 8, offer));
+        assertFalse(SelectTradeCommandHandler.acceptsOffer(params, 9, offer));
+        offer.getAsJsonObject("cost_a").addProperty("count", 4);
+        assertFalse(SelectTradeCommandHandler.acceptsOffer(params, 8, offer));
+        params.remove("sync_id");
+        assertFalse(SelectTradeCommandHandler.acceptsOffer(params, 8, params.getAsJsonObject("expected_offer")));
+    }
+
     @Test void signDraftRequiresExactlyFourPlainStrings() {
         var data = JsonParser.parseString("""
             {"good":["north","","",""],"short":[""],"number":[1,"","",""],

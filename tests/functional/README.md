@@ -93,3 +93,18 @@ rule.
 
 Historical live-world planning and operational snapshots are intentionally not
 part of this public source repository.
+
+## Utility block observation
+
+Run `python tests/functional/utility_acceptance.py --list` offline to list
+the families, variants and evidence checks. This command makes no connection.
+
+The standalone read-only probe requires an authorized endpoint and target.
+Supply `--host`, `--port`, `--expect-server`, `--family`, `--position X Y Z`
+and `--expected-id`. Use `--expected-state key=value` for each required
+property, `--expect-signal` for a signal level, or `--expect-active` for
+a conduit. Use `--identify-only` to check just the block ID. It checks
+server identity before and after the observation and rejects unloaded
+targets. A matching ID alone carries no evidence of a gameplay effect.
+See [utility jobs](../../bridge/UTILITY_JOBS.md) for the separate controller
+workflows and their postconditions.

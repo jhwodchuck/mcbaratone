@@ -74,6 +74,7 @@ for brewing, enchanting, crafting, and validation examples.
 | `swing_hand` | Animate hand. No block or inventory effect implied. |
 | `attack_entity` | Interact with entity_id subject to min_cooldown. |
 | `entity_interact` | Use action, entity_id, entity_type and max_distance. Read entity state afterward. |
+| `minecart_rider` | Use status, mount or dismount with minecart_uuid. Check riding, player_riding, occupied and position. Powered rails supply motion. |
 | `entity_transport` | Use action with entity_id, vehicle_type or vehicle_id and destination as applicable. |
 | `respawn` | Request respawn and verify survival state before moving. |
 | `chat` | Send message. This can communicate externally or execute a command. |
@@ -88,7 +89,7 @@ for brewing, enchanting, crafting, and validation examples.
 | `workstation_action` | Choose a menu action with sync_id and workstation_token. Read back before continuing. See [utility blocks](UTILITY_BLOCKS.md). |
 | `edit_sign` | Submit four lines in the matching open sign editor using x,y,z, front, expected_lines and lines. Wait for observed text. |
 | `select_enchantment` | Spend on one observed offer using index, sync_id and workstation_token. |
-| `select_trade` | Choose merchant index. Specify count for purchases and inspect the resulting trade evidence. |
+| `select_trade` | Choose merchant index. For a purchase pass count, sync_id and the full expected_offer from get_screen to reject a changed offer before spending. |
 | `close_screen` | Close the current interface. Check cursor and inputs first. |
 | `select_slot` | Select hotbar slot 0 through 8. |
 | `equip` | Request item and slot. Inspect equipped slots afterward. |

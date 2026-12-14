@@ -19,7 +19,7 @@ from ..common.navigation import find_nearby_block, goto
 from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
-from . import station_jobs
+from . import station_jobs, utility_jobs
 from . import animal_pen, bow_kit, gear_recycling, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
@@ -594,6 +594,8 @@ class AdaptiveScheduler:
             house_upkeep.select_house_upkeep_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.HOUSE_UPKEEP, current_time)),
             house_upkeep.select_wall_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.BASE_WALL, current_time)),
             animal_pen.select_pen_opportunity(self.state, signals, self._cooldown_ready(OpportunityKind.ANIMAL_PEN, current_time)),
+            utility_jobs.select(self.client, self.state, signals,
+                                self._cooldown_ready(OpportunityKind.UTILITY, current_time), trace),
             station_jobs.select(self.client, self.state, signals,
                                 self._cooldown_ready(OpportunityKind.WORKSTATION, current_time), trace),
             gear_recycling.select_gear_recycling(self.client, self.state, signals, self._cooldown_ready(OpportunityKind.GEAR_RECYCLING, current_time)),
@@ -723,6 +725,8 @@ class AdaptiveScheduler:
                 result = OpportunityResult(opportunity, *house_upkeep.run_wall_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.ANIMAL_PEN:
                 result = OpportunityResult(opportunity, *animal_pen.run_animal_pen(self.client, self.state))
+            elif opportunity.kind is OpportunityKind.UTILITY:
+                result = OpportunityResult(opportunity, *utility_jobs.run(self.client, self.state, opportunity))
             elif opportunity.kind is OpportunityKind.WORKSTATION:
                 result = OpportunityResult(opportunity, *station_jobs.run(self.client, self.state, opportunity))
             elif opportunity.kind is OpportunityKind.GEAR_RECYCLING:

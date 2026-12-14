@@ -54,14 +54,14 @@ public class SelectTradeCommandHandler extends AsyncCommandHandler {
 
         final int selectedIndex = index;
         final int requestedCount = count;
-        return CompletableFuture.supplyAsync(() -> runTrade(client, selectedIndex, requestedCount));
+        return CompletableFuture.supplyAsync(() -> runTrade(client, selectedIndex, requestedCount, params));
     }
 
-    private CommandResult runTrade(Minecraft client, int index, int count) {
+    private CommandResult runTrade(Minecraft client, int index, int count, JsonObject params) {
         long deadline = System.nanoTime() + COMMAND_TIMEOUT_NANOS;
         try {
             Initialization initialization = client.submit(
-                () -> initializeOnClientThread(client, index, count)
+                () -> initializeOnClientThread(client, index, count, params)
             ).get(CLIENT_TASK_TIMEOUT_SECONDS, TimeUnit.SECONDS);
             if (initialization.error() != null) {
                 return CommandResult.error(initialization.error());
@@ -146,7 +146,14 @@ public class SelectTradeCommandHandler extends AsyncCommandHandler {
         }
     }
 
-    private Initialization initializeOnClientThread(Minecraft client, int index, int count) {
+    // Opt-in snapshot guard for clients that budget a specific observed offer.
+    static boolean acceptsOffer(JsonObject params, int menuId, JsonObject offer) {
+        if (!params.has("expected_offer")) return true;
+        Integer sync = readInteger(params, "sync_id", true);
+        return sync != null && sync == menuId && offer.equals(params.get("expected_offer"));
+    }
+
+    private Initialization initializeOnClientThread(Minecraft client, int index, int count, JsonObject params) {
         if (client.player == null || client.gameMode == null || client.getConnection() == null) {
             return Initialization.error("Player, interaction manager, or server connection not available");
         }
@@ -159,6 +166,10 @@ public class SelectTradeCommandHandler extends AsyncCommandHandler {
                 "Trade index " + index + " is outside available offers 0.." + (offers.size() - 1));
         }
         MerchantOffer offer = offers.get(index);
+        if (params.has("expected_offer") && (!menu.getCarried().isEmpty()
+                || !acceptsOffer(params, menu.containerId, ItemStackJsonSerializer.serializeMerchantOffer(offer, index)))) {
+            return Initialization.error("Merchant menu, cursor or offer changed before selection");
+        }
         if (offer.isOutOfStock()) {
             return Initialization.error("Trade index " + index + " is out of stock");
         }

@@ -32,6 +32,7 @@ class OpportunityKind(str, Enum):
     BASE_WALL = "base_wall"
     ANIMAL_PEN = "animal_pen"
     WORKSTATION = "workstation"
+    UTILITY = "utility"
     GEAR_RECYCLING = "gear_recycling"
     PACK_UPKEEP = "pack_upkeep"
     BOW_KIT = "bow_kit"
@@ -51,6 +52,7 @@ class LocalOpportunity:
     target_item: str = ""
     assigned_role: str = ""
     aid_request_id: str = ""
+    utility_token: str = ""
 
 
 JOB_COOLDOWNS = {
@@ -76,6 +78,7 @@ JOB_COOLDOWNS = {
     # not urgent survival work, so it can wait far longer between checks.
     OpportunityKind.HOUSE_UPKEEP: 600.0,
     OpportunityKind.WORKSTATION: 300.0,
+    OpportunityKind.UTILITY: 15.0,
     OpportunityKind.GEAR_RECYCLING: 300.0,
     OpportunityKind.BASE_WALL: 300.0,
     OpportunityKind.ANIMAL_PEN: 300.0,

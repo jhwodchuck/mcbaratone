@@ -70,6 +70,8 @@ public class GetVersionCommandHandler extends AbstractCommandHandler {
             capabilities.addProperty("utility_blocks_v1", true);
             capabilities.addProperty("workstation_actions_v1", true);
             capabilities.addProperty("sign_editor_v1", true);
+            capabilities.addProperty("minecart_rider_v1", true);
+            capabilities.addProperty("guarded_trade_v1", true);
             capabilities.addProperty("brewing_v1", true);
             capabilities.addProperty("enchanting_v1", true);
             capabilities.addProperty("workstation_click_guard_v1", true);

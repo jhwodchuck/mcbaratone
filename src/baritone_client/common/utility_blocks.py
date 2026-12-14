@@ -71,7 +71,7 @@ _GROUPS = [
     ("cauldron", "use_cauldron_bucket / empty_cauldron", "Block ID and fill level"),
     ("bookshelf", "enchanting room layout", "Check clearances and shelf positions"),
     ("beacon", "beacon_effect", "Payment and selected effects"),
-    ("conduit", "inspect_block", "Client active flag"),
+    ("conduit", "check_power", "Client active flag and player effect"),
     (
         "respawn_anchor",
         "charge_respawn_anchor / use_respawn_anchor",
@@ -107,16 +107,16 @@ _GROUPS = [
         "wait_for_block",
         "Extended, lit or powered state",
     ),
-    ("rail powered_rail activator_rail", "place_on_face", "Shape and power, no minecart driving"),
+    ("rail powered_rail activator_rail", "run_rail", "Track shape, rider and destination observations"),
     ("bed", "sleep_through_night", "Sleep and time observations"),
     ("end_portal_frame", "activate_end_portal", "Eye properties and portal blocks"),
-    ("sponge", "place_on_face", "Verify wet sponge and water changes separately"),
+    ("sponge", "absorb", "Wet sponge and removal of selected water cells"),
     (
         "scaffolding ladder slime_block honey_block",
         "place_on_face",
         "Block and orientation, movement separate",
     ),
-    ("dried_ghast", "wait_for_block", "Waterlogging and hydration, growth separate"),
+    ("dried_ghast", "observe_growth", "Block disappearance and a new nearby ghastling"),
     ("tnt", "inspect_block", "Block ID and state only"),
 ]
 

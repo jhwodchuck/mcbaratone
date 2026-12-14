@@ -1,6 +1,6 @@
 # Utility blocks in Minecraft 26.2
 
-Bridge 1.0.43 adds targeted block interactions and guarded menu controls.
+Bridge 1.0.44 adds targeted block interactions and guarded menu controls.
 Check `get_version.capabilities` on the connected client for
 `utility_blocks_v1`, `workstation_actions_v1` and `sign_editor_v1` before
 using the corresponding features. A build on disk cannot establish which
@@ -12,7 +12,10 @@ The Python [catalog](../src/baritone_client/common/utility_blocks.py) lists
 73 families with 211 vanilla block IDs. Each family describes the operation
 available and the evidence a controller can check. Some families share a
 general placement or observation helper. For example, the catalog can find a
-detector rail and sample its signal. It does not drive a minecart.
+detector rail and sample its signal. The [scheduled jobs](UTILITY_JOBS.md)
+also check complete tracks and follow a named cart from boarding to arrival.
+Rails supply the motion. Check `minecart_rider_v1` for cart control and
+`guarded_trade_v1` for purchases against a specific merchant offer.
 
 ```python
 from baritone_client.common.utility_blocks import FAMILIES, find_blocks, inspect_block
@@ -113,7 +116,8 @@ See [workstations](WORKSTATIONS.md) for crafting, brewing and enchanting.
   blocks. Sampling can miss short pulses. `trigger_crafter` needs an
   adjacent unpowered lever and a caller-supplied observer returning
   `count` and `trigger_observed`. It checks both blocks and the output
-  increase. The lever remains on. Reset it deliberately in a separate step.
+  increase. The low-level helper leaves the lever on. The scheduled
+  `crafter_cycle` also verifies a reset after a confirmed output.
 - [Villagers](../src/baritone_client/common/villager.py) maps all 13
   job sites. `find_villager_workstation` includes filled cauldrons.
   `establish_villager_profession` requires a named adult villager UUID,
