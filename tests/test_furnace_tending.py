@@ -62,6 +62,20 @@ class Kitchen:
             self.open = None
             return {}
         assert self.open is not None and payload.get("sync_id") == self.sync
+        try:
+            return self._change(route, payload)
+        finally:
+            self._light()
+
+    def _light(self):
+        """A cold furnace with input and fuel lights at once, burning its first coal."""
+        pos, furnace = self.open, self.furnaces[self.open]
+        if furnace[0] and furnace[1] and self.burn[pos] == 0:
+            furnace[1][1] -= 1
+            furnace[1] = furnace[1] if furnace[1][1] else None
+            self.burn[pos] = 8
+
+    def _change(self, route, payload):
         slots = self._slots()
         if route == "inventory_click" and payload["type"] == "QUICK_MOVE":
             item = slots[payload["slot"]]
@@ -142,7 +156,8 @@ def _tend(kitchen, **kwargs):
 def test_a_visit_loads_a_stack_with_just_the_coal_it_needs_and_leaves(monkeypatch):
     kitchen = Kitchen(monkeypatch, pack=[(RAW, 20), (COAL, 30)])
     visit = _tend(kitchen)
-    assert (visit.loaded, visit.fuelled, visit.input_count, visit.fuel_count) == (20, 3, 20, 3)
+    # Three coal go in; the furnace lights on the first and burns it at once.
+    assert (visit.loaded, visit.fuelled, visit.input_count, visit.fuel_count) == (20, 3, 20, 2)
     assert kitchen.carried(RAW) == 0 and kitchen.carried(COAL) == 27
     assert kitchen.open is None and kitchen.cursor is None
     assert visit.seconds_left == 200.0 and not visit.problem
@@ -189,7 +204,7 @@ def test_fuel_already_in_the_slot_is_enough_to_load(monkeypatch):
     kitchen = Kitchen(monkeypatch, pack=[(RAW, 16)],
                       furnaces={POS: {0: None, 1: [COAL, 2], 2: None}})
     visit = _tend(kitchen)
-    assert visit.loaded == 16 and visit.fuel_count == 2
+    assert visit.loaded == 16 and visit.fuel_count == 1  # it lit, burning one; none carried to add
 
 
 def test_an_empty_furnace_gets_no_fuel(monkeypatch):
@@ -221,6 +236,43 @@ def test_a_fuel_transfer_that_does_not_add_up_is_reported(monkeypatch):
     visit = _tend(kitchen)
     assert visit.problem == "the fuel transfer was not verified"
     assert kitchen.cursor is None  # closing the furnace hands the stack back
+
+
+def test_a_lost_click_at_a_burning_furnace_is_not_mistaken_for_lighting(monkeypatch):
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 14), (COAL, 30)],
+                      furnaces={POS: {0: [RAW, 10], 1: None, 2: None}})
+    kitchen.burn[POS] = 5  # already alight: no coal burns as the fuel lands
+    clicks = []
+    real = kitchen._click
+
+    def drop_one(slot, button, slots):
+        clicks.append(button)
+        if button == 1 and len(clicks) == 3:
+            return
+        real(slot, button, slots)
+
+    kitchen._click = drop_one
+    visit = _tend(kitchen)
+    assert visit.fuel_count == 2  # one short of the three wanted: the same as a furnace lighting
+    assert visit.problem == "the fuel transfer was not verified"
+
+
+def test_coal_that_lands_outside_the_fuel_slot_is_reported(monkeypatch):
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 20), (COAL, 30)])
+    stray = max(kitchen.pack)  # an empty pack slot
+    real = kitchen._click
+    misses = []
+
+    def misdirect(slot, button, slots):
+        if button == 1 and slot == 1 and len(misses) < 2:
+            misses.append(slot)
+            slot, slots = stray, kitchen._slots()
+        real(slot, button, slots)
+
+    kitchen._click = misdirect
+    visit = _tend(kitchen)
+    assert kitchen.pack[stray] == [COAL, 2]
+    assert visit.problem == "the fuel transfer was not verified"
 
 
 def test_a_furnace_that_will_not_open_is_reported(monkeypatch):

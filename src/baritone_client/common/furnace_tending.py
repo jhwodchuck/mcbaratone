@@ -81,6 +81,10 @@ def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -
 
     Picks the stack up, right-clicks single items onto the fuel slot and puts
     the rest back where it came from. Returns ``(moved, slots, problem)``.
+
+    The pack stack must shrink by exactly ``wanted``: a lost click shows
+    there. The fuel slot may read one short, because a furnace with input
+    lights as soon as its first coal lands and burns that coal at once.
     """
     source = _source(slots, fuel)
     if source is None or wanted <= 0:
@@ -94,10 +98,10 @@ def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -
     _sync, after = _read(client)
     if not after:
         return 0, slots, "the furnace screen closed while fuelling"
-    moved = _count(after[1]) - before_fuel
-    if moved != wanted or _count(after.get(source)) != before_source - wanted:
-        return max(0, moved), after, "the fuel transfer was not verified"
-    return moved, after, ""
+    gained = _count(after[1]) - before_fuel
+    if _count(after.get(source)) != before_source - wanted or not wanted - 1 <= gained <= wanted:
+        return max(0, gained), after, "the fuel transfer was not verified"
+    return wanted, after, ""
 
 
 def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[str] = None,

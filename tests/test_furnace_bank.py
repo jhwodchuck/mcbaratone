@@ -272,7 +272,8 @@ def test_a_visit_loads_each_carried_raw_stack_into_its_own_furnace(monkeypatch):
     assert ok and (before, after) == (0, 42)
     loads = {pos: furnace[0] for pos, furnace in bank.furnaces.items() if furnace[0]}
     assert sorted(loads.values()) == [[GOLD, 12], [RAW, 30]]
-    assert sorted(f[1][1] for f in bank.furnaces.values() if f[1]) == [2, 4]  # coal for 12 and 30
+    # Coal for 12 and for 30, less the one each burns as it lights.
+    assert sorted(f[1][1] for f in bank.furnaces.values() if f[1]) == [1, 3]
     assert bank.walked[-1] == furnace_bank.stand(BANK_ORIGIN)
     record = state.custom_data[furnace_bank.KEY]
     assert record["next_check"] == 1000.0 + 120.0  # the gold finishes first
