@@ -10,8 +10,8 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
-from ..common.combat import _threat_can_reach_player, get_nearby_entities
-from ..common.defense import assess_threats
+from ..common.combat import get_nearby_entities
+from ..common.standoff import reaching_threats
 from ..common.husbandry import BREEDING_FOOD, breed_nearby
 from ..common.forestry import run_wood_cycle
 from ..common.inventory import get_inventory
@@ -286,7 +286,7 @@ def collect_game_signals(client: Any, resources: Any, state: Any) -> GameSignals
                 adult_animals[family] = adult_animals.get(family, 0) + 1
 
     try:
-        threats = [threat for threat in assess_threats(entities, dict(snapshot)) if _threat_can_reach_player(threat.entity, dict(snapshot))]
+        threats = reaching_threats(client, entities, dict(snapshot))
     except Exception:
         threats = []
         entities_observed = False
