@@ -24,7 +24,7 @@ def complete(found, anchor):
     return (found.get("dimension") == MC + "overworld"
             and found.get("complete") is True and isinstance(found.get("found"), list)
             and len(found["found"]) < 128
-            and found.get("center", dict(zip("xyz", anchor))) == dict(zip("xyz", anchor)))
+            and found.get("center") == dict(zip("xyz", anchor)))
 
 
 TABLE = MC + "crafting_table"
@@ -68,7 +68,17 @@ def options(pack, kind, block, can_craft):
             yield {**base, POWDER: max(1, 13 - eyes - 2 * extra), ROD: extra + build}
 
 
+def available_pack(client):
+    from .station_jobs import _inventory, require
+
+    slots = _inventory(client)
+    require(not any(s["count"] for s in slots[:5]), "occupied_crafting_grid")
+    return slots[9:45]
+
+
 def requirements(client, state, pack, kind, block, found, anchor):
+    if sum(s["count"] == 0 for s in pack) < 2 or any(row["block"] == block for row in found["found"]):
+        return None
     if not station_supplies.plan(client, state, pack, kind):
         return None
     for needs in options(pack, kind, block, bool(tables(found, anchor))):
@@ -78,9 +88,7 @@ def requirements(client, state, pack, kind, block, found, anchor):
 
 
 def offer(client, state, anchor, kind, block, found, gate):
-    from .station_jobs import _inventory
-
-    pack = _inventory(client)[9:45]
+    pack = available_pack(client)
     if not requirements(client, state, pack, kind, block, found, anchor):
         gate["reason"] = "station_material_reserve"
         return None
@@ -125,7 +133,7 @@ def craft(client, anchor, table, block, kind, needs):
         jobs.require(acquired, "controls_busy")
         jobs.safe(client, anchor)
         absent(client, anchor, block)
-        before = jobs._inventory(client)[9:45]
+        before = available_pack(client)
         jobs.require(not jobs.count(before, block) and all(jobs.count(before, k) >= v for k, v in needs.items()),
                      "insufficient_reserve")
         jobs.require(jobs._stand_block(client, *table) == TABLE and open_container(
@@ -166,7 +174,7 @@ def provide(client, state, job, anchor, kind):
         jobs.require(_data(client.transport.dispatch("get_state", {}))["experience_level"] >= 31,
                      "xp_reserve")
     found = absent(client, anchor, block)
-    pack = jobs._inventory(client)[9:45]
+    pack = available_pack(client)
     needs = requirements(client, state, pack, kind, block, found, anchor)
     jobs.require(needs, "station_material_reserve")
     pos = site(client, anchor)
@@ -179,7 +187,7 @@ def provide(client, state, job, anchor, kind):
         jobs.require(acquired, "controls_busy")
         absent(client, anchor, block)
         jobs.safe(client, anchor)
-        n = jobs.count(jobs._inventory(client)[9:45], block)
+        n = jobs.count(available_pack(client), block)
         jobs.require(n and clear(client, pos) and select_item(client, block, allow_swap=True),
                      "station_site_or_item_changed")
         place_on_face(client, pos, block, "up")

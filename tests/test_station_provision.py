@@ -109,3 +109,9 @@ def test_pack_station_rechecks_absence_and_placement(monkeypatch):
     monkeypatch.setattr(build, "place_on_face", lambda *_: True)
     assert "placement_unverified" in jobs.run(client, state, job)[1]
     assert not client.actions
+
+
+def test_missing_or_wrong_center_cannot_prove_station_absent():
+    scan = dict(dimension=MC + "overworld", complete=True, found=[])
+    assert not build.complete(scan, HOME)
+    assert not build.complete(dict(scan, center={"x": 0, "y": 0, "z": 0}), HOME)
