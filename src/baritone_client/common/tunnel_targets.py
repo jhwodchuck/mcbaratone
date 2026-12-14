@@ -60,6 +60,8 @@ def local_goals(miner, view, here):
     # Incidental ore may be collected in reach, never steer a gold trip.
     seeking = miner.targets if miner.metal == "gold" else miner.ores
     for ore in view.ores(seeking) - miner.skip:
+        if miner.metal == "gold" and ore[1] < miner.min_y:
+            continue
         if miner.metal == "gold" and max(abs(a - b) for a, b in zip(here, ore)) >= view.radius:
             continue  # Unknown neighbours at the scan edge. Recheck next batch.
         if ore in protected_floors:
@@ -70,5 +72,6 @@ def local_goals(miner, view, here):
             miner.skip.add(ore)
     if miner.metal == "gold":
         protected_floors |= miner.skip & view.ores(miner.targets)
-    goals = {cell for ore in ores for cell in approach_cells(ore)}
+    goals = {cell for ore in ores for cell in approach_cells(ore)
+             if miner.metal != "gold" or cell[1] >= miner.min_y}
     return ores, goals, protected_floors

@@ -732,7 +732,7 @@ class TunnelMiner:
             ores, goals, protected_floors = local_goals(self, view, here)
             path = plan(
                 view, here, goals, self.own, self.surface_y,
-                protected_floors=protected_floors,
+                protected_floors=protected_floors, min_y=self.min_y if self.metal == "gold" else None,
             ) if goals else None
             if goals and not path:
                 # Unreachable from here: forget ores we could have planned to.

@@ -1196,3 +1196,16 @@ def test_gold_avoids_bypassed_tunnel_floor(world):
     assert (2, 66, 0) not in miner.own
     assert miner.mine(1, lambda: 0) == "no reachable gold"
     assert not world.dug
+
+
+def test_gold_local_search_respects_minimum_on_every_step(world):
+    world.pick_id = "minecraft:iron_pickaxe"
+    world.blocks[(4, 65, 0)] = GOLD
+    miner = make_miner(world, gold_trip=True)
+    miner.min_y = 66
+    assert miner.mine(1, lambda: miner.stats.extra_ores) == "no reachable gold"
+    assert not world.dug
+    world.blocks[(4, 66, 1)] = GOLD
+    assert miner.mine(1, lambda: miner.stats.extra_ores) == "quota"
+    assert min(y for _, y, _ in miner.trail) >= miner.min_y
+    assert world.blocks[(4, 65, 0)] == GOLD

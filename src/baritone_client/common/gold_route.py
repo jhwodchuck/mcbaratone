@@ -58,7 +58,7 @@ def gold_path(view: View, here: Cell, targets, own, surface_y, protected_floors,
                     goals.add(cell)
     if not goals:
         return None
-    path = plan(view, here, goals, own, surface_y, protected_floors=protected_floors)
+    path = plan(view, here, goals, own, surface_y, protected_floors=protected_floors, min_y=min_y)
     # The caller executes at most five moves before refreshing the view.
     # Do not follow a cheap old passage back and forth on successive scans.
     batch = (path or [])[:5]

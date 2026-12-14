@@ -241,6 +241,7 @@ def plan(
     surface_y: int,
     *,
     max_cost: float = 250.0,
+    min_y: Optional[int] = None,
     protected_floors: Iterable[Cell] = (),
 ) -> Optional[List[Move]]:
     """Cheapest safe path from ``start`` to any goal cell, or ``None``.
@@ -272,6 +273,8 @@ def plan(
         for dx, dz in DIRS:
             for dy in (0, -1, 1):
                 nxt = (cell[0] + dx, cell[1] + dy, cell[2] + dz)
+                if min_y is not None and nxt[1] < min_y:
+                    continue
                 move = evaluate_move(view, cell, nxt, own, surface_y)
                 if move is None:
                     continue
