@@ -368,6 +368,23 @@ def test_no_site_backs_off_a_day(monkeypatch):
     ok, detail, _b, _a = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
     assert not ok and detail == "no level 7x7 site within 24 m of home"
     assert state.custom_data[animal_pen.KEY]["next_check"] == 1000.0 + animal_pen.NO_SITE_RETRY_SECONDS
+    assert not animal_pen.pen_due(state, now=2000.0)
+
+
+def test_a_no_site_back_off_from_an_older_search_is_retried():
+    """Live A1 2026-12-13: the first search looked from the wrong spot and backed off a day."""
+    state = _state(**{animal_pen.KEY: {"next_check": 1000.0 + animal_pen.NO_SITE_RETRY_SECONDS}})
+    assert animal_pen.pen_due(state, now=2000.0)
+    assert animal_pen.select_pen_opportunity(state, _signals(), True) is not None
+
+
+def test_the_site_is_searched_for_from_the_home_anchor(monkeypatch):
+    """The view is a cube round the player; a site must lie within reach of the anchor."""
+    yard = Yard(monkeypatch)
+    looked_from = []
+    monkeypatch.setattr(animal_pen, "_choose_site", lambda *_a: looked_from.append(yard.stood))
+    animal_pen.run_animal_pen(yard.client, _state(), now=1000.0)
+    assert looked_from == [ANCHOR]
 
 
 def test_a_finished_pen_is_rechecked_later(monkeypatch):
@@ -399,7 +416,8 @@ def test_the_pen_is_offered_at_home_in_calm_weather():
     (_signals(nearby_hostiles=1), True, {}),
     (_signals(health=8.0), True, {}),
     (_signals(), False, {}),
-    (_signals(), True, {animal_pen.KEY: {"next_check": time.time() + 600}}),
+    (_signals(), True, {animal_pen.KEY: {"next_check": time.time() + 600, "site_rule": animal_pen.SITE_RULE}}),
+    (_signals(), True, {animal_pen.KEY: {"next_check": time.time() + 600, "origin": [90, 64, 99]}}),
 ])
 def test_the_pen_waits(signals, ready, custom):
     assert animal_pen.select_pen_opportunity(_state(**custom), signals, ready) is None
