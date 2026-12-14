@@ -222,8 +222,14 @@ def test_planner_establishes_warehouse_intake_before_migration(tmp_path):
     assert job.capacity_only
 
 
+@pytest.fixture
+def joined_pair(monkeypatch):
+    monkeypatch.setattr(organizer, "chest_partner", lambda _, p: (p[0] + 1, p[1], p[2]))
+    monkeypatch.setattr(organizer, "observed_dimension", lambda _: "minecraft:overworld")
+
+
 def test_category_storage_uses_and_verifies_deterministic_warehouse_slot(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, joined_pair
 ):
     catalog = StorageCatalog(Path(tmp_path) / "catalog.sqlite3", "world-a")
     placed = []
@@ -510,7 +516,7 @@ def test_existing_chest_at_planned_slot_is_blocked_not_adopted(
 
 
 def test_partial_warehouse_placement_resumes_only_from_confirmed_evidence(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, joined_pair
 ):
     catalog = StorageCatalog(Path(tmp_path) / "catalog.sqlite3", "world-a")
     present = set()
@@ -746,7 +752,7 @@ def test_an_unreadable_position_never_marks_a_slot_blocked(monkeypatch):
     ) is False
 
 
-def test_blocked_intake_then_food_recover_without_reusing_old_sites(tmp_path, monkeypatch):
+def test_blocked_intake_then_food_recover_without_reusing_old_sites(tmp_path, monkeypatch, joined_pair):
     catalog = StorageCatalog(tmp_path / "catalog.db", "world")
     dimension = "minecraft:overworld"
     catalog.observe_inventory(

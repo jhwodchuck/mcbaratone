@@ -17,6 +17,8 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Mapping
 
+from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
 #: (polished block, the raw stone it is crafted from), in using order.
 RECIPES = (
     ("minecraft:polished_deepslate", "minecraft:cobbled_deepslate"),
@@ -43,8 +45,47 @@ def refined_counts(counts: Mapping[str, Any]) -> Dict[str, int]:
 
 
 def usable_stone(counts: Mapping[str, Any]) -> int:
-    """Polished stone plus raw stone that refines one for one."""
-    return sum(_carried(counts, item) for item in REFINED + RAW)
+    """Each recipe requires four blocks of the same raw material."""
+    return sum(refined_counts(counts).values()) + sum(
+        _carried(counts, raw) // PER_CRAFT * PER_CRAFT for raw in RAW
+    )
+
+
+def home_counts(state: Any) -> Dict[str, int]:
+    """Catalog hints only, limited to eligible home containers."""
+    from ..common.food_supply import _base_anchor
+    from ..common.storage_catalog import catalog_for
+    from ..common.warehouse_planner import _player_sites
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    anchor = _base_anchor(state)
+    if anchor is None or not getattr(state, "checkpoint_dir", None):
+        return {}
+    counts = {}
+    try:
+        catalog = catalog_for(None, state)
+        protected = _player_sites(catalog.list_containers())
+        for item in REFINED + RAW:
+            for row in catalog.find_item(item):
+                pos = (row["x"], row["y"], row["z"])
+                if (row["dimension"] == "minecraft:overworld"
+                        and (row["dimension"], pos) not in protected
+                        and abs(pos[1] - anchor[1]) <= HOME_VERTICAL
+                        and math.hypot(pos[0] - anchor[0], pos[2] - anchor[2]) <= HOME_RADIUS):
+                    counts[item] = counts.get(item, 0) + _carried(row, "count")
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return {}
+    return counts
+
+
+def material_available(state: Any, counts: Mapping[str, Any]) -> bool:
+    """Only matching pack and home remainders can complete a batch."""
+    if usable_stone(counts):
+        return True
+    home = home_counts(state)
+    return usable_stone({item: _carried(counts, item) + n for item, n in home.items()}) > 0
 
 
 def _inventory(client: Any) -> Dict[str, int]:
@@ -52,6 +93,8 @@ def _inventory(client: Any) -> Dict[str, int]:
 
     try:
         counts = get_inventory(client)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         return {}
     return counts if isinstance(counts, dict) else {}
@@ -78,11 +121,15 @@ def refine(client: Any, wanted: int) -> int:
             else:
                 print("REFINED STONE: no crafting table to refine stone at")
                 break
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             print(f"REFINED STONE: crafting {polished} failed ({exc})")
         finally:
             try:  # a screen left open swallows the next use_item click
                 client.transport.dispatch("close_screen", {})
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
             except Exception:
                 pass
         after = sum(refined_counts(_inventory(client)).values())
@@ -98,28 +145,41 @@ def fetch_refined(client: Any, state: Any, wanted: int) -> int:
     from ..common.home_respawn import withdraw_from_home_containers
     from .spent_gear import HOME_RADIUS, HOME_VERTICAL
 
-    def have() -> int:
-        return sum(refined_counts(_inventory(client)).values())
-
-    if have() >= wanted:
-        return have()
+    counts = _inventory(client)
+    if usable_stone(counts) >= wanted:
+        return refine(client, wanted)
     anchor = _base_anchor(state)
     if anchor is not None:
+        home = home_counts(state)
         for item in REFINED + RAW:
-            counts = _inventory(client)
-            short = wanted - sum(refined_counts(counts).values()) - sum(_carried(counts, r) for r in RAW)
+            short = wanted - usable_stone(counts)
             if short <= 0:
                 break
+            carried = _carried(counts, item)
+            available = carried + _carried(home, item)
             if item in RAW:
-                short = PER_CRAFT * math.ceil(short / PER_CRAFT)
+                # Only withdraw up to a complete batch, including any carried remainder.
+                available -= available % PER_CRAFT
+                target = carried - carried % PER_CRAFT + PER_CRAFT * math.ceil(short / PER_CRAFT)
+            else:
+                target = carried + short
+            target = min(target, available)
+            if target <= carried:
+                continue
             try:
                 withdraw_from_home_containers(
-                    client, state, item, _carried(counts, item) + short,
+                    client, state, item, target,
                     origin=anchor, radius=HOME_RADIUS, max_vertical=HOME_VERTICAL, recovery=True,
                 )
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
             except Exception as exc:
                 print(f"REFINED STONE: could not fetch {item} ({exc})")
+            if getattr(client, "_storage_survival_abort", False):
+                raise SurvivalRecoveryRequired("stone withdrawal interrupted by survival recovery")
+            counts = _inventory(client)
     return refine(client, wanted)
 
 
-__all__ = ["RAW", "RECIPES", "REFINED", "fetch_refined", "refine", "refined_counts", "usable_stone"]
+__all__ = ["RAW", "RECIPES", "REFINED", "fetch_refined", "home_counts", "material_available",
+           "refine", "refined_counts", "usable_stone"]

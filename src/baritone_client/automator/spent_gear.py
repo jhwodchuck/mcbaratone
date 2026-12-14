@@ -1,4 +1,4 @@
-"""Bank retired tools by wear and store spare iron armour under pack pressure.
+"""Bank retired tools by wear and store spare tools and iron armour under pack pressure.
 
 Spent tools ride along forever. ``equip_best_pickaxe`` takes the most durable
 pickaxe and the tunnel miner refuses one at or under
@@ -116,13 +116,49 @@ def _surplus_armor(entries):
     return surplus
 
 
+_STONE_PICK = "minecraft:stone_pickaxe"
+
+
+def _spare_picks(entries):
+    """Return depositable slots in this view only, leaving the best stone backup.
+
+    Inventory and container screens number the hotbar differently. Never carry
+    a slot number between views or use wear alone to identify an identical twin.
+    """
+    from ..common.tunnel_miner import PICKAXE_RETURN_RESERVE
+    from .iron_stockpile import ROOM_WANTED
+
+    if sum(e["count"] > 0 for e in entries) <= 36 - ROOM_WANTED:
+        return set()
+
+    def usable(e, item, maximum):
+        damage = e.get("damage")
+        return (e["id"] == item and e["count"] == 1 and type(damage) is int
+                and e.get("max_damage") == maximum and 0 <= damage < maximum - PICKAXE_RETURN_RESERVE)
+
+    if not any(usable(e, "minecraft:iron_pickaxe", 250) for e in entries):
+        return set()
+    picks = sorted((e["damage"], e["slot"]) for e in entries
+                   if usable(e, _STONE_PICK, 131) and e.get("plain_for_repair") is True)
+    return {slot for _, slot in picks[1:]}
+
+
+def _retired_pick(source, player):
+    # Older bridges omit the plain flag. Keep their existing wear-only rule
+    # for retired picks, but never apply that fallback to usable spares.
+    return (source.get("plain_for_repair", True) is True
+            and (_STONE_PICK, source["damage"]) in spent_gear(player))
+
+
 def _still_surplus(source, player):
+    if source["id"] == _STONE_PICK:
+        return source["slot"] in _spare_picks(player)
     return (source["id"], source["damage"]) in _surplus_armor(player)
 
 
 def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     """``(worn, spent)`` from one fresh inventory read; nothing is spent when unread."""
-    from ..inventory_evidence import unwrap_inventory, valid_inventory
+    from ..inventory_evidence import _carried_slots, unwrap_inventory, valid_inventory
 
     raw = client.transport.dispatch("get_inventory", {})
     data = unwrap_inventory(raw)
@@ -131,7 +167,9 @@ def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     carried = [e for e in data["inventory"] if isinstance(e, dict)
                and type(e.get("slot")) is int and 0 <= e["slot"] < 36]
     worn = data.get("armor") if isinstance(data.get("armor"), list) else []
-    return worn, spent_gear(carried, worn) | _surplus_armor(carried)
+    spare = _spare_picks(_carried_slots(raw) or []) if data.get("snapshot_valid") is True else set()
+    picks = {(_STONE_PICK, e["damage"]) for e in carried if e["slot"] in spare}
+    return worn, spent_gear(carried, worn) | _surplus_armor(carried) | picks
 
 
 def _home_rows(catalog, anchor):
@@ -328,17 +366,26 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         # A chest screen shows no armour slots, so the worn set comes from the
         # inventory read; opening a chest does not change what is worn.
         retired = spent_gear(player, worn)
-        wanted = (retired | _surplus_armor(player)) & spent
+        spare = _spare_picks(player)
+        picks = {(_STONE_PICK, s["damage"]) for s in player if s["slot"] in spare}
+        wanted = (retired | _surplus_armor(player) | picks) & spent
         expected = Counter()
-        for stack in player:
+        # Bank retired equipment first, then the most worn usable spares.
+        for stack in sorted(player, key=lambda s: (1, -s["damage"]) if s["slot"] in spare else (0, 0)):
             count = stack.get("count")
             if (count != 1 or type(stack.get("damage")) is not int
                     or (stack["id"], stack["damage"]) not in wanted):
                 continue
+            if stack["id"] == _STONE_PICK and stack.get("plain_for_repair", True) is not True:
+                continue
+            if (stack["id"], stack["damage"]) in picks and stack["slot"] not in spare:
+                continue  # protected backup or custom twin with identical wear
+            guard = _still_surplus
+            if (stack["id"], stack["damage"]) in retired:
+                guard = _retired_pick if stack["id"] == _STONE_PICK else None
             if verified_quick_move(client, slot=stack["slot"], item_id=stack["id"], before_count=count,
                                    sync_id=sync_id, expected_damage=stack["damage"],
-                                   source_guard=None if (stack["id"], stack["damage"]) in retired
-                                   else _still_surplus) != count:
+                                   source_guard=guard) != count:
                 break
             moved += 1
             expected[stack["id"], stack["damage"]] += 1

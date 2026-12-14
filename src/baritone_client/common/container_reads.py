@@ -342,7 +342,7 @@ def open_verified_container(
 ) -> Optional[dict]:
     """Approach and open a container, returning only a verified screen."""
     from . import harness_ops
-    from .chest_pairs import complete_screen
+    from .chest_pairs import chest_partner, complete_screen
     from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..observability import emit_diagnostic
 
@@ -354,17 +354,30 @@ def open_verified_container(
                    duration_ms=round((time.monotonic() - started) * 1000))
 
     def verify(screen):
-        data = complete_screen(screen)
+        data = complete_screen(screen, 54 if alternate else None)
+        if alternate and chest_partner(client, original) != target:
+            raise ValueError("double chest changed during access")
         sync_id = data.get("sync_id", screen.get("sync_id"))
         if type(sync_id) is not int or sync_id <= 0:
             raise ValueError("missing or invalid container sync ID")
 
-    cx, cy, cz = (int(axis) for axis in position)
-    if not approach_container(client, (cx, cy, cz), allow_recovery_access=allow_recovery_access):
+    original = tuple(int(axis) for axis in position)
+    target = original
+    # Select before walking. A refused route or uncertain click must never
+    # trigger a second attempt, even if another half is within reach.
+    partner = None if allow_recovery_access else chest_partner(client, original)
+    if (partner
+            and not next(_stand_candidates(client, original), None)
+            and next(_stand_candidates(client, partner), None)):
+        target = partner
+    alternate = target != original
+    cx, cy, cz = target
+    if not approach_container(client, target, allow_recovery_access=allow_recovery_access):
         report("approach_refused")
         return None
     # A pre-travel sighting does not establish what is there after arrival.
-    if not is_storage_container(_stand_block(client, cx, cy, cz)):
+    if (not is_storage_container(_stand_block(client, cx, cy, cz))
+            or (alternate and chest_partner(client, original) != target)):
         report("target_unverified")
         return None
 
@@ -378,7 +391,7 @@ def open_verified_container(
                 return None
             screen = client.transport.dispatch("get_screen", {})
             verify(screen)
-            report("screen_verified")
+            report("partner_verified" if alternate else "screen_verified")
             return screen
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
@@ -403,7 +416,7 @@ def open_verified_container(
             except ValueError:
                 time.sleep(0.1)
                 continue
-            report("screen_verified")
+            report("partner_verified" if alternate else "screen_verified")
             return screen
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise

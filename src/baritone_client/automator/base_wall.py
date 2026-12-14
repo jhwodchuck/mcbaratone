@@ -24,8 +24,9 @@ import time
 from types import SimpleNamespace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from .base_lighting import _AIRLIKE, base_points, lighting_zone
-from .refined_stone import REFINED, fetch_refined, refined_counts
+from .refined_stone import REFINED, fetch_refined, material_available, refined_counts
 
 KEY = "base_wall"
 HEIGHT = 2
@@ -216,8 +217,17 @@ def wall_due(state: Any, signals: Any, *, now: Optional[float] = None) -> bool:
         next_check = 0.0
     clock = getattr(signals, "world_time", None)
     daylight = type(clock) is int and clock >= 0 and clock % 24000 < DAY_END
-    return (daylight and (time.time() if now is None else float(now)) >= next_check
-            and wall_bounds(state) is not None)
+    if not daylight or (time.time() if now is None else float(now)) < next_check or wall_bounds(state) is None:
+        return False
+    # A completed ring still needs a survey. A new or unfinished build should
+    # yield the scheduler to mining when storage contains only mixed scraps.
+    counts = getattr(signals, "inventory", None)
+    return (counts is None or _survey_only(record) or material_available(state, counts))
+
+
+def _survey_only(record):
+    return isinstance(record, Mapping) and (record.get("finished") or (
+        record.get("last_lap_open") == 0 and not record.get("lap_open")))
 
 
 def _count(client: Any, item: str) -> int:
@@ -225,6 +235,8 @@ def _count(client: Any, item: str) -> int:
 
     try:
         return max(0, int(count_item(client, item) or 0))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         return 0
 
@@ -236,6 +248,8 @@ def _material(client: Any, state: Any, wanted: int) -> Optional[str]:
     try:
         fetch_refined(client, state, wanted)
         carried = refined_counts(get_inventory(client))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"BASE WALL: could not prepare polished stone ({exc})")
         return None
@@ -259,13 +273,19 @@ def _door_item(client: Any, state: Any) -> Optional[str]:
                 client, state, DOORS[0], 2, origin=anchor, radius=HOME_RADIUS,
                 max_vertical=HOME_VERTICAL, recovery=True,
             )
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             print(f"BASE WALL: could not fetch a door ({exc})")
+        if getattr(client, "_storage_survival_abort", False):
+            raise SurvivalRecoveryRequired("wall door withdrawal interrupted by survival recovery")
         if _count(client, DOORS[0]) > 0:
             return DOORS[0]
     try:
         if _count(client, "minecraft:oak_planks") >= 6 and craft(client, DOORS[0], 1):
             return DOORS[0] if _count(client, DOORS[0]) > 0 else None
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"BASE WALL: could not craft a door ({exc})")
     return None
@@ -325,6 +345,8 @@ def _hang_gate(client: Any, state: Any, column: Column, bounds: Sequence[int]) -
             return "open"
         try:
             placed = _place_north_wall_door(client, x, y + 1, z, door)
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             print(f"BASE WALL: gate door at {(x, y + 1, z)} failed ({exc})")
             placed = False
@@ -348,6 +370,13 @@ def build_wall(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
     if bounds is None:
         record.update(next_check=current + RECHECK_DONE, finished=False)
         return 0, 0, "base wall: no ring that leaves every base feature inside"
+    from .refined_stone import _inventory
+
+    if not _survey_only(record) and not material_available(state, _inventory(client)):
+        record.update(next_check=current + RECHECK_PENDING, finished=False)
+        detail = "base wall needs polished stone or four matching raw blocks"
+        emit_diagnostic("base_wall_pass", scanned=0, placed=0, finished=False, reason="insufficient_stone")
+        return 0, int(record.get("lap_open") or 0), detail
     y_hint = bounds[4]
     ring = ring_columns(bounds)
     gates = gate_columns(state, bounds)
@@ -394,8 +423,12 @@ def build_wall(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
         _avoid_breaking_the_wall(client)
         material = _material(client, state, min(BATCH, len(needed)))
         for cell in needed[:BATCH]:
-            if material is None or _count(client, material) < 1:
-                material = _material(client, state, 1)
+            if material is None:
+                break
+            if _count(client, material) < 1:
+                # One fetch per pass. Reopening stale catalog entries cannot
+                # make a second batch, but another carried type may be ready.
+                material = next(iter(refined_counts(_inventory(client))), None)
                 if material is None:
                     break
             if not _safe_to_place(client):
@@ -405,6 +438,8 @@ def build_wall(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple
                         and _block(client, *cell) == material):
                     placed += 1
                     pending.discard(cell)
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
             except Exception as exc:
                 print(f"BASE WALL: block at {cell} failed ({exc})")
     for x, _, z in sorted(pending):

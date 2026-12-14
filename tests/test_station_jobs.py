@@ -222,7 +222,7 @@ def test_interrupted_brew_never_replays_or_takes_an_unknown_result(monkeypatch):
 def test_no_station_records_reason_and_never_opens(monkeypatch):
     client = Menu("enchanting")
     monkeypatch.setattr(client, "dispatch", lambda *_: dict(
-        found=[], complete=True, dimension=MC + "overworld"))
+        found=[], center=dict(zip("xyz", HOME)), complete=True, dimension=MC + "overworld"))
     _, job, gates = choose(client)
     assert job is None
     assert gates["enchanting"]["reason"] == "no_home_station"

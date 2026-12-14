@@ -298,6 +298,33 @@ def test_full_existing_overflow_adds_only_one_verified_capacity_batch(home, monk
     assert home[3][old] == "minecraft:chest"
 
 
+@pytest.mark.parametrize("case", ["verified", "unverified", "refused", "unsafe", "enough"])
+def test_new_chest_banks_gear_only_when_still_needed_and_safe(home, monkeypatch, case):
+    observed = home[6]
+    observed.free = 4
+
+    def deposit(_client, chest, **kwargs):
+        assert chest == (5, 71, 1) and home[3][chest] == "minecraft:chest"
+        if case == "enough":
+            observed.free = 10
+        if case == "unsafe":
+            observed.safe = False
+        return -1 if case == "refused" else 0
+
+    def bank_gear(_client, chest, *, state):
+        assert list(chest) == state.custom_data["mining_storage"]["chest"]
+        observed.spent.append(chest)
+        if case == "verified":
+            observed.free += 6
+        return 6  # A reported transfer alone cannot qualify the pack.
+
+    monkeypatch.setattr("baritone_client.common.inventory.deposit_excess_to_chest", deposit)
+    monkeypatch.setattr("baritone_client.automator.spent_gear.bank_spent_gear", bank_gear)
+    assert bank(home) is (case in {"verified", "enough"})
+    assert observed.spent == ([(5, 71, 1)] if case in {"verified", "unverified"} else [])
+    assert sum(action[0] == "place" for action in home[5]) == 1
+
+
 def test_rejected_overflow_never_justifies_capacity_growth(home, monkeypatch):
     home[1].custom_data["mining_storage"] = {"chest": [5, 71, 1]}
     home[3][(5, 71, 1)] = "minecraft:chest"

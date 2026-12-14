@@ -209,7 +209,15 @@ def _bank(client, state, x, y, z, required, items, retains):
             writer(get_inventory(client))
     if not _at_home(client, anchor):
         return False
-    deposit_excess_to_chest(client, chest, deposit_items=items, retain_counts=retains, state=state)
+    deposited = deposit_excess_to_chest(client, chest, deposit_items=items, retain_counts=retains, state=state)
+    if deposited < 0:
+        return False  # Do not reopen a refused chest for a second action.
+    if free_slots(client) < required and _at_home(client, anchor):
+        # The ordinary deposit deliberately excludes tools. Offer this newly
+        # verified capacity to the same wear-aware path as existing chests.
+        from .spent_gear import bank_spent_gear
+
+        bank_spent_gear(client, chest, state=state)
     return free_slots(client) >= required
 
 

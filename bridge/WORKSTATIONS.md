@@ -124,13 +124,22 @@ uses the policy below for enchanting and brewing.
 ## Autonomous home visits
 
 [station_jobs.py](../src/baritone_client/automator/station_jobs.py) competes
-with other local work after bootstrap. It looks within 16 blocks of the bot,
-inside the home area, during safe Overworld daylight. It needs a clear
+with other local work after bootstrap. It scans within 32 blocks of the
+home anchor during safe Overworld daylight. It needs a clear
 inventory menu and two empty pack slots. It checks the actual block, uses
 the supervised approach, requires the bridge capabilities and takes the
-shared input lock. It only loads an empty station. No station or ingredients
-means other work proceeds. This job uses carried supplies and existing
-stations. It does not build a stand, fetch ingredients or drink potions.
+shared input lock. It only loads an empty station. If supplies are missing, it checks eligible home storage. Each acquisition
+plan has a four-visit limit and reserves ten free mining slots when fetching.
+A catalog entry for a potion cannot establish its contents. The open chest
+must show a suitable base bottle before transfer.
+
+After a complete scan confirms a missing station, a separate lower-priority
+job (155) can retrieve one or craft it at an existing crafting table and
+place it on clear ground. This requires a useful recipe or item to enchant.
+Crafting a table leaves three diamonds and ten obsidian. A stand protects
+the twelve-eye reserve. Placement requires utility block support, a verified
+block and inventory change. If raw materials are unavailable, other work
+continues. These jobs do not drink potions or command expeditions.
 
 * Brewing scores 173. Maintain one carried fire resistance potion first,
   then one healing potion. Long or strong variants satisfy the target.

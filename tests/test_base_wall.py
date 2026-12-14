@@ -99,6 +99,7 @@ def world(monkeypatch):
     monkeypatch.setattr("baritone_client.common.inventory.count_item",
                         lambda _c, item: w.carried.get(item, 0))
     monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers", withdraw)
+    monkeypatch.setattr("baritone_client.automator.refined_stone.home_counts", lambda _s: dict(w.home))
     monkeypatch.setattr("baritone_client.common.inventory.craft", lambda *_a, **_k: False)
     monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda _c: dict(w.carried))
     monkeypatch.setattr("baritone_client.common.harness_ops.ensure_crafting_table_open", lambda *_a, **_k: True)
@@ -284,9 +285,34 @@ def test_banked_polished_stone_is_used_before_refining_more(world):
 def test_without_stone_to_refine_nothing_is_placed(world):
     world.carried = {"minecraft:oak_door": 2, COBBLE: 500}
 
-    placed, still_open, _detail = base_wall.build_wall(world, _state(), now=1000.0)
+    placed, _, detail = base_wall.build_wall(world, _state(), now=1000.0)
 
-    assert placed == 0 and still_open > 0 and not world.placed
+    assert placed == 0 and "four matching" in detail and not world.placed
+
+
+def test_wall_skips_mixed_scraps_until_matching_stock_arrives(world):
+    state = _state(base_wall={"cursor": 4, "lap_open": 9})
+    world.home = {"minecraft:andesite": 3, "minecraft:diorite": 1}
+    world.carried = {}
+    signals = _upkeep_signals(inventory=world.carried)
+    assert house_upkeep.select_wall_opportunity(state, signals, True) is None
+    assert base_wall.build_wall(world, state, now=1000)[:2] == (0, 9)
+    assert state.custom_data["base_wall"]["cursor"] == 4
+    assert not world.withdrawn and not world.chat
+    world.carried["minecraft:andesite"] = 1
+    assert house_upkeep.select_wall_opportunity(state, signals, True)
+    assert base_wall.build_wall(world, state, now=1500)[0] == 4
+    assert world.withdrawn == ["minecraft:andesite"]
+
+
+def test_wall_does_not_reopen_stale_stone_hints(world, monkeypatch):
+    world.carried = {}
+    calls = []
+    monkeypatch.setattr("baritone_client.automator.refined_stone.home_counts", lambda _: {DEEPSLATE: 8})
+    monkeypatch.setattr("baritone_client.common.home_respawn.withdraw_from_home_containers",
+                        lambda _, state, item, count, **kw: calls.append((item, count)))
+    assert base_wall.build_wall(world, _state(), now=1000)[0] == 0
+    assert calls == [(DEEPSLATE, 8)] and not world.placed
 
 
 def test_baritone_is_told_to_route_through_the_doors(world):

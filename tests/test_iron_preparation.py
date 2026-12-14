@@ -404,3 +404,30 @@ def test_merge_after_partial_deposit_precedes_purge(setup, monkeypatch, verified
     assert bool(setup.purges) != verified
     if verified:
         assert not setup.drops and not setup.thrown
+
+
+@pytest.mark.parametrize("iron,allow", [(23, False), (24, True)])
+def test_trip_banks_leftovers_without_trading_away_metal_reserve(setup, monkeypatch, iron, allow):
+    monkeypatch.setattr("baritone_client.common.inventory.get_inventory",
+                        lambda _: {"minecraft:iron_ingot": iron, "minecraft:copper_ingot": 32})
+    monkeypatch.setattr(prep, "deposit_allowed", lambda *_: True)
+    setup.tool = True
+    prep.prepare_iron_inventory(object(), object())
+    items = setup.deposits[0]["deposit_items"]
+    assert "minecraft:oak_fence" in items
+    assert ("minecraft:copper_ingot" in items) == allow
+    assert "minecraft:iron_ingot" not in items
+
+
+def test_mining_capacity_records_slots_not_stack_sizes(monkeypatch):
+    slots = [dict(slot=i, id="minecraft:air", count=0) for i in range(36)]
+    for i in range(2):
+        slots[i].update(id="minecraft:coal", count=32)
+    client = SimpleNamespace(transport=SimpleNamespace(
+        dispatch=lambda *_: dict(snapshot_valid=True, inventory=slots)))
+    rows = []
+    monkeypatch.setattr("baritone_client.observability.emit_diagnostic",
+                        lambda event, **data: rows.append((event, data)))
+    prep._report_capacity(client, 10)
+    assert rows == [("mining_capacity", dict(free_after=34, required=10,
+                                            spare_picks=0, items={"minecraft:coal": 2}))]

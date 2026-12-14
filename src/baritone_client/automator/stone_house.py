@@ -138,8 +138,12 @@ def plank_blocks(client: Any, origin) -> List[Tuple[int, int, int]]:
 
 def fetch_stone(client: Any, state: Any, wanted: int) -> None:
     """Carry ``wanted`` polished stone, refining raw stone from home storage."""
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
     try:
         fetch_refined(client, state, wanted)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"STONE HOUSE: could not prepare polished stone ({exc})")
 
