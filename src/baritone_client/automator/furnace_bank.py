@@ -1,0 +1,268 @@
+"""A row of furnaces at home that smelt while the bot does other work.
+
+Smelting used to mean standing at the house furnace for ten seconds an item:
+five minutes after every iron trip. The bank is the first ``Blueprint``: a
+cobblestone floor with ``FURNACES`` furnaces along its back row, all within
+reach of one stand on the front row::
+
+    z+2   . F F F F .        F furnace, on the floor
+    z+1   . . . . . .        S where the bot stands to tend all four
+    z+0   . . S . . .
+          ^ approach from the north, two columns out
+
+Tending is one short visit (``furnace_tending.tend_furnace`` per furnace):
+take out what is done, load a carried stack of raw iron, raw gold or raw
+food, top the coal up to what that stack needs, and leave. The next visit
+is booked for when the slowest furnace finishes; carrying a batch to smelt
+brings it forward.
+"""
+
+from __future__ import annotations
+
+import time
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from . import blueprint
+from .blueprint import Blueprint
+
+KEY = "furnace_bank"
+FURNACE = "minecraft:furnace"
+COBBLESTONE = "minecraft:cobblestone"
+FURNACES = 4
+COBBLE_PER_FURNACE = 8
+#: (raw, product) in loading order: iron for armour and tools first.
+SMELTS: Tuple[Tuple[str, str], ...] = (
+    ("minecraft:raw_iron", "minecraft:iron_ingot"),
+    ("minecraft:raw_gold", "minecraft:gold_ingot"),
+    ("minecraft:beef", "minecraft:cooked_beef"),
+    ("minecraft:porkchop", "minecraft:cooked_porkchop"),
+    ("minecraft:mutton", "minecraft:cooked_mutton"),
+    ("minecraft:chicken", "minecraft:cooked_chicken"),
+    ("minecraft:potato", "minecraft:baked_potato"),
+)
+FUELS = ("minecraft:coal", "minecraft:charcoal")
+#: Carrying this many raw items is worth a visit before the booked one.
+MIN_LOAD = 8
+#: Raw stock and fuel fetched from home storage on one visit.
+FETCH_RAW = 64
+FETCH_FUEL = 16
+SCORE = 120
+IDLE_TEND_SECONDS = 1800.0
+#: A visit that could load nothing waits this long before carried stock counts again.
+STALLED_SECONDS = 1800.0
+MIN_TEND_GAP = 60.0
+
+
+def _count(client: Any, item: str) -> int:
+    from ..common.inventory import count_item
+
+    try:
+        return max(0, int(count_item(client, item) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _withdraw(client: Any, state: Any, item: str, wanted: int) -> None:
+    from ..common.food_supply import _base_anchor
+    from ..common.home_respawn import withdraw_from_home_containers
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    anchor = _base_anchor(state)
+    if anchor is None or wanted <= 0:
+        return
+    try:
+        withdraw_from_home_containers(client, state, item, wanted, origin=anchor, radius=HOME_RADIUS,
+                                      max_vertical=HOME_VERTICAL, recovery=True)
+    except Exception as exc:
+        print(f"FURNACE BANK: could not fetch {item.split(':')[-1]} ({exc})")
+
+
+def _stored(state: Any, item: str) -> int:
+    """How many the storage catalog last saw, or 0 without one."""
+    from ..common.storage_catalog import catalog_for
+
+    if not getattr(state, "checkpoint_dir", None):
+        return 0
+    try:
+        return max(0, int(catalog_for(None, state).item_count(item)))
+    except Exception:
+        return 0
+
+
+def supply_furnaces(client: Any, state: Any, block: str, wanted: int) -> int:
+    """Carry ``wanted`` furnaces, crafting them from home cobblestone at the house table."""
+    from ..common.food_supply import _base_anchor
+    from ..common.navigation import goto
+    from ..common.resources import _craft_with_table
+
+    carried = _count(client, block)
+    if block != FURNACE or carried >= wanted:
+        return carried
+    short = wanted - carried
+    cobble = _count(client, COBBLESTONE)
+    if cobble < short * COBBLE_PER_FURNACE:
+        _withdraw(client, state, COBBLESTONE, short * COBBLE_PER_FURNACE)
+    anchor = _base_anchor(state)
+    if anchor is not None:
+        goto(client, *anchor, timeout=60, tolerance=2.0)  # the house crafting table is beside it
+    try:
+        _craft_with_table(client, FURNACE, wanted)
+    except Exception as exc:
+        print(f"FURNACE BANK: could not craft furnaces ({exc})")
+    return _count(client, FURNACE)
+
+
+BANK = blueprint.register(Blueprint(
+    key=KEY, name="furnace bank", width=6, depth=3, height=2, approach_dx=2,
+    blocks=tuple((dx, 1, 2, FURNACE) for dx in range(1, 1 + FURNACES)),
+    supply=supply_furnaces,
+))
+
+
+def furnaces(origin: Tuple[int, int, int]) -> List[Tuple[int, int, int]]:
+    return blueprint.cells_of(BANK, origin, FURNACE)
+
+
+def stand(origin: Tuple[int, int, int]) -> Tuple[int, int, int]:
+    return origin[0] + 2, origin[1] + 1, origin[2]
+
+
+def _record(state: Any) -> dict:
+    return blueprint.record_of(state, KEY)
+
+
+def built(state: Any) -> bool:
+    custom = getattr(state, "custom_data", None)
+    record = custom.get(KEY) if isinstance(custom, dict) else None
+    return isinstance(record, Mapping) and bool(record.get("finished")) and blueprint.origin_of(state, KEY) is not None
+
+
+def _fuel(client: Any, state: Any) -> Optional[str]:
+    for item in FUELS:
+        if _count(client, item):
+            return item
+    for item in FUELS:
+        if _stored(state, item):
+            _withdraw(client, state, item, FETCH_FUEL)
+            if _count(client, item):
+                return item
+    return None
+
+
+def _stock_up(client: Any, state: Any) -> None:
+    """Fetch raw stock home storage holds and the pack does not."""
+    for raw, _product in SMELTS[:2]:
+        if not _count(client, raw) and _stored(state, raw):
+            _withdraw(client, state, raw, FETCH_RAW)
+
+
+def _pick(client: Any, held: str) -> Optional[Tuple[str, str]]:
+    """What to load into a furnace: more of what it holds, else the first raw item carried."""
+    for raw, product in SMELTS:
+        if raw == held:
+            return (raw, product) if _count(client, raw) else None
+    if held:
+        return None  # another item is still smelting; leave it be
+    return next(((raw, product) for raw, product in SMELTS if _count(client, raw)), None)
+
+
+def tend_bank(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
+    """One visit to every furnace: collect, load, fuel. ``(progressed, detail, before, after)``."""
+    from ..common.furnace_tending import tend_furnace
+    from ..common.navigation import goto
+
+    current = time.time() if now is None else float(now)
+    origin = blueprint.origin_of(state, KEY)
+    if origin is None or not built(state):
+        return False, "no furnace bank yet", 0, 0
+    record = _record(state)
+    fuel = _fuel(client, state)
+    _stock_up(client, state)
+    goto(client, *stand(origin), timeout=60, tolerance=1.0)
+    slots = record.get("furnaces") if isinstance(record.get("furnaces"), dict) else {}
+    collected: Dict[str, int] = {}
+    loaded = 0
+    problems: List[str] = []
+    for position in furnaces(origin):
+        key = ",".join(map(str, position))
+        held = slots.get(key, {}).get("item", "") if isinstance(slots.get(key), Mapping) else ""
+        choice = _pick(client, held)
+        visit = tend_furnace(client, position, load=choice[0] if choice else None,
+                             output=choice[1] if choice else None, fuel=fuel)
+        if not visit.opened:
+            problems.append(visit.problem)
+            continue
+        for item, count in visit.collected.items():
+            collected[item] = collected.get(item, 0) + count
+        loaded += visit.loaded
+        slots[key] = {"item": visit.input_item, "count": visit.input_count,
+                      "ready_at": current + visit.seconds_left if visit.fuel_count or visit.input_count == 0
+                      else current + IDLE_TEND_SECONDS}
+        if visit.problem:
+            problems.append(visit.problem)
+    record["furnaces"] = slots
+    waiting = [float(s["ready_at"]) for s in slots.values() if isinstance(s, Mapping) and s.get("count")]
+    record["next_check"] = max(current + MIN_TEND_GAP, min(waiting)) if waiting else current + IDLE_TEND_SECONDS
+    record["last_tended"] = current
+    record["stalled_until"] = 0.0 if loaded else current + STALLED_SECONDS
+    if collected.get("minecraft:iron_ingot"):
+        from .iron_stockpile import _bank
+
+        _bank(client, state)
+    made = sum(collected.values())
+    gains = ", ".join(f"{count} {_short(item)}" for item, count in sorted(collected.items()))
+    parts = [f"collected {gains or 'nothing'}", f"loaded {loaded}", f"fuel {_short(fuel) if fuel else 'none'}"]
+    if problems:
+        parts.append("problems: " + "; ".join(sorted(set(problems))))
+    detail = "furnace bank: " + ", ".join(parts)
+    print(f"FURNACE BANK: {detail}")
+    return made + loaded > 0, detail, 0, made + loaded
+
+
+def _short(item: str) -> str:
+    return item.split(":")[-1]
+
+
+def carried_raw(client: Any) -> int:
+    return sum(_count(client, raw) for raw, _product in SMELTS)
+
+
+def load_later(client: Any, state: Any) -> Optional[int]:
+    """Leave carried raw stock in the bank: ingots it had finished, or None with no bank."""
+    if not built(state):
+        return None
+    before = _count(client, "minecraft:iron_ingot")
+    tend_bank(client, state)
+    return max(0, _count(client, "minecraft:iron_ingot") - before)
+
+
+def select_furnace_bank(state: Any, signals: Any, cooldown_ready: bool, *, now: Optional[float] = None):
+    """Build the bank once, then tend it when a batch is done or a batch is carried."""
+    from .house_upkeep import _house_origin
+    from .local_opportunity import LocalOpportunity, OpportunityKind
+
+    current = time.time() if now is None else float(now)
+    house = _house_origin(state)
+    if not cooldown_ready or house is None or not getattr(signals, "safe_for_local_work", False):
+        return None
+    if not built(state):
+        if not blueprint.due(state, KEY, now=current):
+            return None
+        return LocalOpportunity(OpportunityKind.FURNACE_BANK, SCORE, "build a furnace bank at home", location=house)
+    record = _record(state)
+    counter = getattr(signals, "count", None)
+    carried = sum(counter(raw) for raw, _product in SMELTS) if callable(counter) else 0
+    stalled = current < float(record.get("stalled_until", 0) or 0)
+    if blueprint.due(state, KEY, now=current) or (carried >= MIN_LOAD and not stalled):
+        return LocalOpportunity(OpportunityKind.FURNACE_BANK, SCORE, "tend the furnace bank", location=house)
+    return None
+
+
+def run_furnace_bank(client: Any, state: Any) -> Tuple[bool, str, int, int]:
+    if built(state):
+        return tend_bank(client, state)
+    return blueprint.run(client, state, BANK)
+
+
+__all__ = ["BANK", "FURNACES", "KEY", "SMELTS", "built", "carried_raw", "furnaces", "load_later",
+           "run_furnace_bank", "select_furnace_bank", "stand", "tend_bank"]
