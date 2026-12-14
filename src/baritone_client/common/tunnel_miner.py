@@ -15,7 +15,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from . import tunnel_work
-from .incidental_ores import needs_iron_tier, precious_ores
+from .tunnel_targets import gold_batch, local_goals, ranked_targets
+from .incidental_ores import needs_iron_tier
 from .piglin_ward import GOLD_ORES
 from .tunnel_planner import (
     FLUIDS, GRAVITY, HAZARDS, IRON_ORES, PLANTS, STONE, Cell, Move, View,
@@ -627,32 +628,21 @@ class TunnelMiner:
             return False
 
     # -- the mining loop ----------------------------------------------------
+    def protect_floors(self, spine: Sequence[Cell]) -> None:
+        """Protect bypassed stairs without treating their air as a shortcut."""
+        self._protected_floor_cells.update((x, y - 1, z) for x, y, z in spine)
+
     def pick_target(self, here: Cell) -> Optional[Cell]:
-        radius = 48
-        query: Dict[str, Any] = {"blocks": sorted(self.targets), "radius": radius, "limit": 400}
-        if self.metal == "gold":
-            # Include the permitted mining floor even from a high entrance.
-            query["center"] = {"x": here[0], "y": min(here[1], self.min_y + radius), "z": here[2]}
-        found = self._call("find_blocks", query).get("found")
-        if not isinstance(found, list):
-            raise MineAbort("ore scan unavailable")
-        best: Optional[Tuple[float, Cell]] = None
-        for entry in found:
-            if "block" in entry and entry["block"] not in self.targets:
-                continue
-            ore = (int(entry["x"]), int(entry["y"]), int(entry["z"]))
-            if ore in self.skip or ore[1] < self.min_y or ore[1] > self.surface_y - 3:
-                continue
-            cost = abs(ore[0] - here[0]) + abs(ore[2] - here[2]) + 1.5 * abs(ore[1] - here[1])
-            if best is None or cost < best[0]:
-                best = (cost, ore)
-        return best[1] if best else None
+        return next(iter(self._targets_by_cost(here)), None)
+
+    def _targets_by_cost(self, here: Cell) -> List[Cell]:
+        return ranked_targets(self, here)
 
     def mine_adjacent(self, view: View, here: Cell, raw_now: Callable[[], int]) -> bool:
         """Mine any safe wanted ore touching the bot's feet or head cell."""
         standing = self.own | {here, (here[0], here[1] + 1, here[2])}
         protected_floors = self._protected_floors(here)
-        for ore in sorted(view.ores(self.ores) - self.skip):
+        for ore in sorted(view.ores(self.ores) - self.skip, key=lambda c: (view.block(c) not in self.targets, c)):
             touching = (
                 abs(ore[0] - here[0]) + abs(ore[2] - here[2]) == 1 and ore[1] in (here[1], here[1] + 1)
             )
@@ -739,17 +729,7 @@ class TunnelMiner:
             )
             if self.mine_adjacent(view, here, raw_now):
                 continue
-            ores = set()
-            # Never route through precious ore this trip is not taking.
-            protected_floors = self._protected_floors(here) | view.ores(precious_ores() - self.ores)
-            for ore in view.ores(self.ores) - self.skip:
-                if ore in protected_floors:
-                    self.skip.add(ore)
-                elif ore_is_safe(view, ore, self.own, self.surface_y):
-                    ores.add(ore)
-                else:
-                    self.skip.add(ore)
-            goals = {cell for ore in ores for cell in approach_cells(ore)}
+            ores, goals, protected_floors = local_goals(self, view, here)
             path = plan(
                 view, here, goals, self.own, self.surface_y,
                 protected_floors=protected_floors,
@@ -759,6 +739,15 @@ class TunnelMiner:
                 unreachable = {o for o in ores if any(view.inside(c) for c in approach_cells(o))}
                 self.skip |= unreachable
                 self._unplanned |= unreachable
+            if not path and self.metal == "gold":
+                path, stop = gold_batch(self, view, here, protected_floors, backtracks)
+                if stop and stop != "no safe route":
+                    return stop
+                if not path:
+                    if backtracks < BACKTRACK_STEPS and self._back_up(here):
+                        backtracks += 1
+                        continue
+                    return "no safe route"
             if not path:
                 target = self.pick_target(here)
                 if target is None:

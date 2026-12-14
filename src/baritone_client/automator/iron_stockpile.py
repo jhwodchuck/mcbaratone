@@ -632,6 +632,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..common.tunnel_miner import MineAbort, TunnelMiner, route_travel_seconds, saved_route
     from .armor_recovery import _home, _smelt_raw_iron
+    from .gold_branch import GOLD_MIN_Y, MiningRoute
     from .mining_checkpoint import checkpoint_progress
 
     current = time.time() if now is None else float(now)
@@ -711,18 +712,14 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         # Walk to the intact part; the entrance height still anchors the miner.
         print(f"IRON SUPPLY: saved route lost its floor near the entrance; starting at step {start} {spine[start]}")
         spine = spine[start:]
-    if (
-        not goto(client, *spine[0], timeout=150, tolerance=0.8)
-        or not _at_cell(client, spine[0])
-    ):
+    if not goto(client, *spine[0], timeout=150, tolerance=0.8) or not _at_cell(client, spine[0]):
         rec["approach_failures"] = int(rec.get("approach_failures", 0) or 0) + 1
         # Interrupted travel does not establish bad terrain or depleted ore.
         # Retain the proven route; fresh navigation/terrain checks still gate it.
         return done(False, "could not reach the mine entrance", retry_after=600.0)
     rec["approach_failures"] = 0
     if spine == [entrance]:
-        # A fresh descent: an entrance left on the rim of a pit cannot start
-        # one, because the open pit below reads as a cave.
+        # Settle first so the pit below the rim does not read as a cave.
         entrance = _settle_into_pit(client, rec, entrance)
         spine = [entrance]
 
@@ -733,14 +730,17 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     gold_trip = trip.kind == "gold"
     iron_tier = has_iron_tier_pickaxe(client)
     incidental = not gold_trip and iron_tier and gold_wanted(client, state)
+    route = MiningRoute(skipped, spine, rec, gold=gold_trip)
+    save = checkpoint_progress(client, state, rec)
     miner = TunnelMiner(
         client, surface_y=entrance[1],
-        deadline=time.monotonic() + route_travel_seconds(spine),
-        spine=spine, entrance=entrance, min_y=MIN_Y,
+        deadline=time.monotonic() + route_travel_seconds(route.spine),
+        spine=route.spine, entrance=entrance, min_y=GOLD_MIN_Y if gold_trip else MIN_Y,
         patience=12.0 if lit else DARK_PATIENCE,
-        on_progress=checkpoint_progress(client, state, rec),
+        on_progress=lambda trail: save(route.complete(trail)),
         gold_trip=gold_trip, extra_ores=(GOLD_ORES if incidental else frozenset()) | wanted_ores(client, state, iron_tier=iron_tier),
     )
+    miner.protect_floors(spine)
     trip.stats = miner.stats
     raw_start = count_item(client, RAW_IRON)
     target_item = RAW_GOLD if gold_trip else RAW_IRON
@@ -752,16 +752,14 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
     reason = ""
     try:
-        miner.descend(spine)
+        miner.descend(route.spine)
         miner.check()  # expired/unsafe travel cannot renew the work deadline
         miner.deadline = time.monotonic() + (TRIP_SECONDS if lit else DARK_TRIP_SECONDS)
         reason = miner.mine(goal, lambda: _count(client, target_item))
     except MineAbort as abort:
         reason = abort.reason
-    except (PlayerDeathDetected, SurvivalRecoveryRequired):
-        raise
     finally:
-        rec["spine"] = saved_route(skipped + list(miner.trail))
+        rec["spine"] = saved_route(route.complete(miner.trail))
     trip.mine_stop = reason or "done"
     returned = reason != "died" and miner.retreat()
     rec["return_pending"] = not returned and reason != "died" and len(rec["spine"]) > 1
@@ -769,6 +767,8 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     trip.returned = returned
     raw_end = count_item(client, RAW_IRON)
     trip.raw_after = count_item(client, RAW_GOLD) if gold_trip else raw_end
+    if gold_trip and returned:
+        route.record_result(rec, miner.trail, reason, trip.raw_after > trip.raw_before)
     mined = max(0, raw_end - raw_start)
     if mined:
         rec["dry_trips"] = 0
