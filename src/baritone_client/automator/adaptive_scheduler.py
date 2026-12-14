@@ -19,7 +19,8 @@ from ..common.navigation import find_nearby_block, goto
 from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
-from . import station_jobs, utility_jobs
+from . import utility_jobs
+from . import station_jobs
 from . import animal_pen, bow_kit, gear_recycling, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
