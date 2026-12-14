@@ -58,7 +58,8 @@ def bot(monkeypatch):
     monkeypatch.setattr(iron_stockpile, "banked_iron", lambda _c, _s: w.banked)
     monkeypatch.setattr("baritone_client.automator.iron_preparation.prepare_iron_inventory", lambda *_a: "")
 
-    def smelt(_client, _state):
+    def smelt(_client, _state, later=False):
+        w.smelt_later = later
         made, w.raw_iron, w.ingots = w.raw_iron, 0, w.ingots + w.raw_iron
         return made
 
@@ -306,6 +307,7 @@ def test_a_trip_mines_smelts_banks_the_surplus_and_remembers_the_tunnel(bot):
     rec = st.custom_data[iron_stockpile.KEY]
     assert ok and before == 0 and after > before
     assert "mined" in detail and "smelted" in detail
+    assert bot.smelt_later  # a furnace bank, when built, smelts the haul while the bot works
     # Only an armour set stays on the bot; the rest goes in the home chest.
     assert bot.ingots <= iron_stockpile.CARRY_RESERVE and bot.banked > 0
     assert bot.deposits and bot.deposits[0][0] == (2, 70, 2) and bot.deposits[0][1] == iron_stockpile.CARRY_RESERVE

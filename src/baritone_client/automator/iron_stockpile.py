@@ -781,7 +781,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
             rec.setdefault("bad_entrances", []).append(list(entrance))
             for stale in ("entrance", "spine", "dry_trips"):
                 rec.pop(stale, None)
-    smelted = _smelt_raw_iron(client, state) if mined and returned else 0
+    smelted = _smelt_raw_iron(client, state, later=True) if mined and returned else 0
     banked = _bank(client, state) if smelted else 0
     ward = stock_ward(client, state) if returned else ""
     return_detail = "" if returned else f"; return route not verified, raw {trip.kind} retained"
