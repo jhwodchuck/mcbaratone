@@ -105,7 +105,7 @@ class ItemStackJsonSerializerTest {
     }
 
     @SuppressWarnings("unchecked")
-    private static ItemStack stack(Item item, int maxDamage) {
+    static ItemStack stack(Item item, int maxDamage) {
         // Standalone registry bootstrap leaves the data pack component defaults unbound.
         Holder.Reference<Item> holder = mock(Holder.Reference.class);
         when(holder.value()).thenReturn(item);

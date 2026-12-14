@@ -40,7 +40,7 @@ public class CommandCache {
     // Cache only immutable bridge metadata. Live observations and event polls
     // must always reflect the current client tick and must never be replayed.
     private static final Set<String> CACHEABLE_COMMANDS = Set.of(
-        "get_version", "get_recipes"
+        "get_version"
     );
 
     // Default configuration
