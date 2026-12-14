@@ -1,0 +1,124 @@
+"""One bounded crafting pass through simulated home and table menus."""
+
+from collections import Counter
+from types import SimpleNamespace
+
+import pytest
+
+from baritone_client.automator import machine_materials as m
+from tests.test_station_provision import Home
+from tests.test_station_jobs import HOME, MC, stack
+
+STATE = SimpleNamespace(custom_data={"base_location": HOME})
+
+
+def items(**counts):
+    return Counter({MC + name: n for name, n in counts.items()})
+
+
+CANE = items(chest=1, hopper=1, observer=1, piston=1, redstone=1, cobblestone=4, sugar_cane=1)
+CRAFTER = items(crafter=1, barrel=1, hopper=1, stone_button=1)
+
+
+class MachineHome(Home):
+    issue = None
+
+    def dispatch(self, route, params, **kw):
+        if route == "place_recipe":
+            self.actions.append(params["expected_output"])
+            if self.issue == "locked":
+                return {"crafted": False}
+            if self.issue != "false_success":
+                for row in params["placements"]:
+                    slot = next(s for s in self.pack if s["id"] == row["selector"])
+                    slot["count"] -= 1
+                    if not slot["count"]:
+                        slot.update(stack())
+                self.add(params["expected_output"], params["expected_count"])
+            return {"crafted": True, "crafts_completed": 1}
+        data = super().dispatch(route, params, **kw)
+        if route == "get_screen" and self.sync:
+            data["slots"] = [dict(row, slot=i) for i, row in enumerate(data["slots"])]
+        return data
+
+    def add(self, item, amount):
+        slot = next((s for s in self.pack if s["id"] == item), None)
+        if not slot:
+            slot = next(s for s in self.pack if not s["count"])
+        slot.update(id=item, count=slot["count"] + amount)
+
+
+@pytest.fixture
+def home(monkeypatch):
+    monkeypatch.setattr(m.jobs, "approach_container", lambda *_: True)
+    monkeypatch.setattr(m.jobs, "get_nearby_entities", lambda *a, **kw: [])
+    monkeypatch.setattr(m, "open_container", lambda c, *a, **kw: setattr(c, "sync", 4) or True)
+    return MachineHome("enchanting")
+
+
+@pytest.mark.parametrize("needed,raw", [
+    (CANE, items(quartz=1, redstone=4, cobblestone=14, sugar_cane=1, iron_ingot=38, oak_planks=19)),
+    (CRAFTER, items(redstone=3, cobblestone=7, stone=1, iron_ingot=42, spruce_log=6)),
+])
+def test_whole_bill_and_exact_reserve(home, needed, raw):
+    for item, n in raw.items():
+        home.add(item, n)
+    assert m.supply(home, STATE, needed)
+    assert m._counts(home.pack)[m.IRON] == m.LOW_STOCK
+    assert m._counts(home.pack) >= needed
+    assert not home.sync
+    actions = list(home.actions)
+    assert m.supply(home, STATE, needed)
+    assert home.actions == actions
+
+
+@pytest.mark.parametrize("issue", ["locked", "false_success"])
+def test_stop_after_one_uncertain_recipe(home, issue):
+    home.add(MC + "oak_planks", 8)
+    home.issue = issue
+    assert not m.supply(home, STATE, items(chest=1))
+    assert home.actions == [MC + "chest"] and not home.sync
+
+
+def test_do_not_spend_reserve_or_craft_partial_bill(home):
+    home.add(m.IRON, m.LOW_STOCK + 4)
+    home.add(MC + "oak_planks", 8)
+    assert not m.supply(home, STATE, items(hopper=1))
+    assert not home.actions
+    assert not m.supply(home, STATE, items(chest=2))
+    assert not home.actions
+
+
+@pytest.mark.parametrize("moved", [False, True])
+def test_check_real_withdrawal(home, monkeypatch, moved):
+    monkeypatch.setattr(m, "_sources", lambda *_: {MC + "hopper": (1, HOME)})
+
+    def pull(client, pos, ids, **kwargs):
+        assert kwargs["target_total"] == 1 and not kwargs["allow_recovery_access"]
+        if moved:
+            home.add(ids[0], 1)
+        return 1
+
+    monkeypatch.setattr(m, "withdraw_bounded_items", pull)
+    assert m.supply(home, STATE, items(hopper=1)) is moved
+    assert not home.actions
+
+
+@pytest.mark.parametrize("reason", ["owned", "adjacent", "category", "different_world"])
+def test_catalog_excludes_player_or_unrelated_stock(tmp_path, monkeypatch, reason):
+    from baritone_client.common.storage_catalog import catalog_for
+
+    monkeypatch.delenv("MC_SHARED_STORAGE_CATALOG", raising=False)
+    state = SimpleNamespace(custom_data={"base_location": HOME}, checkpoint_dir=tmp_path,
+                            bound_world_identity=SimpleNamespace(stable_hash="machine-test"))
+    catalog = catalog_for(None, state)
+    pos = (3, 65, 4)
+    catalog.observe_inventory(pos, [stack("hopper", 1, slot=0), stack("apple", 1, slot=1)],
+                              dimension=MC + "overworld", capacity_slots=27, purpose="general_storage")
+    assert m._sources(state, HOME) == {MC + "hopper": (1, pos)}
+    if reason == "different_world":
+        state.bound_world_identity.stable_hash = "another"
+    else:
+        catalog.register_container((4, 65, 4) if reason == "adjacent" else pos, dimension=MC + "overworld",
+                                   metadata={"category": "food"} if reason == "category" else {"player_owned": True})
+    assert not m._sources(state, HOME)

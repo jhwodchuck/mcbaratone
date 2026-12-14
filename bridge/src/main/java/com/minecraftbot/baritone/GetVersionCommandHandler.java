@@ -68,6 +68,8 @@ public class GetVersionCommandHandler extends AbstractCommandHandler {
             capabilities.addProperty("shared_death_tracker", true);
             capabilities.addProperty("legacy_event_drain", true);
             capabilities.addProperty("utility_blocks_v1", true);
+            capabilities.addProperty("directional_placement_v1", true);
+            capabilities.addProperty("crafter_feed_v1", true);
             capabilities.addProperty("workstation_actions_v1", true);
             capabilities.addProperty("sign_editor_v1", true);
             capabilities.addProperty("minecart_rider_v1", true);

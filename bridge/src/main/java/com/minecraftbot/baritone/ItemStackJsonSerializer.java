@@ -20,6 +20,9 @@ final class ItemStackJsonSerializer {
         JsonObject itemData = new JsonObject();
         itemData.addProperty("slot", slot);
         itemData.addProperty("plain_for_repair", plainForRepair(stack));
+        itemData.addProperty("plain_for_feed", !stack.isEmpty() && stack.isStackable()
+                && stack.getCount() <= stack.getMaxStackSize()
+                && ItemStack.isSameItemSameComponents(stack, new ItemStack(stack.typeHolder())));
 
         if (stack.isEmpty()) {
             itemData.addProperty("id", "minecraft:air");

@@ -161,7 +161,8 @@ def nearby_storage_positions(
     now = time.monotonic()
     cooldowns = getattr(client, "_unreachable_storage_until", {})
     candidates = []
-    for row in catalog_for(client).list_containers():
+    from .storage_machines import general_rows
+    for row in general_rows(catalog_for(client)):
         try:
             position = (int(row["x"]), int(row["y"]), int(row["z"]))
         except (KeyError, TypeError, ValueError):
@@ -255,7 +256,11 @@ def create_overflow_storage(client, harness_ops):
     if chest_count < 1:
         print("  STORAGE: no chest carried and none could be crafted")
         return None
+    from .storage_machines import machine_cells
+    reserved = machine_cells(client)
     first = harness_ops.find_single_chest_spot(client)
+    if first and tuple(first) in reserved:
+        first = None
     try:
         live = client.transport.dispatch("get_state", {})
         adjacent = first is not None and storage_distance(live, first) <= 4.5
@@ -268,7 +273,13 @@ def create_overflow_storage(client, harness_ops):
         return (tuple(first),)
 
     if chest_count >= 2:
-        created = harness_ops.create_double_chest(client)
+        if reserved:
+            from .warehouse_placement import create_double_chest_at
+
+            pair = harness_ops.find_double_chest_spot(client, dry_only=True)
+            created = create_double_chest_at(client, *pair) if pair and reserved.isdisjoint(pair) else None
+        else:
+            created = harness_ops.create_double_chest(client)
         if created:
             return tuple(created)
 

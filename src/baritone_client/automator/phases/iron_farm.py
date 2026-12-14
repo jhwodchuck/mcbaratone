@@ -8,6 +8,7 @@ from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
 from ..state_manager import Phase, StateManager
 from ...common import TaskResult
+from ...common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ...common.iron_farm import (
     add_zombie_to_farm,
     adult_villagers_near,
@@ -55,8 +56,10 @@ def _valid_payload(payload: Dict[str, Any]) -> bool:
 def _transport_population(
     client: Any,
     anchor: Tuple[int, int, int],
+    *,
+    structure_verified: bool,
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Physically deliver three villagers and one zombie to the farm."""
+    """Report source shortages even when the destination is not ready."""
     all_entities = get_nearby_entities(client, radius=64)
     present_villagers = [
         entity
@@ -93,6 +96,8 @@ def _transport_population(
         blockers.append("zombie transport source unavailable")
 
     evidence: List[Dict[str, Any]] = []
+    if not structure_verified:
+        return evidence, blockers
     destination = (anchor[0], anchor[1] + 1, anchor[2])
     for entity, release_at_destination in jobs:
         success, details, reason = transport_entity_to_farm(
@@ -145,9 +150,13 @@ class IronFarmHandler(PhaseHandler):
                     anchor,
                 )
                 witnesses = built_witnesses
-            transport_evidence, transport_blockers = _transport_population(client, anchor)
+            transport_evidence, transport_blockers = _transport_population(
+                client, anchor, structure_verified=structure_verified
+            )
             villagers = adult_villagers_near(client, anchor)
             entities = detect_farm_entities(client, anchor, limit=16)
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             return TaskResult.fail(f"Could not capture iron-farm evidence: {exc}")
 

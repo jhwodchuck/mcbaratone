@@ -10,6 +10,7 @@ from .phase_executor import PhaseExecutor, PhaseHandler
 from .phase_verifier import PhaseVerifier
 from .objective import ObjectivePlanner, default_objectives
 from .adaptive_scheduler import AdaptiveScheduler
+from .machine_config import configure_machines
 from .postgame_lifecycle import PersistentPostgameLifecycle
 from .objective_survival import recover_survival_before_objective
 from .pacing import hold_between_turns
@@ -210,12 +211,7 @@ class EndGameAutomator:
 
 
     def load_or_start(self) -> Phase:
-        """
-        Load checkpoint or start fresh.
-        
-        Returns:
-            Starting phase
-        """
+        """Load a checkpoint or start fresh and return the starting phase."""
         identity = self._get_current_world_identity()
         self.state.bind_world_identity(identity)
         seed = identity.seed if identity else None
@@ -230,6 +226,7 @@ class EndGameAutomator:
             self._revalidate_completed_objectives()
         else:
             print("Starting fresh automation")
+        configure_machines(self.state, identity)
         self.strategy.refresh(current=self.state.get_current_phase(), completed=self.planner.completed_phases())
 
         try:

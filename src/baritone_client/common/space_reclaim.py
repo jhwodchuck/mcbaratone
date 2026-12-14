@@ -266,7 +266,8 @@ def nearest_usable_container(client, snapshot, max_distance: float):
     best = None
     best_distance = float(max_distance)
     try:
-        containers = catalog_for(client).list_containers()
+        from .storage_machines import general_rows
+        containers = list(general_rows(catalog_for(client)))
     except Exception:
         return None
     def current_storage_block(position):

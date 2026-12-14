@@ -16,6 +16,7 @@ from .serialization_multi import FileSerializer, SerializationFormat
 from .storage import DistributedStorageManager, create_filesystem_storage, StorageMetadata
 from .phase_condition import PhaseCondition
 from ..world_identity import WorldIdentity
+from .machine_config import checkpoint_data
 from ..observability import emit_event
 
 logger = logging.getLogger(__name__)
@@ -336,7 +337,7 @@ class StateManager:
             "inventory_observations_semantics": "historical_maximum_observed",
             "timestamp": time.time(),
             "phase_progress": {p.name: v for p, v in self.phase_progress.items()},
-            "custom_data": self.custom_data,
+            "custom_data": checkpoint_data(self.custom_data),
             "phase_payloads": self.phase_payloads,
             "world_seed": effective_seed,
             "world_identity": effective_identity.to_dict() if effective_identity else None,
@@ -706,7 +707,7 @@ class StateManager:
             Phase[name]: val
             for name, val in data.get("phase_progress", {}).items()
         }
-        self.custom_data = data.get("custom_data", {})
+        self.custom_data = checkpoint_data(data.get("custom_data", {}))
         self.has_durable_inventory_observations = (
             "inventory_observations" in data
         )

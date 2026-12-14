@@ -21,6 +21,7 @@ from typing import Any, Dict, Iterable, Iterator, Mapping, Optional, Sequence, T
 # precondition without importing the inventory module back.
 _UNREADABLE_BLOCK_IDS = frozenset({"", "minecraft:void_air"})
 
+from .storage_machines import general_rows, machine_cells
 from .warehouse_catalog import (
     WAREHOUSE_SCHEMA,
     WarehouseCatalogMixin,
@@ -476,32 +477,28 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
                 """,
                 (self.world_id, item_id),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return list(general_rows(self, (dict(row) for row in rows)))
 
     def item_count(self, item_id: str) -> int:
-        """Return the current-world total from verified catalog snapshots."""
-        with self._connect() as db:
-            row = db.execute(
-                """SELECT COALESCE(SUM(i.count), 0) AS count
-                   FROM container_items i
-                   JOIN containers c USING(world_id, dimension, x, y, z)
-                   WHERE i.world_id=? AND i.item_id=? AND c.status!='missing'""",
-                (self.world_id, item_id),
-            ).fetchone()
-        return int(row["count"] if row else 0)
+        """Return the current-world total available to ordinary storage jobs."""
+        return sum(row["count"] for row in self.find_item(item_id))
 
     def inventory_totals(self) -> Dict[str, int]:
-        """Return aggregate item counts from all non-missing containers."""
+        """Return aggregate item counts from available non-missing containers."""
         with self._connect() as db:
             rows = db.execute(
-                """SELECT i.item_id, COALESCE(SUM(i.count), 0) AS count
+                """SELECT c.dimension, c.x, c.y, c.z, i.item_id, COALESCE(SUM(i.count), 0) AS count
                    FROM container_items i
                    JOIN containers c USING(world_id, dimension, x, y, z)
                    WHERE i.world_id=? AND c.status!='missing'
-                   GROUP BY i.item_id""",
+                   GROUP BY c.dimension, c.x, c.y, c.z, i.item_id""",
                 (self.world_id,),
             ).fetchall()
-        return {str(row["item_id"]): int(row["count"]) for row in rows}
+        totals = {}
+        for row in general_rows(self, (dict(row) for row in rows)):
+            item = row["item_id"]
+            totals[item] = totals.get(item, 0) + int(row["count"])
+        return totals
 
     def container_inventory(
         self,
@@ -649,7 +646,9 @@ def catalog_for(client, state=None) -> StorageCatalog:
     ):
         raise RuntimeError("storage catalog has no persistent client context")
     run_dir = _run_directory(state)
-    return StorageCatalog(_catalog_path(run_dir), _world_id(state, run_dir))
+    catalog = StorageCatalog(_catalog_path(run_dir), _world_id(state, run_dir))
+    catalog.machine_cells = machine_cells(client, state)
+    return catalog
 
 
 def catalog_from_run_dir(

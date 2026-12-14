@@ -8,6 +8,7 @@ from .armor_swap import swap_armor_in
 from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
 from .storage_diagnostics import report_transfer
+from .storage_machines import general_rows, reserved_output
 
 logger = logging.getLogger(__name__)
 
@@ -1495,13 +1496,12 @@ def deposit_excess_to_chest(
 
     deposit_items = set(deposit_items or EARLY_GAME_EXCESS_ITEMS)
     keep_items = None if keep_items is None else set(keep_items)
-    retain_counts = {
-        item_id: max(0, int(count))
-        for item_id, count in (retain_counts or {}).items()
-    }
+    retain_counts = {item_id: max(0, int(count)) for item_id, count in (retain_counts or {}).items()}
     cx, cy, cz = (int(value) for value in chest_pos)
 
     initial_state = client.transport.dispatch("get_state", {})
+    if reserved_output(client, state, (cx, cy, cz), initial_state):
+        return -1
     if not storage_travel_safe(initial_state):
         print("STORAGE: refusing travel below health/hunger safety margin")
         return -1
@@ -1520,9 +1520,7 @@ def deposit_excess_to_chest(
         _forget_missing_container(client, (cx, cy, cz), state, block_id=block)
         return -1
 
-    screen = _open_verified_container(
-        client, (cx, cy, cz), attempts=1, allow_recovery_access=False
-    )
+    screen = _open_verified_container(client, (cx, cy, cz), attempts=1, allow_recovery_access=False)
     if screen is None:
         client.transport.dispatch("close_screen", {})
         return -1
@@ -1647,6 +1645,8 @@ def withdraw_required_from_chest(
 
     cx, cy, cz = (int(value) for value in chest_pos)
     position = (cx, cy, cz)
+    if reserved_output(client, state, position):
+        return -1
     client._storage_survival_abort = False
     block = _resolve_container_block(client, (cx, cy, cz))
     if block is None:
@@ -1817,7 +1817,7 @@ def withdraw_required_from_catalog(
         for entry in catalog.find_item(item_id):
             add_candidate(entry)
     now = time.time()
-    for entry in catalog.list_containers():
+    for entry in general_rows(catalog):
         last_scan = entry.get("last_inventory_scan")
         # A recent complete snapshot with no requested item is authoritative
         # negative knowledge. Reinspect unscanned/stale containers, while item
