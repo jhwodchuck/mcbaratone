@@ -64,6 +64,43 @@ def test_a_gentle_slope_is_levelled_for_the_plot_where_a_small_build_would_refus
     assert blueprint.find_site(small, voxels, center, anchor=ANCHOR, keep_out=keep_out) is None
 
 
+def test_a_hillside_plot_is_dug_deeper_and_set_lower_than_a_small_build_may_go():
+    center = (103, 65, 103)
+    # Home stands on a hillside; below it lies a field crossed by a ridge five
+    # blocks high, so every 11 x 11 patch of it needs a four-block cut.
+    ground = {(x, z): 64 + (104 - z) // 2 if z < 104 else (63 if x % 11 == 0 else 58)
+              for x in range(103 - 24, 103 + 25) for z in range(103 - 24, 103 + 25)}
+    voxels = _voxels(ground, center=center)
+    keep_out = blueprint.keep_out_of(_state(), HOUSE, farm_plot.KEY)
+    site = blueprint.find_site(farm_plot.PLOT, voxels, center, anchor=ANCHOR, keep_out=keep_out)
+    assert site is not None
+    (ox, y0, oz), low, high = site
+    assert oz >= 106 and y0 == 59 and abs(y0 + 1 - ANCHOR[1]) > blueprint.MAX_RISE
+    assert {g for _x, _z, g in high} == {63} and {g for _x, _z, g in low} == {58}
+    for limits in ({"max_cut": blueprint.MAX_CUT}, {"max_rise": blueprint.MAX_RISE},
+                   {"max_earthwork": blueprint.MAX_EARTHWORK}):
+        assert blueprint.find_site(replace(farm_plot.PLOT, **limits), voxels, center, anchor=ANCHOR,
+                                   keep_out=keep_out) is None, limits
+
+
+def test_the_plot_reads_far_enough_round_home_to_find_room_beyond_the_other_buildings():
+    center = (103, 65, 103)
+    voxels = _voxels(center=center, radius=32)
+    buildings = [(60, 60, 150, 113)]  # everything up to 10 m south of home is taken
+    site = blueprint.find_site(farm_plot.PLOT, voxels, center, anchor=ANCHOR, keep_out=buildings)
+    assert site is not None and site[0][2] == 116  # past where a 24 m view would let a plot start
+    near = replace(farm_plot.PLOT, view_radius=blueprint.VIEW_RADIUS)
+    assert blueprint.find_site(near, voxels, center, anchor=ANCHOR, keep_out=buildings) is None
+
+
+def test_the_plot_asks_for_the_wider_view(monkeypatch):
+    asked = []
+    monkeypatch.setattr(storehouse, "_standing", lambda _c: (103, 65, 103))
+    monkeypatch.setattr(storehouse, "_view", lambda _c, radius: asked.append(radius) or [])
+    blueprint._choose_site(SimpleNamespace(), _state(), farm_plot.PLOT, HOUSE, ANCHOR)
+    assert asked == [farm_plot.VIEW_RADIUS] and farm_plot.VIEW_RADIUS <= 32  # the bridge's cap
+
+
 # --- building, planting and repair ------------------------------------------------------
 
 class Farm(Site):

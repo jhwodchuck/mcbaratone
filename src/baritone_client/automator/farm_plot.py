@@ -40,8 +40,15 @@ SCORE = 115
 CHECK_SECONDS = 86400.0
 #: How long to wait after a planting pass that planted nothing.
 PLANT_RETRY_SECONDS = 3600.0
-#: A hillside plot of this size needs more earthwork than a small build.
-MAX_EARTHWORK = 120
+#: An 11 x 11 plot on a hillside needs deeper cuts, and more earthwork,
+#: than a small build, and more ground read to find room beside the other
+#: buildings. Live A1 2026-12-14 found no site at the default limits: its
+#: home is on a slope whose lower ground lies 6 blocks below the house, and
+#: the one site left reaches 30 m from where the bot stands.
+MAX_EARTHWORK = 250
+MAX_CUT = 4
+MAX_RISE = 6
+VIEW_RADIUS = 32
 
 
 def _blocks():
@@ -70,7 +77,8 @@ def supply_plot(client: Any, state: Any, block: str, wanted: int) -> int:
 
 PLOT = blueprint.register(Blueprint(
     KEY, "farm plot", SIZE, SIZE, 2, SIZE // 2, _blocks(), supply_plot,
-    accepts={SOIL: SOIL_ACCEPTS}, max_earthwork=MAX_EARTHWORK,
+    accepts={SOIL: SOIL_ACCEPTS}, max_earthwork=MAX_EARTHWORK, max_cut=MAX_CUT,
+    max_rise=MAX_RISE, view_radius=VIEW_RADIUS,
 ))
 
 
