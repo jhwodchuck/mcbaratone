@@ -168,6 +168,44 @@ def _count(items, item_id):
     )
 
 
+def _await_assignment(client, job, guard, uid, site, observed_site, profession, profession_family, placed):
+    """Wait for an unemployed villager to take the job site's profession."""
+    if placed and profession == profession_family:
+        return {
+            "verified": True,
+            "evidence": {
+                "villager_uuid": uid,
+                "profession": profession,
+                "workstation": observed_site["id"],
+                "position": list(site),
+                "poi_ownership_verified": False,
+            },
+        }
+    if profession not in {"none", "unemployed"}:
+        raise RuntimeError("Villager is already employed; assignment refused")
+    deadline = time.monotonic() + min(60.0, max(0.0, float(job.get("timeout", 30))))
+    while True:
+        guard()
+        entity = _target(client, uid)
+        profession = str(entity["profession"]).removeprefix("minecraft:")
+        if profession == profession_family:
+            return {
+                "verified": True,
+                "evidence": {
+                    "villager_uuid": uid,
+                    "profession": profession,
+                    "workstation": observed_site["id"],
+                    "position": list(site),
+                    "poi_ownership_verified": False,
+                },
+            }
+        if profession not in {"none", "unemployed"}:
+            raise RuntimeError("Villager acquired a different profession")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Profession assignment was not observed")
+        time.sleep(0.5)
+
+
 def run_villager(client, job: dict, *, guard: Callable[[], None]) -> dict:
     """Run `assign`, `lock`, or one explicitly-budgeted `trade` operation.
 
@@ -211,40 +249,7 @@ def run_villager(client, job: dict, *, guard: Callable[[], None]) -> dict:
     villager_level_before = entity.get("level")
 
     if action == "assign":
-        if placed and profession == profession_family:
-            return {
-                "verified": True,
-                "evidence": {
-                    "villager_uuid": uid,
-                    "profession": profession,
-                    "workstation": observed_site["id"],
-                    "position": list(site),
-                    "poi_ownership_verified": False,
-                },
-            }
-        if profession not in {"none", "unemployed"}:
-            raise RuntimeError("Villager is already employed; assignment refused")
-        deadline = time.monotonic() + min(60.0, max(0.0, float(job.get("timeout", 30))))
-        while True:
-            guard()
-            entity = _target(client, uid)
-            profession = str(entity["profession"]).removeprefix("minecraft:")
-            if profession == profession_family:
-                return {
-                    "verified": True,
-                    "evidence": {
-                        "villager_uuid": uid,
-                        "profession": profession,
-                        "workstation": observed_site["id"],
-                        "position": list(site),
-                        "poi_ownership_verified": False,
-                    },
-                }
-            if profession not in {"none", "unemployed"}:
-                raise RuntimeError("Villager acquired a different profession")
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Profession assignment was not observed")
-            time.sleep(0.5)
+        return _await_assignment(client, job, guard, uid, site, observed_site, profession, profession_family, placed)
 
     if profession != profession_family:
         raise RuntimeError("Villager profession does not match the requested trade family")
