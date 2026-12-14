@@ -443,13 +443,48 @@ def test_the_site_is_searched_for_from_the_home_anchor(monkeypatch):
     assert looked_from == [ANCHOR]
 
 
-def test_a_finished_pen_is_rechecked_later(monkeypatch):
+def test_a_finished_pen_is_tended_between_inspections(monkeypatch):
+    from baritone_client.automator import pen_herd
+
     yard = Yard(monkeypatch)
     state = _state()
     _build(yard, state)
-    assert state.custom_data[animal_pen.KEY]["next_check"] == 1000.0 + animal_pen.DONE_RECHECK_SECONDS
-    ok, detail, before, after = animal_pen.run_animal_pen(yard.client, state, now=1000.0)
-    assert not ok and before == after == 73 and "gate already hung" in detail
+    record = state.custom_data[animal_pen.KEY]
+    assert record["next_check"] == 1000.0 and record["inspected_at"] == 1000.0
+    tended = []
+    outcome = [(True, "pen holds 1 animal(s); led a pig into the pen", 0, 1),
+               (False, "pen holds 1 animal(s); no wild pig, cow, sheep or chicken near the pen", 1, 1)]
+    monkeypatch.setattr(pen_herd, "tend_pen", lambda _c, _s, origin, size, gate, rec, now:
+                        tended.append((origin, size, gate, now)) or outcome[len(tended) - 1])
+    origin = animal_pen.origin_of(state)
+    assert animal_pen.run_animal_pen(yard.client, state, now=2000.0) == outcome[0]
+    assert tended == [(origin, animal_pen.SIZE, animal_pen.gate_cell(origin), 2000.0)]
+    assert record["next_check"] == 2000.0 + pen_herd.TEND_SOON
+    assert animal_pen.run_animal_pen(yard.client, state, now=3000.0) == outcome[1]
+    assert record["next_check"] == 3000.0 + pen_herd.TEND_IDLE
+    later = 1000.0 + animal_pen.DONE_RECHECK_SECONDS
+    ok, detail, before, after = animal_pen.run_animal_pen(yard.client, state, now=later)
+    assert len(tended) == 2 and not ok and before == after == 73 and "gate already hung" in detail
+    assert record["inspected_at"] == later
+
+
+def test_a_finished_pen_is_offered_for_tending():
+    pick = animal_pen.select_pen_opportunity(_state(**{animal_pen.KEY: {"finished": True, "origin": [90, 64, 99],
+                                                                       "next_check": 0}}), _signals(), True)
+    assert pick.reason == "tend the animal pen"
+
+
+def test_every_observation_tells_the_hunts_where_the_pen_is(monkeypatch):
+    from baritone_client.automator import adaptive_scheduler as adaptive
+    from baritone_client.common import pen_guard
+
+    monkeypatch.setattr(pen_guard, "_PENS", {})
+    monkeypatch.setattr(adaptive, "collect_game_signals", lambda *_a: _signals())
+    monkeypatch.setattr(adaptive.mutual_aid, "publish_requests", lambda *_a: None)
+    client = SimpleNamespace()
+    scheduler = adaptive.AdaptiveScheduler(client, SimpleNamespace(), _state(**{animal_pen.KEY: {"origin": [90, 64, 99]}}))
+    scheduler.observe()
+    assert pen_guard.pen_of(client) == ((90, 64, 99), animal_pen.SIZE)
 
 
 # --- selection ---------------------------------------------------------------------

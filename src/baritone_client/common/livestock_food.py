@@ -121,6 +121,20 @@ def _survival_allows_hunting(live: Mapping[str, Any]) -> bool:
         return False
 
 
+def _huntable_herd(client: Any, family: str) -> int:
+    """Animals of exactly ``family`` in range, leaving out the home pen's.
+
+    The pen's animals are never hunted, so counting them as spare sent the
+    hunt after animals it would refuse until its timeout ran out.
+    """
+    from .combat import get_nearby_entities
+    from .combat_targeting import normalize_mob_type
+    from .pen_guard import penned
+
+    return sum(1 for entity in get_nearby_entities(client, HERD_RADIUS)
+               if normalize_mob_type(entity.get("type")) == family and not penned(client, entity))
+
+
 def run_livestock_food_cycle(
     client: Any,
     state: Any,
@@ -130,7 +144,7 @@ def run_livestock_food_cycle(
 ) -> LivestockResult:
     """Hunt a bounded batch from nearby herds and cook it toward ``target``."""
     from .combat import hunt_mobs
-    from .husbandry import breed_pair, count_herd
+    from .husbandry import breed_pair
     from .inventory import count_item
 
     cooked = _cook_carried(client, state)
@@ -143,7 +157,7 @@ def run_livestock_food_cycle(
                 bool(cooked), f"cooked {cooked}; survival margin too low to hunt", 0, cooked
             )
         for family, raw, _cooked_id in LIVESTOCK:
-            herd = count_herd(client, family, radius=HERD_RADIUS)
+            herd = _huntable_herd(client, family)
             spare = herd - KEEP_PER_FAMILY
             if spare <= 0:
                 continue

@@ -1,0 +1,311 @@
+"""Stocking the home pen: lead animals in with food, breed them inside, never hunt them."""
+
+import math
+from types import SimpleNamespace
+
+import pytest
+
+from baritone_client.automator import animal_pen, pen_herd
+from baritone_client.common import (
+    combat, emergency_food, home_respawn, house_door_travel, husbandry, inventory, navigation, pen_guard,
+)
+
+ORIGIN = (100, 64, 100)  # placeholder pen origin
+SIZE = animal_pen.SIZE
+GATE = animal_pen.gate_cell(ORIGIN)
+OUTSIDE = (GATE[0], GATE[1], GATE[2] - 2)
+CARROT, WHEAT, TOOL = "minecraft:carrot", "minecraft:wheat", "minecraft:stone_pickaxe"
+FOOD_OF = {"pig": CARROT, "cow": WHEAT, "sheep": WHEAT, "chicken": "minecraft:wheat_seeds"}
+
+
+def _yard(x, z):
+    return pen_guard.inside(ORIGIN, SIZE, {"x": x, "y": ORIGIN[1] + 1, "z": z}, ring=True)
+
+
+class Paddock:
+    """A pen with a gate, a player and animals that follow the food they breed on."""
+
+    def __init__(self, monkeypatch, *, pack=None, home=None, at=OUTSIDE):
+        self.me = [at[0] + 0.5, float(at[1]), at[2] + 0.5]
+        self.health = 20.0
+        self.pack = {CARROT: 16, TOOL: 1, **(pack or {})}
+        self.home = dict(home or {})
+        self.held = TOOL
+        self.gate_open = False
+        self.look = None
+        self.animals = {}
+        self.fed = []
+        self.chat = []
+        self.clicks = 0
+        self.click_hands = []
+        self.gate_at_feeding = []
+        self.client = SimpleNamespace(transport=SimpleNamespace(dispatch=self.dispatch))
+        mp = monkeypatch
+        mp.setattr(pen_guard, "_PENS", {})
+        mp.setattr(navigation, "goto", lambda _c, x, y, z, **_k: self.walk(x + 0.5, z + 0.5))
+        mp.setattr(navigation, "goto_xz", lambda _c, x, z, **_k: self.walk(x + 0.5, z + 0.5))
+        mp.setattr(inventory, "count_item", lambda _c, item: self.pack.get(item, 0))
+        mp.setattr(inventory, "select_item", self.select)
+        mp.setattr(house_door_travel, "_safe_tool_slot", self.hold_tool)
+        mp.setattr(home_respawn, "withdraw_from_home_containers", self.withdraw)
+        mp.setattr(husbandry, "_approach_and_feed", self.feed)
+        mp.setattr(pen_herd.time, "sleep", lambda _s: self.tick())
+
+    # -- the world ---------------------------------------------------------------
+    def add(self, kind, x, z, *, follows=True, baby=False, speed=99.0):
+        ident = len(self.animals) + 1
+        self.animals[ident] = {"id": ident, "type": f"minecraft:{kind}", "pos": [x, ORIGIN[1] + 1.0, z],
+                               "follows": follows, "is_baby": baby, "speed": speed}
+        return ident
+
+    def penned(self, kind=None):
+        return [a for a in self.animals.values() if (kind is None or a["type"].endswith(kind))
+                and pen_guard.inside(ORIGIN, SIZE, {"x": a["pos"][0], "y": a["pos"][1], "z": a["pos"][2]})]
+
+    def walk(self, x, z):
+        if _yard(*self.me[::2]) != _yard(x, z) and not self.gate_open:
+            return False  # the fence is in the way
+        self.me = [x, ORIGIN[1] + 1.0, z]
+        self.tick()
+        return True
+
+    def tick(self):
+        for animal in self.animals.values():
+            if not animal["follows"] or self.held != FOOD_OF[animal["type"].split(":")[1]]:
+                continue
+            ax, _ay, az = animal["pos"]
+            gap = math.hypot(self.me[0] - ax, self.me[2] - az)
+            if gap <= 1.2 or gap > 10:
+                continue
+            stride = min(gap - 1.2, animal["speed"])  # a slow animal closes the gap a little per tick
+            nx = ax + (self.me[0] - ax) / gap * stride
+            nz = az + (self.me[2] - az) / gap * stride
+            if _yard(ax, az) != _yard(nx, nz) and not self.gate_open:
+                continue
+            animal["pos"][0], animal["pos"][2] = nx, nz
+
+    def select(self, _c, item, **_k):
+        if self.pack.get(item, 0) <= 0:
+            return False
+        self.held = item
+        return True
+
+    def hold_tool(self, _c):
+        self.held = TOOL
+        return (0, 1)
+
+    def withdraw(self, _c, _s, item, wanted, **_k):
+        taken = min(self.home.get(item, 0), max(0, wanted - self.pack.get(item, 0)))
+        self.home[item] = self.home.get(item, 0) - taken
+        self.pack[item] = self.pack.get(item, 0) + taken
+
+    def feed(self, _c, animal, food, radius):
+        self.pack[food] -= 1
+        self.fed.append(animal["id"])
+        self.gate_at_feeding.append(self.gate_open)
+        return True, ""
+
+    def dispatch(self, route, payload=None):
+        payload = payload or {}
+        if route == "get_state":
+            return {"health": self.health, "position": dict(zip("xyz", self.me))}
+        if route == "get_entities":
+            if len(self.fed) >= 2 and not any(a["is_baby"] for a in self.animals.values()):
+                kind = self.animals[self.fed[0]]["type"].split(":")[1]
+                self.add(kind, ORIGIN[0] + 3.5, ORIGIN[2] + 3.5, baby=True)
+            found = []
+            for animal in self.animals.values():
+                gap = math.dist(self.me, animal["pos"])
+                if gap <= payload.get("radius", 30):
+                    found.append({"id": animal["id"], "type": animal["type"], "is_baby": animal["is_baby"],
+                                  "distance": gap, "position": dict(zip("xyz", animal["pos"]))})
+            return {"entities": found}
+        if route == "get_block":
+            if (payload["x"], payload["y"], payload["z"]) == GATE:
+                return {"id": "minecraft:oak_fence_gate",
+                        "state": {"facing": "south", "open": "true" if self.gate_open else "false"}}
+            return {"id": "minecraft:air"}
+        if route == "look_at":
+            self.look = (payload["x"], payload["y"], payload["z"])
+        if route == "use_item" and self.look and tuple(math.floor(v) for v in self.look) == GATE:
+            self.gate_open = not self.gate_open
+            self.clicks += 1
+            self.click_hands.append(self.held)
+        if route == "chat":
+            self.chat.append(payload["message"])
+        return {}
+
+
+def _state(**record):
+    return SimpleNamespace(custom_data={"base_location": [96, 65, 96], animal_pen.KEY: dict(record)})
+
+
+def _tend(paddock, now=10_000.0, **record):
+    record = dict(record)
+    result = pen_herd.tend_pen(paddock.client, _state(), ORIGIN, SIZE, GATE, record, now)
+    return result, record
+
+
+# --- leading animals in -----------------------------------------------------------
+
+def test_the_pen_is_counted_from_beside_it(monkeypatch):
+    paddock = Paddock(monkeypatch, at=(103, 65, -60))  # far from home: the pen's pair is out of sight
+    paddock.add("pig", 102.5, 102.5), paddock.add("pig", 104.5, 102.5)
+    paddock.add("pig", 103.5, 60.5)
+    (progress, detail, before, _after), _record = _tend(paddock)
+    assert before == 2 and "a pig was born in the pen" in detail
+
+
+def test_a_wild_pig_is_led_in_with_a_carrot_and_the_gate_is_shut_behind_it(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    pig = paddock.add("pig", 103.5, 80.5)  # 20 m north of the gate
+    (progress, detail, before, after), _record = _tend(paddock)
+    assert progress and (before, after) == (0, 1) and "led a pig into the pen" in detail
+    assert [a["id"] for a in paddock.penned("pig")] == [pig]
+    assert not paddock.gate_open and not _yard(*paddock.me[::2])
+    assert paddock.held == TOOL  # the carrot is put away, so the pig stays behind
+    assert paddock.click_hands[0] == CARROT  # opened with the carrot still held, so the pig kept following
+    assert paddock.chat == ["#set allowBreak false", "#set allowBreak true"]
+
+
+def test_a_slow_animal_is_waited_for(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    paddock.add("pig", 103.5, 80.5, speed=1.5)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert progress and "led a pig into the pen" in detail
+
+
+def test_an_animal_that_stops_following_is_given_up_and_the_gate_stays_shut(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    paddock.add("pig", 103.5, 80.5, follows=False)
+    (progress, detail, before, after), _record = _tend(paddock)
+    assert not progress and before == after == 0
+    assert "the pig stopped following" in detail
+    assert not paddock.gate_open and paddock.clicks == 0
+
+
+def test_the_lead_is_given_up_when_health_falls(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    paddock.add("pig", 103.5, 80.5)
+    paddock.health = 9.0
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and "health fell to 9" in detail and not paddock.gate_open
+
+
+def test_a_lone_penned_animal_gets_a_mate_of_its_own_kind_first(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={WHEAT: 16})
+    paddock.add("cow", 103.5, 103.5)
+    paddock.add("pig", 103.5, 84.5)  # the nearer, more preferred kind
+    cow = paddock.add("cow", 103.5, 82.5)
+    (progress, detail, before, after), _record = _tend(paddock)
+    assert progress and (before, after) == (1, 2) and "led a cow" in detail
+    assert cow in [a["id"] for a in paddock.penned("cow")] and not paddock.penned("pig")
+
+
+def test_lead_food_is_fetched_from_home_when_none_is_carried(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={CARROT: 0}, home={CARROT: 40})
+    paddock.add("pig", 103.5, 80.5)
+    (progress, _detail, _b, _a), _record = _tend(paddock)
+    assert progress and paddock.pack[CARROT] == pen_herd.FOOD_CARRY
+
+
+def test_with_no_food_anywhere_nothing_is_led(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={CARROT: 0})
+    paddock.add("pig", 103.5, 80.5)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and "nothing to lead them with: pig (no carrot)" in detail
+
+
+def test_animals_far_from_the_pen_or_on_a_cliff_are_left_wild(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    paddock.add("pig", 103.5, 103.5 - pen_herd.LURE_RADIUS - 2)
+    cliff = paddock.add("pig", 103.5, 85.5)
+    paddock.animals[cliff]["pos"][1] += pen_herd.LURE_RISE + 1
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and f"no wild pig, cow, sheep or chicken within {pen_herd.LURE_RADIUS:.0f} m" in detail
+
+
+# --- breeding inside --------------------------------------------------------------
+
+def test_two_penned_adults_are_bred_inside_the_shut_pen(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    first, second = paddock.add("pig", 102.5, 102.5), paddock.add("pig", 104.5, 102.5)
+    (progress, detail, before, after), record = _tend(paddock)
+    assert progress and (before, after) == (2, 3) and "a pig was born in the pen" in detail
+    assert sorted(paddock.fed) == [first, second] and record["herd"]["bred_at"] == {"pig": 10_000.0}
+    assert paddock.gate_at_feeding == [False, False]  # shut while the pigs crowd the food
+    assert len(paddock.penned("pig")) == 3 and not paddock.gate_open and not _yard(*paddock.me[::2])
+
+
+def test_bred_parents_rest_before_breeding_again(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    paddock.add("pig", 102.5, 102.5), paddock.add("pig", 104.5, 102.5)
+    recent = {"herd": {"bred_at": {"pig": 10_000.0 - 60}}}
+    (progress, detail, _b, _a), _record = _tend(paddock, **recent)
+    assert not progress and "resting: pig" in detail and paddock.fed == []
+    (progress, _detail, _b, _a), _record = _tend(paddock, now=10_000.0 + pen_herd.BREED_COOLDOWN, **recent)
+    assert progress
+
+
+def test_a_stocked_pen_leads_no_more_animals_and_a_full_one_breeds_no_more(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    for dx in range(pen_herd.FAMILY_CAP):
+        paddock.add("pig", 101.5 + dx % 5, 102.5 + dx // 5)
+    paddock.add("pig", 103.5, 85.5)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and "the pen is full" in detail and paddock.fed == []
+
+
+# --- hunts leave the pen alone ----------------------------------------------------
+
+@pytest.fixture
+def guarded(monkeypatch):
+    paddock = Paddock(monkeypatch, at=(103, 65, 96))
+    animal_pen.guard_pen(paddock.client, _state(origin=list(ORIGIN)))
+    return paddock
+
+
+def test_no_hunt_targets_a_penned_animal(guarded):
+    penned = guarded.add("pig", 103.5, 101.5)
+    in_gate = guarded.add("pig", 103.5, 100.5)
+    assert combat.find_entity_by_type(guarded.client, ["pig"], radius=30) is None
+    wild = guarded.add("pig", 103.5, 90.5)
+    assert combat.find_entity_by_type(guarded.client, ["pig"], radius=30)["id"] == wild
+    assert {penned, in_gate}.isdisjoint({wild})
+
+
+def test_hostiles_inside_the_pen_are_still_fair_game(guarded):
+    zombie = guarded.add("pig", 103.5, 102.5)
+    guarded.animals[zombie]["type"] = "minecraft:zombie"
+    assert combat.find_entity_by_type(guarded.client, ["zombie"], radius=30)["id"] == zombie
+
+
+def test_the_starvation_search_skips_penned_animals(guarded):
+    for dz in range(3):
+        guarded.add("pig", 102.5, 101.5 + dz)
+    nearby = guarded.dispatch("get_entities", {"radius": 64})["entities"]
+    pick = emergency_food.select_target(guarded.client, nearby, current_food=1, elapsed=0.0, timeout=60.0,
+                                        renewable_source_callback=None)
+    assert pick is None
+
+
+def test_a_client_with_no_pen_guards_nothing(guarded, monkeypatch):
+    pig = guarded.add("pig", 103.5, 101.5)
+    animal_pen.guard_pen(guarded.client, _state())
+    assert combat.find_entity_by_type(guarded.client, ["pig"], radius=30)["id"] == pig
+
+
+@pytest.mark.parametrize("kind, x, y, z, kept", [
+    ("pig", 101.5, 65.0, 101.5, True),
+    ("pig", 103.5, 65.0, 100.5, True),   # standing in the open gate
+    ("pig", 103.5, 65.0, 99.5, False),   # just outside it
+    ("pig", 103.5, 70.0, 103.5, False),  # far above the yard
+    ("piglin", 103.5, 65.0, 103.5, False),
+    ("sheep", 106.9, 65.0, 106.9, True),
+])
+def test_what_counts_as_penned(monkeypatch, kind, x, y, z, kept):
+    monkeypatch.setattr(pen_guard, "_PENS", {})
+    client = object()
+    pen_guard.remember(client, ORIGIN, SIZE)
+    entity = {"type": f"minecraft:{kind}", "position": {"x": x, "y": y, "z": z}}
+    assert pen_guard.penned(client, entity) is kept

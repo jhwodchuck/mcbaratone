@@ -25,6 +25,11 @@ class _World:
     def dispatch(self, route, payload):
         if route == "get_state":
             return {"health": self.health, "food_level": self.food, "is_dead": False}
+        if route == "get_entities":
+            return {"entities": [
+                {"id": f"{family}-{n}", "type": f"minecraft:{family}", "position": {"x": 20.0 + n, "y": 64.0, "z": 20.0}}
+                for family, count in self.herds.items() for n in range(count)
+            ]}
         if route == "get_block":
             if (payload["x"], payload["y"], payload["z"]) == FURNACE:
                 return {"id": "minecraft:furnace"}
@@ -44,10 +49,6 @@ def world(monkeypatch):
     monkeypatch.setattr(
         "baritone_client.common.inventory.count_item",
         lambda _c, item: live.items.get(item, 0),
-    )
-    monkeypatch.setattr(
-        "baritone_client.common.husbandry.count_herd",
-        lambda _c, family, radius=16: live.herds.get(family, 0),
     )
     monkeypatch.setattr(
         "baritone_client.common.husbandry.breed_pair",
@@ -174,3 +175,19 @@ def test_a_refused_furnace_click_does_not_abort_the_cycle(world, monkeypatch):
 
     assert world.hunts and result.hunted > 0
     assert result.cooked == 0
+
+
+def test_penned_animals_are_not_counted_as_spare(world, monkeypatch):
+    """The pen's animals are never hunted, so they are not counted as spare either."""
+    from baritone_client.common import pen_guard
+
+    monkeypatch.setattr(pen_guard, "_PENS", {})
+    world.herds = {"cow": 4, "chicken": 3}
+    pen_guard.remember(world, (19, 63, 17), 7)  # cows and chickens stand at x 20..23, z 20: all penned
+
+    livestock_food.run_livestock_food_cycle(world, _state(), prepared_now=0, target=32)
+
+    assert world.hunts == []
+    pen_guard.remember(world, None, 7)
+    livestock_food.run_livestock_food_cycle(world, _state(), prepared_now=0, target=32)
+    assert [hunt[0] for hunt in world.hunts] == ["cow", "chicken"]
