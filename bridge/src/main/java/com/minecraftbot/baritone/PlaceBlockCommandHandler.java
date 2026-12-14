@@ -3,6 +3,7 @@ package com.minecraftbot.baritone;
 import baritone.api.IBaritone;
 import com.google.gson.JsonObject;
 import java.net.Socket;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
@@ -36,6 +37,17 @@ public class PlaceBlockCommandHandler extends AsyncCommandHandler {
         Direction.UP
     };
 
+    // Some items change block ID when placed on a wall or exposed to water.
+    static boolean placementVariant(String item, String expected) {
+        if (item.equals(expected)) return true;
+        if (!item.startsWith("minecraft:")) return false;
+        if (item.equals("minecraft:sponge")) return expected.equals("minecraft:wet_sponge");
+        if (item.equals("minecraft:redstone_torch")) return expected.equals("minecraft:redstone_wall_torch");
+        String suffix = item.endsWith("_hanging_sign") ? "_hanging_sign" : "_sign";
+        return item.endsWith(suffix)
+            && expected.equals(item.substring(0, item.length() - suffix.length()) + "_wall" + suffix);
+    }
+
     @Override
     public CompletableFuture<CommandResult> execute(
             JsonObject params, Minecraft client, IBaritone baritone, Socket clientSocket) {
@@ -67,17 +79,33 @@ public class PlaceBlockCommandHandler extends AsyncCommandHandler {
                     return CommandResult.error("Requested block does not match main hand");
                 }
                 String heldItem = BuiltInRegistries.ITEM.getKey(client.player.getMainHandItem().getItem()).toString();
+                if (params.has("expected_item") && !heldItem.equals(params.get("expected_item").getAsString())) {
+                    return CommandResult.error("Main hand does not match expected_item");
+                }
+                if (params.has("expected_placed_block")) {
+                    String variant = params.get("expected_placed_block").getAsString();
+                    if (!placementVariant(expected[0], variant))
+                        return CommandResult.error("Requested placed variant does not match held block");
+                    expected[0] = variant;
+                }
                 BlockState currentTargetState = client.level.getBlockState(targetPos);
                 if (!currentTargetState.canBeReplaced()) {
                     return CommandResult.error("Target position is already occupied: " + targetPos);
                 }
 
-                // Find a solid neighbor to place against
+                // Find a solid neighbor to place against, or honor an explicit support face.
                 Direction placeFace = Direction.UP;
                 BlockPos placeAgainst = targetPos.below();
                 boolean foundNeighbor = false;
-                
+                if (params.has("support_face")) {
+                    try { placeFace = Direction.valueOf(params.get("support_face").getAsString().toUpperCase(Locale.ROOT)); }
+                    catch (IllegalArgumentException ex) { return CommandResult.error("Invalid support_face"); }
+                    placeAgainst = targetPos.relative(placeFace.getOpposite());
+                    foundNeighbor = !client.level.getBlockState(placeAgainst).canBeReplaced();
+                    if (!foundNeighbor) return CommandResult.error("Requested support face is unavailable");
+                }
                 for (Direction dir : PLACEMENT_SUPPORT_ORDER) {
+                    if (foundNeighbor) break;
                     BlockPos adjacent = targetPos.relative(dir);
                     BlockState adjacentState = client.level.getBlockState(adjacent);
                     if (adjacentState.canBeReplaced()) continue;
@@ -105,6 +133,20 @@ public class PlaceBlockCommandHandler extends AsyncCommandHandler {
                 
                 if (client.player.getEyePosition().distanceTo(hitPos) > client.player.blockInteractionRange()) {
                     return CommandResult.error("Placement face outside interaction reach");
+                }
+                if (params.has("support_face")) {
+                    Vec3 rayEnd = hitPos.add(
+                        -placeFace.getStepX() * 1.0e-4,
+                        -placeFace.getStepY() * 1.0e-4,
+                        -placeFace.getStepZ() * 1.0e-4);
+                    var rayHit = client.level.clip(new net.minecraft.world.level.ClipContext(
+                        client.player.getEyePosition(), rayEnd, net.minecraft.world.level.ClipContext.Block.OUTLINE,
+                        net.minecraft.world.level.ClipContext.Fluid.NONE, client.player));
+                    if (rayHit.getType() != net.minecraft.world.phys.HitResult.Type.BLOCK
+                            || !rayHit.getBlockPos().equals(placeAgainst) || rayHit.getDirection() != placeFace) {
+                        return CommandResult.error("Placement face is not visible on a real block ray");
+                    }
+                    hitPos = rayHit.getLocation();
                 }
                 // Verify item is in hand
                 if (client.player.getMainHandItem().isEmpty()) {

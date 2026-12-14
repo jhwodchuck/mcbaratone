@@ -12,6 +12,18 @@ import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.AbstractFurnaceMenu;
 import net.minecraft.world.inventory.AnvilMenu;
 import net.minecraft.world.inventory.BrewingStandMenu;
+import net.minecraft.world.inventory.StonecutterMenu;
+import net.minecraft.world.inventory.LoomMenu;
+import net.minecraft.world.inventory.CrafterMenu;
+import net.minecraft.world.inventory.LecternMenu;
+import net.minecraft.world.inventory.BeaconMenu;
+import net.minecraft.world.inventory.SmithingMenu;
+import net.minecraft.world.inventory.CartographyTableMenu;
+import net.minecraft.world.inventory.GrindstoneMenu;
+import net.minecraft.world.inventory.ChestMenu;
+import net.minecraft.world.inventory.HopperMenu;
+import net.minecraft.world.inventory.DispenserMenu;
+import net.minecraft.world.inventory.ShulkerBoxMenu;
 import net.minecraft.world.inventory.EnchantmentMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
@@ -28,10 +40,51 @@ final class WorkstationEvidence {
             data.add("enchanting", enchanting(table, player));
         } else if (menu instanceof AnvilMenu anvil) {
             data.addProperty("anvil_level_cost", anvil.getCost());
+            data.addProperty("player_level", player.experienceLevel);
+        } else if (menu instanceof StonecutterMenu stonecutter) {
+            data.addProperty("selected_recipe_index", stonecutter.getSelectedRecipeIndex());
+            data.addProperty("visible_recipe_count", stonecutter.getNumberOfVisibleRecipes());
+            var choices = new JsonArray();
+            var context = net.minecraft.world.item.crafting.display.SlotDisplayContext.fromLevel(player.level());
+            for (var entry : stonecutter.getVisibleRecipes().entries()) {
+                var stack = entry.recipe().optionDisplay().resolveForFirstStack(context);
+                choices.add(ItemStackJsonSerializer.serialize(stack, choices.size()));
+            }
+            data.add("visible_recipes", choices);
+        } else if (menu instanceof LoomMenu loom) {
+            data.addProperty("selected_pattern_index", loom.getSelectedBannerPatternIndex());
+            JsonArray patterns = new JsonArray();
+            loom.getSelectablePatterns().forEach(pattern -> patterns.add(pattern.getRegisteredName()));
+            data.add("selectable_patterns", patterns);
+        } else if (menu instanceof CrafterMenu crafter) {
+            JsonArray disabled = new JsonArray();
+            for (int i = 0; i < 9; i++) disabled.add(crafter.isSlotDisabled(i));
+            data.add("disabled_slots", disabled);
+            data.addProperty("powered", crafter.isPowered());
+        } else if (menu instanceof LecternMenu lectern) {
+            data.addProperty("page", lectern.getPage());
+            data.addProperty("book_present", !lectern.getBook().isEmpty());
+            var book = lectern.getBook();
+            var written = book.get(net.minecraft.core.component.DataComponents.WRITTEN_BOOK_CONTENT);
+            var writable = book.get(net.minecraft.core.component.DataComponents.WRITABLE_BOOK_CONTENT);
+            data.addProperty("page_count", written != null ? written.pages().size() : writable != null ? writable.pages().size() : 0);
+        } else if (menu instanceof BeaconMenu beacon) {
+            data.addProperty("levels", beacon.getLevels());
+            data.addProperty("has_payment", beacon.hasPayment());
+            data.addProperty("primary_effect", beacon.getPrimaryEffect() == null ? "" : beacon.getPrimaryEffect().getRegisteredName());
+            data.addProperty("secondary_effect", beacon.getSecondaryEffect() == null ? "" : beacon.getSecondaryEffect().getRegisteredName());
+        } else if (menu instanceof SmithingMenu smithing) {
+            data.addProperty("has_recipe_error", smithing.hasRecipeError());
+        } else if (menu instanceof CartographyTableMenu) {
+            data.addProperty("workstation", "cartography");
+        } else if (menu instanceof GrindstoneMenu) {
+            data.addProperty("workstation", "grindstone");
         } else if (menu instanceof AbstractFurnaceMenu furnace) {
             data.addProperty("cooking_progress", furnace.getBurnProgress());
             data.addProperty("fuel_progress", furnace.getLitProgress());
             data.addProperty("lit", furnace.isLit());
+        } else if (menu instanceof ChestMenu || menu instanceof HopperMenu || menu instanceof DispenserMenu || menu instanceof ShulkerBoxMenu) {
+            data.addProperty("workstation", "storage");
         } else {
             return;
         }
@@ -51,6 +104,19 @@ final class WorkstationEvidence {
                     .append(':').append(table.levelClue[i]);
             }
         }
+        if (menu instanceof StonecutterMenu stonecutter) {
+            key.append(":recipe:").append(stonecutter.getSelectedRecipeIndex());
+            for (var entry : stonecutter.getVisibleRecipes().entries())
+                key.append('/').append(entry.recipe().optionDisplay().hashCode());
+        }
+        if (menu instanceof LoomMenu loom) key.append(":pattern:").append(loom.getSelectedBannerPatternIndex()).append('/').append(loom.getSelectablePatterns());
+        if (menu instanceof CrafterMenu crafter) {
+            key.append(":powered:").append(crafter.isPowered());
+            for (int i = 0; i < 9; i++) key.append(":disabled:").append(crafter.isSlotDisabled(i));
+        }
+        if (menu instanceof LecternMenu lectern) key.append(":page:").append(lectern.getPage());
+        if (menu instanceof AnvilMenu anvil) key.append(":cost:").append(anvil.getCost());
+        if (menu instanceof BeaconMenu beacon) key.append(":effects:").append(beacon.getPrimaryEffect()).append('/').append(beacon.getSecondaryEffect()).append('/').append(beacon.getLevels());
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
                 .digest(key.toString().getBytes(StandardCharsets.UTF_8)));
@@ -66,7 +132,11 @@ final class WorkstationEvidence {
     static boolean matches(AbstractContainerMenu menu, JsonObject params) {
         var value = params.get("workstation_token");
         return (menu instanceof BrewingStandMenu || menu instanceof EnchantmentMenu
-                || menu instanceof AnvilMenu || menu instanceof AbstractFurnaceMenu)
+                || menu instanceof AnvilMenu || menu instanceof AbstractFurnaceMenu
+                || menu instanceof StonecutterMenu || menu instanceof LoomMenu || menu instanceof CrafterMenu
+                || menu instanceof LecternMenu || menu instanceof BeaconMenu || menu instanceof SmithingMenu
+                || menu instanceof CartographyTableMenu || menu instanceof GrindstoneMenu
+                || menu instanceof ChestMenu || menu instanceof HopperMenu || menu instanceof DispenserMenu || menu instanceof ShulkerBoxMenu)
             && value != null && value.isJsonPrimitive() && value.getAsJsonPrimitive().isString()
             && token(menu).equals(value.getAsString());
     }

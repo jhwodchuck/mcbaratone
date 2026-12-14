@@ -132,6 +132,12 @@ tasks.register("verifyBridgeJarContents") {
         def mixinConfig = zipTree(bridgeJar).matching {
             include "baritone-api-bridge.mixins.json"
         }
+        def editorAccessor = zipTree(bridgeJar).matching {
+            include "com/minecraftbot/baritone/mixin/SignEditorAccess.class"
+        }
+        if (editorAccessor.isEmpty()) {
+            throw new GradleException("Bridge JAR is missing the sign editor accessor")
+        }
         def mixinClass = zipTree(bridgeJar).matching {
             include "com/minecraftbot/baritone/mixin/BlockOptionalMetaMixin.class"
         }

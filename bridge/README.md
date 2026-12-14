@@ -3,6 +3,8 @@
 This Fabric client mod connects a controller to Minecraft 26.2 and Baritone.
 Use the [command reference](COMMANDS.md) to find a route and the
 [workstation guide](WORKSTATIONS.md) for brewing, enchanting and crafting.
+See [utility blocks](UTILITY_BLOCKS.md) for precise interaction, menu controls
+and storage, and [utility jobs](UTILITY_JOBS.md) for opt-in controller workflows.
 The Python helpers in this repository use the TCP contract below.
 
 ## Prerequisites
@@ -30,7 +32,7 @@ Open a terminal in the `bridge/` directory:
 ./gradlew --no-daemon --console=plain build
 ```
 
-The built JAR will be in `build/libs/baritone-api-bridge-1.0.42.jar`.
+The built JAR will be in `build/libs/baritone-api-bridge-1.0.44.jar`.
 
 ## Installation and identification
 
@@ -72,8 +74,8 @@ state, menu, recipe IDs and event cursor.
 ### Mutation safety
 
 The in-memory request ledger covers `place_block`, `place_fire`, `use_bucket`,
-`smelt_items`, `inventory_click`, `interact_block`, `click_recipe` and
-`select_enchantment`. It compares the ID and request contents within the
+`smelt_items`, `inventory_click`, `interact_block`, `click_recipe`,
+`select_enchantment`, `workstation_action`, `minecart_rider` and `edit_sign`. It compares the ID and request contents within the
 running process (up to 4096 entries, ten-minute window). Never rely on it
 across a restart. A disconnect or timeout can follow a successful action.
 Read the result in the world or menu before deciding what remains to do.

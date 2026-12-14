@@ -37,6 +37,7 @@ public class GetScreenCommandHandler extends AsyncCommandHandler {
                 data.addProperty("sync_id", handler.containerId);
                 data.addProperty("cursor_empty", handler.getCarried().isEmpty());
                 data.addProperty("type", handler.getClass().getSimpleName());
+                EditSignCommandHandler.describeEditor(client, data);
 
                 JsonArray slots = new JsonArray();
                 for (int i = 0; i < handler.slots.size(); i++) {
