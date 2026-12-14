@@ -1167,3 +1167,45 @@ def test_the_planner_is_told_never_to_dig_precious_ore_the_trip_is_not_taking(wo
         miner.mine(1, lambda: world.raw_iron)
     assert (diamond in calls[0]) is not wanted
     assert iron not in calls[0]
+
+
+def test_gold_trip_does_not_chase_incidental_vein(world):
+    world.pick_id = "minecraft:iron_pickaxe"
+    coal = "minecraft:coal_ore"
+    world.blocks[(-4, 67, 0)] = coal
+    world.blocks[(10, 61, 2)] = GOLD
+    miner = make_miner(world, gold_trip=True, extra_ores={coal})
+    assert miner.mine(1, lambda: miner.stats.extra_ores) == "quota"
+    assert not any(block == coal for _, block in world.dug)
+    assert miner.retreat() and world.pos == ENTRANCE
+
+
+def test_gold_on_view_edge_is_rechecked_after_advancing(world):
+    world.pick_id = "minecraft:iron_pickaxe"
+    world.blocks[(tm.VIEW_RADIUS, 66, 0)] = GOLD
+    miner = make_miner(world, gold_trip=True)
+    assert miner.mine(1, lambda: miner.stats.extra_ores) == "quota"
+    assert miner.retreat()
+
+
+def test_gold_avoids_bypassed_tunnel_floor(world):
+    world.pick_id = "minecraft:iron_pickaxe"
+    world.blocks[(2, 65, 0)] = GOLD
+    miner = make_miner(world, gold_trip=True)
+    miner.protect_floors([(2, 66, 0)])
+    assert (2, 66, 0) not in miner.own
+    assert miner.mine(1, lambda: 0) == "no reachable gold"
+    assert not world.dug
+
+
+def test_gold_local_search_respects_minimum_on_every_step(world):
+    world.pick_id = "minecraft:iron_pickaxe"
+    world.blocks[(4, 65, 0)] = GOLD
+    miner = make_miner(world, gold_trip=True)
+    miner.min_y = 66
+    assert miner.mine(1, lambda: miner.stats.extra_ores) == "no reachable gold"
+    assert not world.dug
+    world.blocks[(4, 66, 1)] = GOLD
+    assert miner.mine(1, lambda: miner.stats.extra_ores) == "quota"
+    assert min(y for _, y, _ in miner.trail) >= miner.min_y
+    assert world.blocks[(4, 65, 0)] == GOLD
