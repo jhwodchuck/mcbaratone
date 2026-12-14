@@ -1483,10 +1483,10 @@ def defend_or_flee(
         client, assessments, health=health, armor_count=armor_count,
         runtime=runtime, snapshot=snapshot,
     )
-    from .sheltered_alert import hold_sheltered_alert
+    from .standoff import hold_alerts
     from .buried_creeper import check_buried_creeper
     from .ranged_defense import shoot_instead_of_evading
-    decision = hold_sheltered_alert(client, decision, state, assessments)
+    decision = hold_alerts(client, decision, state, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
         decision = check_villager_descent(client, decision, snapshot, assessments)
