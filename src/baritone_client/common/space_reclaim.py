@@ -43,6 +43,7 @@ _KEEP_TOKENS = (
     # progression materials the End run cannot be completed without
     "diamond", "netherite", "emerald", "obsidian", "ender_", "eye_of_ender",
     "blaze_", "ghast_tear", "nether_star", "lapis",
+    "copper_ingot", "raw_copper", "copper_ore",
     "iron_ingot", "raw_iron", "gold_ingot", "raw_gold", "iron_block",
     # anything edible; starvation is the fastest way to lose a run
     "cooked_", "_stew", "_soup", "bread", "apple", "carrot", "potato",

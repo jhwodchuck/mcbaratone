@@ -1,10 +1,9 @@
-"""
-Resource Manager - Inventory monitoring and requirement tracking.
-"""
+"""Resource Manager - Inventory monitoring and requirement tracking."""
 
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
+from ..common.copper import COPPER_INGREDIENTS
 from ..common.tasks import TaskResult
 from .state_manager import Phase
 
@@ -168,6 +167,7 @@ class ResourceManager:
         "minecraft:stone_axe": {"ingredients": [("minecraft:cobblestone", 3), ("minecraft:stick", 2)], "yield": 1},
         "minecraft:stone_shovel": {"ingredients": [("minecraft:cobblestone", 1), ("minecraft:stick", 2)], "yield": 1},
         "minecraft:stone_hoe": {"ingredients": [("minecraft:cobblestone", 2), ("minecraft:stick", 2)], "yield": 1},
+        **COPPER_INGREDIENTS,
         # Iron tools
         "minecraft:iron_pickaxe": {"ingredients": [("minecraft:iron_ingot", 3), ("minecraft:stick", 2)], "yield": 1},
         "minecraft:iron_sword": {"ingredients": [("minecraft:iron_ingot", 2), ("minecraft:stick", 1)], "yield": 1},

@@ -5,6 +5,7 @@ Resource gathering utilities - Wood, stone, ores, and materials.
 import math
 import time
 from typing import Any, Callable, Dict, Optional, Set
+from .copper import COPPER, COPPER_RECIPES
 from .inventory import (
     count_item,
     craft,
@@ -15,7 +16,7 @@ from .inventory import (
 from . import inventory
 _DEFAULT_INVENTORY_ENSURE_RAW_PLANKS = inventory._ensure_raw_planks
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired, TaskResult
-from .furnace_recovery import collect_finished_furnace_output, resume_active_furnace
+from .furnace_recovery import SMELTING_INPUTS, collect_finished_furnace_output, resume_active_furnace
 from .combat import hunt_mobs
 from .navigation import find_nearby_block, goto, goto_xz
 from .movement_recovery import (
@@ -101,6 +102,7 @@ FURNACE_FUEL_SMELTS = {
 PICKAXE_ITEMS = [
     "minecraft:wooden_pickaxe",
     "minecraft:stone_pickaxe",
+    "minecraft:copper_pickaxe",
     "minecraft:iron_pickaxe",
     "minecraft:diamond_pickaxe",
     "minecraft:netherite_pickaxe",
@@ -109,6 +111,7 @@ PICKAXE_ITEMS = [
 PICKAXE_MAX_DAMAGE = {
     "minecraft:wooden_pickaxe": 59,
     "minecraft:stone_pickaxe": 131,
+    "minecraft:copper_pickaxe": 190,
     "minecraft:iron_pickaxe": 250,
     "minecraft:diamond_pickaxe": 1561,
     "minecraft:netherite_pickaxe": 2031,
@@ -116,6 +119,7 @@ PICKAXE_MAX_DAMAGE = {
 _PICKAXE_TIERS = [
     "minecraft:wooden_pickaxe",
     "minecraft:stone_pickaxe",
+    "minecraft:copper_pickaxe",
     "minecraft:iron_pickaxe",
     "minecraft:diamond_pickaxe",
     "minecraft:netherite_pickaxe",
@@ -1154,25 +1158,30 @@ def gather_ores(client, ore_type: str, count: int, timeout: int = 600) -> bool:
             return False
 
         # Initial check for pickaxe - preventing infinite loops after tool wear.
-        # Diamond ore specifically requires iron tier or better.
+        # A copper pickaxe can gather iron, but cannot harvest iron-tier ores.
+        needs_iron = ore_type in {"diamond", "emerald", "redstone", "gold"}
         usable_pickaxes = (
             [
                 "minecraft:iron_pickaxe",
                 "minecraft:diamond_pickaxe",
                 "minecraft:netherite_pickaxe",
             ]
-            if ore_type == "diamond"
+            if needs_iron
             else PICKAXE_ITEMS
         )
+        if ore_type == "copper":
+            usable_pickaxes = [p for p in PICKAXE_ITEMS if p != "minecraft:wooden_pickaxe"]
         if remaining_pickaxe_durability(client, usable_pickaxes) <= 0:
             print("DEBUG: No usable pickaxe at start of gather_ores; preparing one...")
             # Hardcoded stone_pickaxe deadlocked A1 on cobbled_deepslate with
             # no real cobblestone; reuse the helper that falls back to wooden.
-            if ore_type == "diamond":
+            if needs_iron:
                 prepared = ensure_supplies(client, {"minecraft:iron_pickaxe": 1, "minecraft:iron_ingot": 3}, timeout=120).success
+            elif ore_type == "copper":
+                prepared = ensure_supplies(client, {"minecraft:stone_pickaxe": 1}, timeout=120).success
             else:
                 prepared = _ensure_mining_pickaxe(client)
-            if not prepared:
+            if not prepared or (ore_type == "copper" and remaining_pickaxe_durability(client, usable_pickaxes) <= 0):
                 return False
 
         _start_mine_process(client, ORES[ore_type], count + 2)
@@ -2292,6 +2301,8 @@ def _craft_shortfall_with_table(client, item_id: str, shortfall: int) -> bool:
 DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:oak_log": lambda client, qty: gather_wood(client, count=max(_absolute_requirement(client, "minecraft:oak_log", qty, count_item=count_item), 16)),
     "minecraft:cobblestone": lambda client, qty: gather_stone(client, count=max(_absolute_requirement(client, "minecraft:cobblestone", qty, count_item=count_item), 16)),
+    COPPER: lambda client, qty: _smelt_requirement_shortfall(client, COPPER, qty),
+    **{item: (lambda client, qty, item=item: _craft_shortfall_with_table(client, item, qty)) for item in COPPER_RECIPES},
     "minecraft:iron_ingot": lambda client, qty: _smelt_requirement_shortfall(client, "minecraft:iron_ingot", qty),
     "minecraft:diamond": lambda client, qty: gather_ores(client, "diamond", count=max(_absolute_requirement(client, "minecraft:diamond", qty, count_item=count_item), 4)),
     "minecraft:gold_ingot": lambda client, qty: _smelt_requirement_shortfall(client, "minecraft:gold_ingot", qty),
@@ -2464,18 +2475,6 @@ def manage_inventory(client, minimum_free_slots: int = 1) -> bool:
             "minecraft:tuff",
         ],
         [
-            # Copper is mined incidentally on the way to iron and diamond and
-            # has no consumer in any phase, but it was absent from every tier,
-            # so manage_inventory could never reclaim those slots. Live
-            # 2026-08-02: Bot07 carried 640 raw copper (10 permanently locked
-            # stacks) and Bot16 256; all four filled up, aborted the descent,
-            # walked back to a chest and started over -- a roughly hourly cycle
-            # that no amount of clearing by hand survived. Dropped after the
-            # stone tier so a bot mining for iron sheds ore it cannot use
-            # before it sheds building material it can.
-            "minecraft:raw_copper",
-            "minecraft:copper_ore",
-            "minecraft:deepslate_copper_ore",
             "minecraft:cobblestone",
             "minecraft:deepslate",
             "minecraft:cobbled_deepslate",
@@ -2695,9 +2694,9 @@ def _smelt_with_furnace(
     from .automation_utils import get_player_pos
 
     # Map desired output to input
-    input_item = "minecraft:raw_iron"
-    if item_id == "minecraft:gold_ingot":
-        input_item = "minecraft:raw_gold"
+    input_item = SMELTING_INPUTS.get(item_id)
+    if not input_item:
+        return False
 
     # Check what we already have
     current = count_item(client, item_id)
@@ -2716,7 +2715,7 @@ def _smelt_with_furnace(
 
     # Gather input if missing
     if count_item(client, input_item) < needed:
-        ore = "iron" if "iron" in input_item else "gold"
+        ore = input_item.removeprefix("minecraft:raw_")
         if not gather_ores(client, ore, count=needed):
             return False
     if count_item(client, input_item) < needed:

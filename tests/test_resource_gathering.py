@@ -3344,36 +3344,23 @@ def test_survivable_drop_refuses_when_the_fall_would_leave_too_little_health():
     }) is None
 
 
-def test_manage_inventory_can_shed_raw_copper(monkeypatch):
-    """Copper is mined incidentally toward iron but has no consumer.
+def test_manage_inventory_protects_copper_for_equipment(monkeypatch):
+    from baritone_client.common import inventory, space_reclaim
 
-    It was absent from every discard tier, so manage_inventory could never
-    reclaim those slots. Live 2026-08-02: Bot07 carried 640 raw copper -- 10
-    permanently locked stacks -- and all four bots filled up, aborted the
-    descent, walked back to a chest and started over, roughly hourly.
-    """
-    offered = []
-    free = {"slots": 0}
+    stock = {"minecraft:raw_copper": 64, "minecraft:copper_ingot": 24,
+             "minecraft:copper_ore": 2, "minecraft:deepslate_copper_ore": 1}
+    offered = set()
 
-    def fake_drop(_client, candidates, max_stacks=1, retain_counts=None):
-        offered.append(list(candidates))
-        if "minecraft:raw_copper" in candidates:
-            free["slots"] = 3          # shedding copper reclaims the space
-            return 1
+    def fake_drop(_client, candidates, **kwargs):
+        offered.update(candidates)
         return 0
 
-    monkeypatch.setattr(
-        "baritone_client.common.inventory.free_inventory_slots",
-        lambda _client: free["slots"],
-    )
-    monkeypatch.setattr(
-        "baritone_client.common.inventory.drop_items", fake_drop
-    )
-
-    assert resources.manage_inventory(SimpleNamespace(), minimum_free_slots=3) is True
-    assert any("minecraft:raw_copper" in tier for tier in offered), (
-        "copper must be offered to the disposal path"
-    )
+    monkeypatch.setattr(inventory, "free_inventory_slots", lambda _c: 0)
+    monkeypatch.setattr(inventory, "drop_items", fake_drop)
+    monkeypatch.setattr(space_reclaim, "carried_items", lambda _c: stock)
+    assert not resources.manage_inventory(SimpleNamespace(), minimum_free_slots=3)
+    assert offered.isdisjoint(stock)
+    assert all(space_reclaim.is_protected(item) for item in stock)
 
 
 def test_orphaned_decorative_loot_is_storage_eligible():
@@ -3388,15 +3375,10 @@ def test_orphaned_decorative_loot_is_storage_eligible():
     } <= EARLY_GAME_EXCESS_ITEMS
 
 
-def test_copper_is_shed_after_stone_not_before(monkeypatch):
-    """A bot mining for iron should shed unusable ore before usable material."""
-    from baritone_client.common import resources as res
-    import inspect
+def test_copper_can_be_banked_instead_of_dropped():
+    from baritone_client.common.inventory import PROGRESSION_BANK_ITEMS
 
-    src = inspect.getsource(res.manage_inventory)
-    copper = src.index("minecraft:raw_copper")
-    cobble = src.index('"minecraft:cobblestone",\n            "minecraft:deepslate"')
-    assert copper < cobble, "copper should be listed ahead of building stone"
+    assert {"minecraft:raw_copper", "minecraft:copper_ingot"} <= PROGRESSION_BANK_ITEMS
 
 
 def test_building_stone_is_still_retained_in_bulk(monkeypatch):

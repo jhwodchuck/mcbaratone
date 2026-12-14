@@ -3,6 +3,7 @@
 from typing import Dict, Optional, List, Tuple
 import logging
 import time
+from .copper import COPPER, COPPER_RECIPES, RAW_COPPER
 from .armor_swap import swap_armor_in
 from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
@@ -217,22 +218,10 @@ def equip_best_weapon(client, target_type: object = "") -> bool:
     return select_combat_weapon(client, target_type)
 
 
-_ARMOR_RANK = {
-    "leather": 1,
-    "golden": 2,
-    "chainmail": 3,
-    "iron": 4,
-    "diamond": 5,
-    "netherite": 6,
-}
+_ARMOR_RANK = {"leather": 1, "golden": 2, "copper": 3, "chainmail": 3, "iron": 4, "diamond": 5, "netherite": 6}
 _ARMOR_PIECES = ("helmet", "chestplate", "leggings", "boots")
 MIN_COMBAT_ARMOR_DURABILITY = 64
-_PLAYER_ARMOR_CONTAINER_SLOTS = {
-    "helmet": 5,
-    "chestplate": 6,
-    "leggings": 7,
-    "boots": 8,
-}
+_PLAYER_ARMOR_CONTAINER_SLOTS = {"helmet": 5, "chestplate": 6, "leggings": 7, "boots": 8}
 
 
 def _armor_identity(item_id: str):
@@ -362,6 +351,12 @@ def equip_best_armor(client) -> int:
             if not identity or identity[1] != piece or item.get("count", 0) <= 0:
                 continue
             remaining = _remaining_durability(item)
+            # A nearly broken higher tier would immediately trigger another
+            # recovery run. Leave a serviceable copper piece in place.
+            if (current_identity and current_identity[0] == "copper"
+                    and (current_remaining is None or current_remaining >= MIN_COMBAT_ARMOR_DURABILITY)
+                    and remaining is not None and remaining < MIN_COMBAT_ARMOR_DURABILITY):
+                continue
             candidates.append((identity[2], remaining or 0, item))
         if not candidates:
             continue
@@ -605,6 +600,7 @@ def _wood_recipe(wood: str, plank_slots, stick_slots, output: int) -> Dict:
 # bookshelf, enchanting table), nether line (flint and steel, blaze powder,
 # eye of ender), and dragon-fight ranged gear (bow, arrow) plus ladders.
 _MANUAL_GRID_RECIPES: Dict[str, Dict] = {
+    **{item: {"placements": slots} for item, slots in COPPER_RECIPES.items()},
     # Two planks stacked vertically -> four sticks. Sticks are otherwise
     # auto_craft-only, so a dirty/left-open crafting-table grid (e.g. right
     # after a manual bucket craft) made "all methods failed for minecraft:stick"
@@ -1403,6 +1399,7 @@ EARLY_GAME_EXCESS_ITEMS = {
 # expedition. Whole stacks are deposited while ``retain_counts`` keeps one
 # working loadout and a bounded food/fuel reserve carried.
 PROGRESSION_BANK_ITEMS = EARLY_GAME_EXCESS_ITEMS | {
+    COPPER, RAW_COPPER,
     "minecraft:raw_iron",
     "minecraft:iron_ingot",
     "minecraft:raw_gold",

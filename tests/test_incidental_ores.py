@@ -23,9 +23,17 @@ def stock(monkeypatch):
 def test_with_nothing_held_every_kind_is_wanted_but_diamond_and_emerald_need_iron(stock):
     stone = io.wanted_ores(object(), object(), iron_tier=False)
     iron = io.wanted_ores(object(), object(), iron_tier=True)
-    assert stone == io.WANTS["lapis"].ores | io.WANTS["coal"].ores
+    assert stone == io.WANTS["lapis"].ores | io.WANTS["coal"].ores | io.WANTS["copper"].ores
     assert iron == stone | io.WANTS["diamond"].ores | io.WANTS["emerald"].ores
-    assert not any("redstone" in ore or "copper" in ore for ore in iron), "no phase uses them"
+    assert not any("redstone" in ore for ore in iron)
+
+
+def test_copper_cap_combines_ore_and_ingots_at_home_and_in_pack(stock):
+    stock["carried"].update({"minecraft:raw_copper": 12, "minecraft:copper_ingot": 8})
+    stock["banked"].update({"minecraft:raw_copper": 40, "minecraft:copper_ingot": 3})
+    assert io.WANTS["copper"].ores <= io.wanted_ores(object(), object(), iron_tier=False)
+    stock["banked"]["minecraft:copper_ingot"] += 1
+    assert io.WANTS["copper"].ores.isdisjoint(io.wanted_ores(object(), object(), iron_tier=True))
 
 
 @pytest.mark.parametrize("carried, banked, wanted", [

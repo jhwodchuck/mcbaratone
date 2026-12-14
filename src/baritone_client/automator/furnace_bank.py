@@ -39,6 +39,7 @@ SMELTS: Tuple[Tuple[str, str], ...] = (
     ("minecraft:mutton", "minecraft:cooked_mutton"),
     ("minecraft:chicken", "minecraft:cooked_chicken"),
     ("minecraft:potato", "minecraft:baked_potato"),
+    ("minecraft:raw_copper", "minecraft:copper_ingot"),
 )
 FUELS = ("minecraft:coal", "minecraft:charcoal")
 #: Carrying this many raw items is worth a visit before the booked one.
@@ -151,7 +152,9 @@ def _fuel(client: Any, state: Any) -> Optional[str]:
 
 def _stock_up(client: Any, state: Any) -> None:
     """Fetch raw stock home storage holds and the pack does not."""
-    for raw, _product in SMELTS[:2]:
+    for raw, product in SMELTS:
+        if not product.endswith("_ingot"):
+            continue
         if not _count(client, raw) and _stored(state, raw):
             _withdraw(client, state, raw, FETCH_RAW)
 

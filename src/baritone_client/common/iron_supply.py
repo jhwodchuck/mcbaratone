@@ -85,7 +85,7 @@ def _recover_no_iron_progress(client: Any, state: Any, snapshot: Mapping[str, An
     action = cursor % 3
     if action == 0:
         pickaxes = (
-            "minecraft:wooden_pickaxe", "minecraft:stone_pickaxe",
+            "minecraft:wooden_pickaxe", "minecraft:stone_pickaxe", "minecraft:copper_pickaxe",
             "minecraft:iron_pickaxe", "minecraft:diamond_pickaxe",
             "minecraft:netherite_pickaxe",
         )

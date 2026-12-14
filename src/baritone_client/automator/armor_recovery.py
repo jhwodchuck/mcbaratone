@@ -9,8 +9,8 @@ no armour at all and died over and over.
 
 Recovery, cheapest first:
 
-1. Missing pieces from storage near home (diamond, then iron, then
-   chainmail), within reach of the player's level, then wear them.
+1. Missing pieces from storage near home, best material first, within
+   reach of the player's level, then wear them.
 2. Iron ingots or raw iron from the same storage for pieces still missing.
 3. Carried raw iron smelted at the home furnace.
 4. Digging exposed iron ore near the player's own level (never a shaft
@@ -32,7 +32,7 @@ from ..common.navigation import allow_recovery_navigation
 SLOTS = ("helmet", "chestplate", "leggings", "boots")
 #: Wearable replacements per slot, best first.
 SLOT_ITEMS = {
-    slot: tuple(f"minecraft:{tier}_{slot}" for tier in ("diamond", "iron", "chainmail"))
+    slot: tuple(f"minecraft:{tier}_{slot}" for tier in ("netherite", "diamond", "iron", "chainmail", "copper"))
     for slot in SLOTS
 }
 #: Iron cost of the iron piece for each slot.
@@ -101,12 +101,15 @@ def empty_slots(client: Any) -> list[str]:
 
 def iron_still_needed(client: Any) -> int:
     """Ingots needed for iron pieces covering empty, uncarried slots."""
-    need = 0
-    for slot in empty_slots(client):
-        if any(_count(client, item) > 0 for item in SLOT_ITEMS[slot]):
-            continue
-        need += IRON_COST[slot]
-    return max(0, need - _count(client, IRON_INGOT))
+    from .armor_upkeep import ARMOR_PLAN, armor_recipes
+
+    slots = empty_slots(client)
+    targets = [(piece, cost) for piece, cost in ARMOR_PLAN
+               if (slot := piece.rsplit("_", 1)[-1]) in slots
+               and not any(_count(client, item) for item in SLOT_ITEMS[slot])]
+    copper_cost = sum(cost for piece, cost in armor_recipes(client, targets)
+                      if piece.startswith("minecraft:copper_"))
+    return max(0, sum(cost for _, cost in targets) - copper_cost - _count(client, IRON_INGOT))
 
 
 def _home(state: Any):
@@ -332,7 +335,7 @@ def recover_armor_materials(client: Any, state: Any, *, now: Optional[float] = N
 
     current = time.time() if now is None else float(now)
     notes = []
-    if not empty_slots(client):
+    if not empty_slots(client) or not iron_still_needed(client):
         return ""
     try:
         if _ready(state, "storage", STORAGE_INTERVAL, current):
@@ -340,7 +343,7 @@ def recover_armor_materials(client: Any, state: Any, *, now: Optional[float] = N
             fetched = _recover_from_storage(client, state)
             if fetched:
                 notes.append("fetched " + ", ".join(fetched))
-        smelted = _smelt_raw_iron(client, state)
+        smelted = _smelt_raw_iron(client, state) if iron_still_needed(client) else 0
         if smelted:
             notes.append(f"smelted {smelted} iron")
         if _mining_allowed(client, state, current):

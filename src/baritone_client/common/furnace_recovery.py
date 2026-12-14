@@ -5,7 +5,14 @@ from __future__ import annotations
 import time
 from typing import Optional
 
+from .copper import COPPER, IRON, RAW_COPPER
 from .inventory import count_item
+
+SMELTING_INPUTS = {
+    IRON: "minecraft:raw_iron",
+    "minecraft:gold_ingot": "minecraft:raw_gold",
+    COPPER: RAW_COPPER,
+}
 
 
 def collect_finished_furnace_output(
@@ -68,11 +75,9 @@ def collect_finished_furnace_output(
     except (KeyError, TypeError, ValueError):
         return False
 
-    input_item = (
-        "minecraft:raw_gold"
-        if output_item == "minecraft:gold_ingot"
-        else "minecraft:raw_iron"
-    )
+    input_item = SMELTING_INPUTS.get(output_item)
+    if not input_item:
+        return False
     for candidate in candidates:
         if distance_to(candidate) > 4.5 and not harness_ops.move_near(
             client,

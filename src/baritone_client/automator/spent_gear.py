@@ -30,7 +30,7 @@ from typing import Any, Iterable, List, Set, Tuple
 ARROWS = frozenset({"minecraft:arrow", "minecraft:spectral_arrow", "minecraft:tipped_arrow"})
 #: Armour retired by wear. Leather boots stop freezing and gold is the piglin
 #: ward, so a carried leather or golden piece is never retired, however worn.
-RETIRED_ARMOR = frozenset({"chainmail", "iron", "diamond", "netherite"})
+RETIRED_ARMOR = frozenset({"copper", "chainmail", "iron", "diamond", "netherite"})
 #: Home bounds, the same as the spoil purge and the prep's storage gate.
 HOME_RADIUS = 32.0
 HOME_VERTICAL = 8.0

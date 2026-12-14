@@ -719,7 +719,7 @@ class AdaptiveScheduler:
                 result = OpportunityResult(opportunity, *iron_stockpile.run_mining_job(
                     self.client, self.state, opportunity.kind, self._cooldown_ready))
             elif opportunity.kind is OpportunityKind.ARMOR_UPKEEP:
-                result = OpportunityResult(opportunity, *armor_upkeep.run_armor_upkeep(self.client, self.state))
+                result = OpportunityResult(opportunity, *armor_upkeep.run_opportunity(self.client, self.state, opportunity))
             elif opportunity.kind is OpportunityKind.BASE_WALL:
                 result = OpportunityResult(opportunity, *house_upkeep.run_wall_upkeep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.ANIMAL_PEN:

@@ -219,6 +219,7 @@ def move_near(client, x, y, z, timeout=20.0) -> bool:
 _TOOL_MATERIALS = {
     "wooden": "_planks",
     "stone": "minecraft:cobblestone",
+    "copper": "minecraft:copper_ingot",
     "iron": "minecraft:iron_ingot",
     "golden": "minecraft:gold_ingot",
     "diamond": "minecraft:diamond",
@@ -227,6 +228,7 @@ _TOOL_TYPES = ("pickaxe", "axe", "shovel", "sword", "hoe")
 
 _ARMOR_MATERIALS = {
     "leather": "minecraft:leather",
+    "copper": "minecraft:copper_ingot",
     "iron": "minecraft:iron_ingot",
     "golden": "minecraft:gold_ingot",
     "diamond": "minecraft:diamond",

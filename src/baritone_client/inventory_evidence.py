@@ -13,7 +13,7 @@ def unwrap_inventory(payload: Any) -> Optional[Dict[str, Any]]:
     """Return the inventory data object from a bridge response envelope."""
     if not isinstance(payload, dict):
         return None
-    if payload.get("error") or payload.get("status") == "error":
+    if payload.get("success") is False or payload.get("error") or payload.get("status") == "error":
         return None
     # The bridge marks reads that were not obtained from the current player
     # snapshot explicitly.  Such a response must not become inventory
@@ -24,7 +24,7 @@ def unwrap_inventory(payload: Any) -> Optional[Dict[str, Any]]:
     if isinstance(data, dict) and any(
         key in data for key in (*_SECTIONS, *_GENERIC_SECTIONS)
     ):
-        if data.get("snapshot_valid") is False:
+        if data.get("success") is False or data.get("snapshot_valid") is False:
             return None
         return data
     return payload
