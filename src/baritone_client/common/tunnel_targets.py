@@ -44,9 +44,18 @@ def gold_batch(miner, view, here, protected_floors, backtracks):
             targets.append(cell)
             if len(targets) == 12:
                 break
-    path = gold_path(view, here, targets, miner.own, miner.surface_y, protected_floors, miner.min_y)
+    # A single cost search over all veins can repeatedly switch direction
+    # to favour cheap movement through yesterday's tunnel. Try the nearest
+    # vein first, then one bounded search over all other directions.
+    def search(group):
+        return gold_path(view, here, group, miner.own, miner.surface_y, protected_floors, miner.min_y)
+
+    path = search(targets[:1])
+    alternate = not path and len(targets) > 1
+    if alternate:
+        path = search(targets[1:])
     print(f"TUNNEL MINER: gold search from {here} nearest={targets[0]} "
-          f"groups={len(targets)} next={path[-1].to if path else None} backtracks={backtracks}")
+          f"groups={len(targets)} alternate={alternate} next={path[-1].to if path else None} backtracks={backtracks}")
     return path, None
 
 

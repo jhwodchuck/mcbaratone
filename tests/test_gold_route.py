@@ -108,3 +108,21 @@ def test_successive_batches_reach_view_of_vein_without_cutting_return_stairs(tar
             own.update(move.required)
         here = path[-1].to
     pytest.fail("did not approach the gold vein")
+
+
+def test_cheap_existing_gallery_cannot_win_over_reachable_deep_vein():
+    from types import SimpleNamespace
+    from baritone_client.common.tunnel_targets import gold_batch
+
+    view = terrain()
+    own = set(OWN)
+    for x in range(-4, 0):
+        for y in (2, 3):
+            own.add((x, y, 0))
+            del view.voxels[x, y, 0]
+    targets = [(11, -6, 0), (-30, 2, 0)]
+    miner = SimpleNamespace(own=own, surface_y=SURFACE, min_y=-16,
+                            _targets_by_cost=lambda here: targets, _count=lambda item: 10)
+    floors = {(x, 1, 0) for x in range(-4, 1)}
+    path, stop = gold_batch(miner, view, HERE, floors, 0)
+    assert not stop and path and path[-1].to[0] > 0 and path[-1].to[1] < 0
