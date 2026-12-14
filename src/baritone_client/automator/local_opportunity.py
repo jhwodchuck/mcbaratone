@@ -31,6 +31,7 @@ class OpportunityKind(str, Enum):
     HOUSE_UPKEEP = "house_upkeep"
     BASE_WALL = "base_wall"
     ANIMAL_PEN = "animal_pen"
+    WORKSTATION = "workstation"
     GEAR_RECYCLING = "gear_recycling"
     PACK_UPKEEP = "pack_upkeep"
     BOW_KIT = "bow_kit"
@@ -74,6 +75,7 @@ JOB_COOLDOWNS = {
     # A full survey is 168 get_block round-trips; unlike armour this is
     # not urgent survival work, so it can wait far longer between checks.
     OpportunityKind.HOUSE_UPKEEP: 600.0,
+    OpportunityKind.WORKSTATION: 300.0,
     OpportunityKind.GEAR_RECYCLING: 300.0,
     OpportunityKind.BASE_WALL: 300.0,
     OpportunityKind.ANIMAL_PEN: 300.0,
