@@ -52,6 +52,8 @@ SCORE = 100
 FENCES_NEEDED = 4 * (SIZE - 1) - 1
 FAIL_RETRY_SECONDS = 3600.0
 NO_SITE_RETRY_SECONDS = 86400.0
+#: Bumped when the site search changes: a no-site back-off from an older search is retried.
+SITE_RULE = 2
 DONE_RECHECK_SECONDS = 6 * 3600.0
 STICK = "minecraft:stick"
 #: Rock the earthwork digs like earth (old cobblestone paths and pillars included).
@@ -252,6 +254,8 @@ def pen_due(state: Any, *, now: Optional[float] = None) -> bool:
     """A pass is due once any back-off or re-check is up."""
     record = _custom(state).get(KEY, {})
     record = record if isinstance(record, Mapping) else {}
+    if record.get("origin") is None and record.get("site_rule") != SITE_RULE:
+        return True  # no site yet, and the last search used an older rule
     return (time.time() if now is None else float(now)) >= _number(record, "next_check")
 
 
@@ -508,8 +512,15 @@ def run_animal_pen(client: Any, state: Any, *, now: Optional[float] = None) -> T
         return False, "no persisted house origin", 0, 0
     origin = origin_of(state)
     if origin is None:
-        goto(client, house[0] + 3, house[1] + 1, house[2] - 3, timeout=60, tolerance=4.0)
+        from ..common.food_supply import _base_anchor
+
+        # Look from the anchor: the view is a cube around the player, and every
+        # site must lie within MAX_FROM_HOME of the anchor. Live A1 2026-12-13:
+        # looking from north of the house missed the only site, south of it.
+        anchor = _base_anchor(state) or house
+        goto(client, *anchor, timeout=60, tolerance=2.0)
         site = _choose_site(client, state, house)
+        record["site_rule"] = SITE_RULE
         if site is None:
             record["next_check"] = current + NO_SITE_RETRY_SECONDS
             detail = f"no level {SIZE}x{SIZE} site within {MAX_FROM_HOME:.0f} m of home"
