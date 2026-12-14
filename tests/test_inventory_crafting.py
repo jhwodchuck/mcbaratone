@@ -1431,6 +1431,10 @@ def test_manual_grid_recipe_shapes_match_vanilla():
         f"minecraft:{wood}_door": {f"minecraft:{wood}_planks": 6}
         for wood in door_woods
     }
+    # The animal pen's fences and gate, in the same literal plank family.
+    for wood in door_woods:
+        expected_counts[f"minecraft:{wood}_fence"] = {f"minecraft:{wood}_planks": 4, "minecraft:stick": 2}
+        expected_counts[f"minecraft:{wood}_fence_gate"] = {f"minecraft:{wood}_planks": 2, "minecraft:stick": 4}
     expected_counts.update({
         # BOOT_SEQUENCE infrastructure and the starter-house entryway.
         "minecraft:furnace": {"minecraft:cobblestone": 8},
@@ -2360,3 +2364,38 @@ def test_clear_occluded_chest_face_never_breaks_machinery_or_lighting():
     client = SimpleNamespace(transport=Transport())
     inv._clear_occluded_chest_face(client, (579, 80, -309), "minecraft:chest")
     assert broken == []
+
+
+def _grid(item_id):
+    """The 3x3 grid of a manual recipe as rows of short names ('.' for empty)."""
+    cells = ["."] * 9
+    for selector, slot in inventory._MANUAL_GRID_RECIPES[item_id]["placements"]:
+        cells[slot - 1] = "S" if selector == "minecraft:stick" else "P" if selector.endswith("_planks") else "?"
+    return ["".join(cells[row * 3:row * 3 + 3]) for row in range(3)]
+
+
+@pytest.mark.parametrize("wood", ["oak", "birch", "spruce", "dark_oak"])
+def test_fence_and_gate_recipes_have_the_vanilla_shapes(wood):
+    # Live A1 2026-12-13: the bridge had no fence recipe ("Recipe not found"),
+    # so the animal pen could not get past its earthwork.
+    assert _grid(f"minecraft:{wood}_fence") == ["...", "PSP", "PSP"]
+    assert _grid(f"minecraft:{wood}_fence_gate") == ["...", "SPS", "SPS"]
+    assert inventory._MANUAL_GRID_RECIPES[f"minecraft:{wood}_fence"]["output"] == 3
+    assert inventory._MANUAL_GRID_RECIPES[f"minecraft:{wood}_fence_gate"]["output"] == 1
+    assert _grid(f"minecraft:{wood}_door") == ["PP.", "PP.", "PP."]
+    assert inventory._MANUAL_GRID_RECIPES[f"minecraft:{wood}_door"]["output"] == 3
+
+
+def test_a_pen_ring_of_fences_is_crafted_on_the_grid_without_native_recipes(monkeypatch):
+    driven = []
+    transport = DummyTransport()
+    client = DummyClient(transport)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: bool(driven))
+    monkeypatch.setattr(inventory, "count_item", lambda _c, item: 1 if item == "minecraft:crafting_table" else 0)
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
+    monkeypatch.setattr(harness_ops, "craft_recipe_manual",
+                        lambda _c, item, _p, crafts=1, output_per_recipe=1: driven.append((item, crafts, output_per_recipe)) or True)
+    assert inventory.craft(client, "minecraft:oak_fence", 23) is True
+    assert driven == [("minecraft:oak_fence", 8, 3)]
+    assert not [route for route, _payload in transport.calls if route in ("craft", "auto_craft")]
