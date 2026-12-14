@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 Position = Tuple[int, int, int]
@@ -52,6 +52,8 @@ DIGGABLE_ROCK = frozenset({
     "minecraft:calcite", "minecraft:cobblestone", "minecraft:mossy_cobblestone",
     "minecraft:cobbled_deepslate",
 })
+#: Growing crops count as dug: nothing to clear above a planted bed.
+CROPS = frozenset({"minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots"})
 #: Fill and floor blocks, in using order: cobblestone from home, then dug dirt.
 FILL_BLOCKS = ("minecraft:cobblestone", "minecraft:dirt")
 
@@ -65,7 +67,9 @@ class Blueprint:
     ``height`` blocks of head room above the floor. The approach is the
     column ``approach_dx`` just north of the footprint, and the one beyond.
     ``supply(client, state, block, wanted)`` makes the blocks carried and
-    returns how many are.
+    returns how many are. A block at ``dy`` 0 replaces the floor there.
+    ``accepts`` lists, per block, what already standing counts as built
+    (grass for a soil cell, say). ``max_earthwork`` caps the cut and fill.
     """
 
     key: str
@@ -76,6 +80,8 @@ class Blueprint:
     approach_dx: int
     blocks: Tuple[Tuple[int, int, int, str], ...]
     supply: Callable[[Any, Any, str, int], int]
+    accepts: Mapping[str, frozenset] = field(default_factory=dict)
+    max_earthwork: int = MAX_EARTHWORK
 
 
 # --- record ---------------------------------------------------------------------
@@ -140,7 +146,7 @@ def _level(blueprint: Blueprint, columns, approach, ground, hard, anchor_y) -> O
         if any(y0 < y <= y0 + blueprint.height for c in columns for y in hard.get(c, ())):
             continue  # trees and placed blocks are not dug
         earthwork = sum(abs(h - y0) for h in heights)
-        if earthwork <= MAX_EARTHWORK and (best is None or earthwork < best[0]):
+        if earthwork <= blueprint.max_earthwork and (best is None or earthwork < best[0]):
             best = (earthwork, y0)
     return best
 
@@ -254,28 +260,29 @@ def plan(blueprint: Blueprint, origin: Position, low: Iterable[Sequence[int]] = 
     x, y, z = origin
     cells: List[Cell] = [((hx, cy, hz), "dig", "") for hx, hz, ground in (tuple(map(int, c)) for c in high)
                          for cy in range(ground, y, -1)]
+    own_floor = {(x + dx, y, z + dz) for dx, dy, dz, _block in blueprint.blocks if dy == 0}
     cells += [((lx, cy, lz), "fill", "") for lx, lz, ground in (tuple(map(int, c)) for c in low)
-              for cy in range(ground + 1, y + 1)]
-    filled = {cell for cell, _role, _block in cells}
+              for cy in range(ground + 1, y + 1) if (lx, cy, lz) not in own_floor]
+    filled = {cell for cell, _role, _block in cells} | own_floor
     cells += [((x + dx, y, z + dz), "floor", "") for dx in range(blueprint.width) for dz in range(blueprint.depth)
               if (x + dx, y, z + dz) not in filled]
     cells += [((x + dx, y + dy, z + dz), "block", block) for dx, dy, dz, block in blueprint.blocks]
     return cells
 
 
-def matches(block: str, role: str, want: str) -> bool:
+def matches(block: str, role: str, want: str, accepts: Mapping[str, frozenset] = {}) -> bool:
     from ..common import harness_ops
     from .storehouse import _soft
 
     if role == "dig":
-        return _soft(block)
+        return _soft(block) or block in CROPS
     if role in ("floor", "fill"):
         return harness_ops._is_solid_support_block(block) and not any(
             token in block for token in ("leaves", "_log", "torch"))
-    return block == want
+    return block == want or block in accepts.get(want, ())
 
 
-def survey(client: Any, cells: List[Cell]) -> Tuple[List[Cell], int, str]:
+def survey(client: Any, cells: List[Cell], accepts: Mapping[str, frozenset] = {}) -> Tuple[List[Cell], int, str]:
     """``(missing cells, cells already right, unreadable reason)``."""
     from .storehouse import _block
 
@@ -284,7 +291,7 @@ def survey(client: Any, cells: List[Cell]) -> Tuple[List[Cell], int, str]:
         block = _block(client, cell)
         if not block or block == "minecraft:void_air":
             return missing, done, f"unverified cell at {cell}"
-        if matches(block, role, want):
+        if matches(block, role, want, accepts):
             done += 1
         else:
             missing.append((cell, role, want))
@@ -297,6 +304,25 @@ def carried_fill(client: Any) -> List[str]:
     counts = get_inventory(client)
     return [item for item in FILL_BLOCKS if isinstance(counts, Mapping)
             and type(counts.get(item)) is int and counts[item] > 0]
+
+
+def stock(client: Any, state: Any, item: str, wanted: int, label: str = "BUILD") -> int:
+    """Top ``item`` up from home storage to ``wanted`` carried; return how many are carried."""
+    from ..common.food_supply import _base_anchor
+    from ..common.home_respawn import withdraw_from_home_containers
+    from ..common.inventory import count_item
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    carried = count_item(client, item)
+    anchor = _base_anchor(state)
+    if carried < wanted and anchor is not None:
+        try:
+            withdraw_from_home_containers(client, state, item, wanted, origin=anchor, radius=HOME_RADIUS,
+                                          max_vertical=HOME_VERTICAL, recovery=True)
+        except Exception as exc:
+            print(f"{label}: could not fetch {item.split(':')[-1]} ({exc})")
+        carried = count_item(client, item)
+    return carried
 
 
 def fetch_fill(client: Any, state: Any, wanted: int, label: str = "BUILD") -> None:
@@ -357,7 +383,7 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
             current = _block(client, cell)
             if not current or current == "minecraft:void_air":
                 return done, f"unverified cell at {cell}"
-            if matches(current, role, want):
+            if matches(current, role, want, blueprint.accepts):
                 continue
             if role == "dig" or not (_soft(current) or "water" in current):
                 break_house_block(client, *cell, current)
@@ -367,7 +393,8 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
                         return done, f"could not dig out {current.split(':')[-1]} at {cell}"
                     done += 1
                     continue
-            if not base.robust_place(client, *cell, material) or not matches(_block(client, cell), role, want):
+            if not base.robust_place(client, *cell, material) or not matches(_block(client, cell), role, want,
+                                                                             blueprint.accepts):
                 return done, f"could not place {material.split(':')[-1]} at {cell}"
             done += 1
     finally:
@@ -405,12 +432,12 @@ def run(client: Any, state: Any, blueprint: Blueprint, *, now: Optional[float] =
         print(f"{label}: site chosen at {origin} ({len(high)} column(s) to cut, {len(low)} to fill)")
     cells = plan(blueprint, origin, record.get("low", ()), record.get("high", ()))
     goto(client, origin[0] + blueprint.approach_dx, origin[1] + 1, origin[2] - 2, timeout=60, tolerance=4.0)
-    missing, before, unreadable = survey(client, cells)
+    missing, before, unreadable = survey(client, cells, blueprint.accepts)
     if unreadable:
         record["next_check"] = current + FAIL_RETRY_SECONDS
         return False, unreadable, before, before
-    placed, stop = (lay(client, state, blueprint, missing[:BATCH], set(cells_of(blueprint, origin)))
-                    if missing else (0, ""))
+    keep_off = {(origin[0] + dx, origin[1] + dy, origin[2] + dz) for dx, dy, dz, _b in blueprint.blocks if dy > 0}
+    placed, stop = lay(client, state, blueprint, missing[:BATCH], keep_off) if missing else (0, "")
     after = before + placed
     finished = not stop and len(missing) <= BATCH
     record.update(finished=finished, last_run=current, built=after,
@@ -425,4 +452,4 @@ def run(client: Any, state: Any, blueprint: Blueprint, *, now: Optional[float] =
 
 
 __all__ = ["Blueprint", "REGISTRY", "cells_of", "due", "find_site", "origin_of", "plan", "record_of",
-           "register", "run"]
+           "register", "run", "stock"]

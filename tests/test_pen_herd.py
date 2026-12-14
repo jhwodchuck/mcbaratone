@@ -249,11 +249,71 @@ def test_bred_parents_rest_before_breeding_again(monkeypatch):
 
 def test_a_stocked_pen_leads_no_more_animals_and_a_full_one_breeds_no_more(monkeypatch):
     paddock = Paddock(monkeypatch)
-    for dx in range(pen_herd.FAMILY_CAP):
-        paddock.add("pig", 101.5 + dx % 5, 102.5 + dx // 5)
+    for dx in range(pen_herd.FAMILY_CAP):  # a breeding stock and its young: nothing to cull yet
+        paddock.add("pig", 101.5 + dx % 5, 102.5 + dx // 5, baby=dx >= pen_herd.KEEP_ADULTS)
     paddock.add("pig", 103.5, 85.5)
     (progress, detail, _b, _a), _record = _tend(paddock)
     assert not progress and "the pen is full" in detail and paddock.fed == []
+
+
+# --- culling for meat -------------------------------------------------------------
+
+def _fill(paddock, kind, count, babies=0):
+    return [paddock.add(kind, 101.5 + n % 5, 101.5 + (len(paddock.animals) // 5) % 5, baby=n < babies)
+            for n in range(count)]
+
+
+@pytest.fixture
+def fights(monkeypatch):
+    calls = []
+
+    def fight(client, target_id, **kwargs):
+        calls.append((target_id, kwargs, fights.paddock.gate_open))
+        return fights.kill and bool(fights.paddock.animals.pop(target_id, None))
+
+    fights.kill = True
+    monkeypatch.setattr(combat, "safe_combat", fight)
+    return fights, calls
+
+
+def test_a_full_kind_gives_up_one_adult_inside_the_shut_pen(monkeypatch, fights):
+    holder, calls = fights
+    paddock = holder.paddock = Paddock(monkeypatch)
+    pigs = _fill(paddock, "pig", pen_herd.FAMILY_CAP)
+    (progress, detail, before, after), _record = _tend(paddock)
+    assert progress and "culled a pig for meat" in detail and (before, after) == (6, 5)
+    assert [target for target, _k, _gate in calls] == [pigs[-1]] and calls[0][1]["purpose"] == "pen_cull"
+    assert calls[0][2] is False  # nothing wanders out during the fight
+    assert paddock.fed == [] and not paddock.gate_open and not _yard(*paddock.me[::2])
+
+
+def test_culling_stops_at_the_breeding_stock(monkeypatch, fights):
+    holder, calls = fights
+    paddock = holder.paddock = Paddock(monkeypatch)
+    _fill(paddock, "pig", pen_herd.FAMILY_CAP, babies=pen_herd.FAMILY_CAP - pen_herd.KEEP_ADULTS - 1)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert progress and len([a for a in paddock.penned("pig") if not a["is_baby"]]) == pen_herd.KEEP_ADULTS
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert len(calls) == 1 and "culled" not in detail
+
+
+def test_a_full_pen_culls_its_biggest_herd(monkeypatch, fights):
+    holder, calls = fights
+    paddock = holder.paddock = Paddock(monkeypatch, pack={WHEAT: 8})
+    _fill(paddock, "sheep", 2)
+    cows = _fill(paddock, "cow", pen_herd.FAMILY_CAP - 1)
+    _fill(paddock, "pig", pen_herd.PEN_CAP - 2 - len(cows), babies=2)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert progress and "culled a cow" in detail and calls[0][0] in cows
+
+
+def test_a_cull_that_kills_nothing_says_so_and_leaves_the_gate_shut(monkeypatch, fights):
+    holder, _calls = fights
+    holder.kill = False
+    paddock = holder.paddock = Paddock(monkeypatch)
+    _fill(paddock, "pig", pen_herd.FAMILY_CAP)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and "still alive" in detail and not paddock.gate_open
 
 
 # --- hunts leave the pen alone ----------------------------------------------------

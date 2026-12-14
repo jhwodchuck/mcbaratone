@@ -5,6 +5,8 @@ player holding their breeding food (pigs a carrot, cows and sheep wheat,
 chickens seeds) from up to about ten blocks, and stop following once the
 food is put away. One pass does one thing:
 
+* **cull** one adult of a kind that has filled its places, never below
+  ``KEEP_ADULTS`` adults, so the pen goes on yielding meat; or
 * **breed** two penned adults of one kind when the breeding cool-down is up
   and the pen has room, waiting for the calf; or
 * **lure** one wild adult in, while no kind in the pen has a breeding pair:
@@ -46,6 +48,8 @@ STEP = 4.0
 MAX_LEAD_STEPS = 60
 #: Room in a 5x5 yard: no kind is bred past FAMILY_CAP, nor the pen past PEN_CAP.
 FAMILY_CAP = 6
+#: A full kind is culled down to this many adults: a breeding pair and a spare.
+KEEP_ADULTS = 3
 PEN_CAP = 12
 #: Minecraft parents cannot breed again for five minutes.
 BREED_COOLDOWN = 330.0
@@ -120,10 +124,25 @@ def _find(client: Any, entity_id: Any) -> Optional[dict]:
 
 # --- choosing ---------------------------------------------------------------------
 
+def _cull(penned: Mapping[str, List[dict]], total: int) -> Optional[tuple]:
+    """A full kind (or, in a full pen, the biggest) gives up an adult while it keeps a breeding stock."""
+    full = [family for family, _food in FAMILIES if len(penned.get(family, [])) >= FAMILY_CAP]
+    if not full and total >= PEN_CAP:
+        full = sorted((family for family, _food in FAMILIES), key=lambda f: -len(_adults(penned.get(f, []))))[:1]
+    for family in full:
+        adults = _adults(penned.get(family, []))
+        if len(adults) > KEEP_ADULTS:
+            return "cull", family, None, adults[-1]
+    return None
+
+
 def choose(penned: Mapping[str, List[dict]], wild: Mapping[str, List[dict]],
            bred_at: Mapping[str, float], now: float, has_food) -> Tuple[Optional[tuple], str]:
-    """``(("breed" | "lure", family, food, animal), "")`` or ``(None, why not)``."""
+    """``(("cull" | "breed" | "lure", family, food, animal), "")`` or ``(None, why not)``."""
     total = sum(len(animals) for animals in penned.values())
+    culled = _cull(penned, total)
+    if culled is not None:
+        return culled, ""
     waiting = []
     for family, food in FAMILIES:
         herd = penned.get(family, [])
@@ -322,6 +341,26 @@ def breed(client: Any, origin: Position, size: int, gate: Position, family: str,
     return False, f"both {family} were fed but no calf appeared"
 
 
+def cull(client: Any, origin: Position, size: int, gate: Position, family: str, animal: dict) -> Tuple[bool, str]:
+    """Kill one penned adult inside the shut pen and pick up what it drops."""
+    from ..common.combat import safe_combat
+    from ..common.navigation import goto
+
+    if not _enter(client, origin, size, gate):
+        return False, f"could not get into the pen to cull a {family}"
+    set_gate(client, gate, False)
+    before = len(census(client, origin, size)[0].get(family, []))
+    target = _find(client, animal.get("id")) or animal
+    spot = _pos(target)
+    safe_combat(client, int(target["id"]), retreat_health=MIN_HEALTH, max_duration=20, tracking_radius=16,
+                purpose="pen_cull", target_metadata={"type": target.get("type", "")})
+    if spot is not None:
+        goto(client, int(spot[0] // 1), int(spot[1] // 1), int(spot[2] // 1), timeout=10, tolerance=0.75)
+    if len(census(client, origin, size)[0].get(family, [])) < before:
+        return True, f"culled a {family} for meat"
+    return False, f"the {family} picked for culling is still alive"
+
+
 def _food_ready(client: Any, state: Any):
     """``has_food(food, n)``: carry at least ``n``, topping up from home storage."""
     from ..common.food_supply import _base_anchor
@@ -361,7 +400,9 @@ def tend_pen(client: Any, state: Any, origin: Position, size: int, gate: Positio
     action, family, food, animal = plan
     client.transport.dispatch("chat", {"message": "#set allowBreak false"})
     try:
-        if action == "breed":
+        if action == "cull":
+            done, why = cull(client, origin, size, gate, family, animal)
+        elif action == "breed":
             bred_at[family] = now
             done, why = breed(client, origin, size, gate, family, food)
         else:
@@ -373,7 +414,7 @@ def tend_pen(client: Any, state: Any, origin: Position, size: int, gate: Positio
     after = sum(len(animals) for animals in census(client, origin, size)[0].values())
     detail = f"pen holds {after} animal(s); {why}" + ("" if shut else "; the gate did not shut")
     herd["last"] = detail
-    return after > before, detail, before, after
+    return after > before or (action == "cull" and done), detail, before, after
 
 
-__all__ = ["FAMILIES", "census", "choose", "leave_pen", "lure", "set_gate", "tend_pen"]
+__all__ = ["FAMILIES", "census", "choose", "cull", "leave_pen", "lure", "set_gate", "tend_pen"]
