@@ -2302,10 +2302,7 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:oak_log": lambda client, qty: gather_wood(client, count=max(_absolute_requirement(client, "minecraft:oak_log", qty, count_item=count_item), 16)),
     "minecraft:cobblestone": lambda client, qty: gather_stone(client, count=max(_absolute_requirement(client, "minecraft:cobblestone", qty, count_item=count_item), 16)),
     COPPER: lambda client, qty: _smelt_requirement_shortfall(client, COPPER, qty),
-    **{
-        item: (lambda client, qty, item=item: _craft_shortfall_with_table(client, item, qty))
-        for item in COPPER_RECIPES
-    },
+    **{item: (lambda client, qty, item=item: _craft_shortfall_with_table(client, item, qty)) for item in COPPER_RECIPES},
     "minecraft:iron_ingot": lambda client, qty: _smelt_requirement_shortfall(client, "minecraft:iron_ingot", qty),
     "minecraft:diamond": lambda client, qty: gather_ores(client, "diamond", count=max(_absolute_requirement(client, "minecraft:diamond", qty, count_item=count_item), 4)),
     "minecraft:gold_ingot": lambda client, qty: _smelt_requirement_shortfall(client, "minecraft:gold_ingot", qty),

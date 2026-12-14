@@ -218,23 +218,10 @@ def equip_best_weapon(client, target_type: object = "") -> bool:
     return select_combat_weapon(client, target_type)
 
 
-_ARMOR_RANK = {
-    "leather": 1,
-    "golden": 2,
-    "copper": 3,
-    "chainmail": 3,
-    "iron": 4,
-    "diamond": 5,
-    "netherite": 6,
-}
+_ARMOR_RANK = {"leather": 1, "golden": 2, "copper": 3, "chainmail": 3, "iron": 4, "diamond": 5, "netherite": 6}
 _ARMOR_PIECES = ("helmet", "chestplate", "leggings", "boots")
 MIN_COMBAT_ARMOR_DURABILITY = 64
-_PLAYER_ARMOR_CONTAINER_SLOTS = {
-    "helmet": 5,
-    "chestplate": 6,
-    "leggings": 7,
-    "boots": 8,
-}
+_PLAYER_ARMOR_CONTAINER_SLOTS = {"helmet": 5, "chestplate": 6, "leggings": 7, "boots": 8}
 
 
 def _armor_identity(item_id: str):
@@ -1412,8 +1399,7 @@ EARLY_GAME_EXCESS_ITEMS = {
 # expedition. Whole stacks are deposited while ``retain_counts`` keeps one
 # working loadout and a bounded food/fuel reserve carried.
 PROGRESSION_BANK_ITEMS = EARLY_GAME_EXCESS_ITEMS | {
-    COPPER,
-    RAW_COPPER,
+    COPPER, RAW_COPPER,
     "minecraft:raw_iron",
     "minecraft:iron_ingot",
     "minecraft:raw_gold",

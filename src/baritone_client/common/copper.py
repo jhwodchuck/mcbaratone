@@ -1,5 +1,7 @@
 """Shared copper gear recipes and the spendable-ingot policy."""
 
+from collections import Counter
+
 COPPER = "minecraft:copper_ingot"
 RAW_COPPER = "minecraft:raw_copper"
 IRON = "minecraft:iron_ingot"
@@ -23,6 +25,12 @@ COPPER_RECIPES = {
         ("shovel", (2,), (5, 8)),
         ("hoe", (1, 2), (5, 8)),
     )
+}
+
+# Ingredient totals per item, for requirement planning.
+COPPER_INGREDIENTS = {
+    item: {"ingredients": list(Counter(material for material, _ in slots).items()), "yield": 1}
+    for item, slots in COPPER_RECIPES.items()
 }
 
 
