@@ -69,7 +69,10 @@ class Blueprint:
     ``supply(client, state, block, wanted)`` makes the blocks carried and
     returns how many are. A block at ``dy`` 0 replaces the floor there.
     ``accepts`` lists, per block, what already standing counts as built
-    (grass for a soil cell, say). ``max_earthwork`` caps the cut and fill.
+    (grass for a soil cell, say). ``max_earthwork`` caps the cut and fill,
+    ``max_cut`` how deep a column may be dug, and
+    ``max_rise`` how far the floor may sit above or below home.
+    ``view_radius`` is how far round home the ground is read (32 at most).
     """
 
     key: str
@@ -82,6 +85,9 @@ class Blueprint:
     supply: Callable[[Any, Any, str, int], int]
     accepts: Mapping[str, frozenset] = field(default_factory=dict)
     max_earthwork: int = MAX_EARTHWORK
+    max_cut: int = MAX_CUT
+    max_rise: int = MAX_RISE
+    view_radius: int = VIEW_RADIUS
 
 
 # --- record ---------------------------------------------------------------------
@@ -138,8 +144,8 @@ def _level(blueprint: Blueprint, columns, approach, ground, hard, anchor_y) -> O
     heights = [ground[c] for c in columns]
     outside, beyond = approach
     best = None
-    for y0 in range(max(heights) - MAX_CUT, min(heights) + MAX_FILL + 1):
-        if abs(y0 + 1 - anchor_y) > MAX_RISE:
+    for y0 in range(max(heights) - blueprint.max_cut, min(heights) + MAX_FILL + 1):
+        if abs(y0 + 1 - anchor_y) > blueprint.max_rise:
             continue
         if abs(ground[outside] - y0) > 1 or abs(ground[beyond] - ground[outside]) > 1:
             continue  # the walk up to the footprint is at most one step at a time
@@ -181,8 +187,9 @@ def find_site(blueprint: Blueprint, voxels: Iterable[Mapping[str, Any]], center:
     w, d = blueprint.width, blueprint.depth
     cx, _cy, cz = center
     candidates = []
-    for ox in range(cx - VIEW_RADIUS + 1, cx + VIEW_RADIUS - w):
-        for oz in range(cz - VIEW_RADIUS + 3, cz + VIEW_RADIUS - d):
+    reach = blueprint.view_radius
+    for ox in range(cx - reach + 1, cx + reach - w):
+        for oz in range(cz - reach + 3, cz + reach - d):
             rect = (ox, oz, ox + w - 1, oz + d - 1)
             mid = (ox + (w - 1) / 2, oz + (d - 1) / 2)
             if math.hypot(mid[0] - anchor[0], mid[1] - anchor[2]) > MAX_FROM_HOME:
@@ -251,7 +258,7 @@ def _choose_site(client: Any, state: Any, blueprint: Blueprint, house: Position,
         inside = tuple(int(v) for v in ring) if ring is not None and len(ring) == 4 else None
     except (TypeError, ValueError):
         inside = None
-    return find_site(blueprint, _view(client, VIEW_RADIUS), center, anchor=anchor,
+    return find_site(blueprint, _view(client, blueprint.view_radius), center, anchor=anchor,
                      keep_out=keep_out_of(state, house, blueprint.key), keep_clear=base_points(state), inside=inside)
 
 
