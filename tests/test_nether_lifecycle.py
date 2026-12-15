@@ -171,6 +171,7 @@ def test_nether_handler_persists_portal_pair_and_fortress(monkeypatch, tmp_path)
 
     monkeypatch.setattr(nether_prep, "_ensure_raw_planks", lambda *_args: True)
     monkeypatch.setattr(handler, "_ensure_nether_readiness", lambda *_args: True)
+    monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: True)
     monkeypatch.setattr(
         nether_prep,
         "ensure_supplies",
@@ -777,6 +778,7 @@ def test_enter_nether_tries_every_persisted_portal(monkeypatch, tmp_path):
          "tags": ["active", "entry"]},                          # the real one
     ])
 
+    monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: True)
     tried = []
 
     def fake_enter(_client, portal, *, target_dimension, timeout):
@@ -799,6 +801,7 @@ def test_enter_nether_fails_only_when_every_portal_is_dead(monkeypatch, tmp_path
         {"x": -144, "y": 69, "z": -278, "dimension": "overworld", "tags": ["active"]},
         {"x": -141, "y": 68, "z": -279, "dimension": "overworld", "tags": ["shared"]},
     ])
+    monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: True)
     tried = []
     monkeypatch.setattr(
         nether_prep, "enter_portal",

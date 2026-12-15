@@ -53,8 +53,8 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
     """
     from ..common.combat_loadout import remaining_durability
     from ..common.inventory import MIN_COMBAT_ARMOR_DURABILITY, _armor_identity
-    from ..common.tunnel_miner import MINING_PICKAXES, PICKAXE_RETURN_RESERVE
-    from .weapon_upkeep import WORN_OUT_USES
+    from ..common.tunnel_miner import IRON_TIER_PICKAXES, MINING_PICKAXES, PICKAXE_RETURN_RESERVE
+    from .weapon_upkeep import STRONG_SWORDS, WORN_OUT_USES
 
     carried = [e for e in entries if isinstance(e, dict) and int(e.get("count", 0) or 0) > 0]
     tools = [(e, remaining_durability(e)) for e in carried if type(e.get("damage")) is int]
@@ -78,6 +78,11 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
         for kind, floor, gone in rules
         if kind(item_id) and gone and uses <= floor
     }
+    # Lower-tier backups do not replace the expedition kit. Keep even a
+    # worn last piece until a serviceable replacement is observed.
+    for family, floor in ((STRONG_SWORDS, WORN_OUT_USES), (IRON_TIER_PICKAXES, PICKAXE_RETURN_RESERVE)):
+        if not replaced(family.__contains__, floor):
+            spent = {key for key in spent if key[0] not in family}
     covered: dict = {}  # armour slot -> best tier worn above the floor
     for item in worn or ():
         identity = _armor_identity(str(item.get("id", ""))) if isinstance(item, dict) else None
@@ -150,6 +155,10 @@ def _retired_pick(source, player):
     # for retired picks, but never apply that fallback to usable spares.
     return (source.get("plain_for_repair", True) is True
             and (_STONE_PICK, source["damage"]) in spent_gear(player))
+
+
+def _still_retired(source, player):
+    return (source["id"], source["damage"]) in spent_gear(player)
 
 
 def _still_surplus(source, player):
@@ -386,7 +395,12 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
                 continue  # protected backup or custom twin with identical wear
             guard = _still_surplus
             if (stack["id"], stack["damage"]) in retired:
-                guard = _retired_pick if stack["id"] == _STONE_PICK else None
+                if stack["id"] == _STONE_PICK:
+                    guard = _retired_pick
+                elif stack["id"].endswith(("_pickaxe", "_sword")):
+                    guard = _still_retired
+                else:
+                    guard = None
             if verified_quick_move(client, slot=stack["slot"], item_id=stack["id"], before_count=count,
                                    sync_id=sync_id, expected_damage=stack["damage"],
                                    source_guard=guard) != count:

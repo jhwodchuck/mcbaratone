@@ -1,10 +1,41 @@
 """Supervised Nether travel behind :func:`nether._travel_to`."""
 
+import math
 import time
 from typing import Callable, Optional
 
 from . import nether as api
-from .tasks import PlayerDeathDetected
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+
+def observed_position(state):
+    """Never treat absent position evidence as a goal near the origin."""
+    pos = state.get("block_position", state.get("position"))
+    if not isinstance(pos, dict) or not all(
+        type(pos.get(axis)) in (int, float) and math.isfinite(pos[axis]) for axis in "xyz"
+    ):
+        return None
+    return tuple(math.floor(pos[axis]) for axis in "xyz")
+
+
+def fortress_search_center(client, state, deadline):
+    """Expand from the fortress, never from a stalled route near the portal."""
+    here = observed_position(api._unwrap(client.transport.dispatch("get_state", {})))
+    if here is None or state is None:
+        return here
+    rows = state.get_locations("nether_fortress").get("nether_fortress", [])
+    centers = [observed_position({"position": row}) for row in rows
+               if isinstance(row, dict) and "nether" in str(row.get("dimension", "the_nether"))]
+    center = min(filter(None, centers), key=lambda pos: math.dist(here, pos), default=None)
+    if center is None:
+        return here if not rows else None
+    # The scan radius is 20. A centroid inside solid brick is not a waypoint
+    # we need to stand on when already within range.
+    if math.dist(here, center) > 20:
+        remaining = deadline - time.time()
+        if remaining <= 0 or not api._travel_to(client, center, radius=12, timeout=min(120, remaining)):
+            return None
+    return center
 
 
 def execute_nether_travel(
@@ -28,7 +59,7 @@ def execute_nether_travel(
         return False
 
     deadline = time.time() + timeout
-    previous_remaining = None
+    best_distance = math.inf
     stalled = 0
     egress_attempted = False
     while time.time() < deadline:
@@ -43,7 +74,7 @@ def execute_nether_travel(
             if run_navigation_defense(client, on_defense):
                 client.transport.dispatch("cancel", {})
                 return False
-        except PlayerDeathDetected:
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
             try:
                 client.transport.dispatch("cancel", {})
             except Exception:
@@ -57,44 +88,40 @@ def execute_nether_travel(
                 pass
             return False
 
-        here = api._position(state)
-        remaining = max(abs(here[0] - x), abs(here[2] - z))
+        pos = observed_position(state)
+        if pos is None:
+            break
+        # A different deck of the fortress can be directly above a spawner.
+        # Count vertical progress and allow active paths time for stair bends.
+        remaining = math.dist(pos, (x, y, z))
         if remaining <= radius + 2:
             return True
-        if previous_remaining is not None and remaining >= previous_remaining:
-            stalled += 1
-            if stalled >= 3:
-                if not egress_attempted and not bool(state.get("is_pathing")):
-                    egress_attempted = True
-                    landing = api.try_lower_surface_egress(
-                        client,
-                        state,
-                        minimum_altitude=0,
-                        allow_upward_excavation=False,
-                    )
-                    if landing is not None:
-                        api.logger.info(
-                            "Recovered marooned travel via lower surface %s",
-                            landing,
-                        )
-                        client.transport.dispatch(
-                            "goto",
-                            {
-                                "x": x,
-                                "y": y,
-                                "z": z,
-                                "radius": int(radius),
-                            },
-                        )
-                        previous_remaining = None
-                        stalled = 0
-                        continue
-                api.logger.info(
-                    "Travel to (%d, %d, %d) stopped closing", x, y, z
-                )
-                return False
-        else:
+        if remaining < best_distance:
+            best_distance = remaining
             stalled = 0
-        previous_remaining = remaining
+        else:
+            stalled += 1
+        pathing = state.get("is_pathing") is True or state.get("path_calculating") is True
+        limit = max(3, math.ceil(12.0 / interval)) if pathing else 3
+        if stalled >= limit:
+            if not egress_attempted and not pathing:
+                egress_attempted = True
+                landing = api.try_lower_surface_egress(
+                    client, state, minimum_altitude=0, allow_upward_excavation=False,
+                )
+                if landing is not None:
+                    api.logger.info("Recovered marooned travel via lower surface %s", landing)
+                    client.transport.dispatch(
+                        "goto", {"x": x, "y": y, "z": z, "radius": int(radius)}
+                    )
+                    best_distance = math.inf
+                    stalled = 0
+                    continue
+            api.logger.info("Travel to (%d, %d, %d) stopped closing", x, y, z)
+            break
         time.sleep(interval)
+    try:
+        client.transport.dispatch("cancel", {})
+    except Exception as exc:
+        api.logger.warning("Could not cancel unfinished travel: %s", exc)
     return False

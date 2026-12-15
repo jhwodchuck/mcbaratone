@@ -6,6 +6,7 @@ import pytest
 
 from baritone_client import observability as obs
 from baritone_client.automator import adaptive_scheduler as scheduler
+from baritone_client.automator.objective import ObjectivePlanner
 
 
 @pytest.fixture
@@ -34,7 +35,7 @@ def test_real_scheduler_correlates_storage_progress_trip_and_result(directory, m
         return scheduler.OpportunityResult(offer, success, "done", 3, 5)
 
     monkeypatch.setattr(bot, "run_local_opportunity", run)
-    bot.next_step(SimpleNamespace(completed_phases=lambda: []))
+    bot.next_step(ObjectivePlanner())
     obs.emit_event("state_sample")
     history = records(directory)
     assert [e["event"] for e in history] == [

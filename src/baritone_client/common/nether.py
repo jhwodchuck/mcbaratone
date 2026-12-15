@@ -28,7 +28,7 @@ from .combat import (
 )
 from .inventory import count_item, find_item_slot
 from .surface_egress import try_lower_surface_egress
-from .tasks import PlayerDeathDetected
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 logger = logging.getLogger(__name__)
 
@@ -766,7 +766,6 @@ def _advance_blaze_frontier(
                 + (block[2] - current_z) ** 2
             ),
         )
-        exploration_stack.append(current)
         logger.info(
             "Advancing blaze search to fortress frontier (%d, %d, %d)",
             target_x,
@@ -784,13 +783,20 @@ def _advance_blaze_frontier(
         explored_positions.add(
             (int(target_x) // 10, int(target_y) // 5, int(target_z) // 10)
         )
-        if not reached:
+        if reached:
+            exploration_stack.append(current)
+        else:
             logger.info(
                 "Frontier cell (%d, %d, %d) is unreachable; retiring it",
                 target_x,
                 target_y,
                 target_z,
             )
+        return frontier_index, True
+
+    if exploration_stack:
+        previous = exploration_stack.pop()
+        _travel_to(client, previous, radius=4)
         return frontier_index, True
 
     heading = _SEARCH_HEADINGS[frontier_index % len(_SEARCH_HEADINGS)]
@@ -805,7 +811,6 @@ def _advance_blaze_frontier(
         target_z,
         ring,
     )
-    client.transport.dispatch("explore", {"x": target_x, "z": target_z})
     # A widening ring is a long walk; wait it out rather than incrementing the
     # ring every few seconds. Live 2026-08-03: Bot18 raced from ring 14 to 15
     # through six different coordinates inside 30 seconds without arriving at
@@ -881,14 +886,13 @@ def hunt_blazes(
             ):
                 return count_item(client, "minecraft:blaze_rod")
 
-        # Get current position as fortress center reference
-        snapshot = client.transport.dispatch("get_state", {})
-        fortress_center = snapshot.get(
-            "block_position", snapshot.get("position", {})
-        )
-        center_x = int(fortress_center.get("x", 0))
-        center_y = int(fortress_center.get("y", 64))
-        center_z = int(fortress_center.get("z", 0))
+        # A failed approach may have stopped far from any fortress.
+        from .nether_travel import fortress_search_center, observed_position
+        center = fortress_search_center(client, state_manager, deadline)
+        if center is None:
+            logger.warning("Blaze search deferred: could not verify the fortress approach")
+            return count_item(client, "minecraft:blaze_rod")
+        center_x, center_y, center_z = center
 
         # Track explored areas to avoid loops
         explored_positions = set()
@@ -896,7 +900,6 @@ def hunt_blazes(
         spawners_found = []
         frontier_index = 0
 
-        current_target = None
         scan_interval = 5  # Scan every 5 seconds
         last_scan = 0.0
 
@@ -914,25 +917,15 @@ def hunt_blazes(
                 last_scan = current_time
 
                 # Get current position
-                state = client.transport.dispatch("get_state", {})
-                pos = state.get("block_position", state.get("position", {}))
-                current_x = int(pos.get("x", 0))
-                current_y = int(pos.get("y", 64))
-                current_z = int(pos.get("z", 0))
+                snapshot = _unwrap(client.transport.dispatch("get_state", {}))
+                if (position := observed_position(snapshot)) is None:
+                    break
+                current_x, current_y, current_z = position
 
                 current_pos_key = (current_x // 10, current_y // 5, current_z // 10)  # Grid-based exploration
 
-                if current_pos_key in explored_positions:
-                    # Already explored this area, backtrack or move to next direction
-                    if exploration_stack:
-                        prev_pos = exploration_stack.pop()
-                        logger.debug("Backtracking to previous position %s", prev_pos)
-                        _travel_to(client, prev_pos, radius=4)
-                        continue
-                    else:
-                        # No more backtrack points, pick a new direction from center
-                        pass
-
+                # A targeted cell is already retired from the frontier. Scan
+                # it on arrival before deciding whether to backtrack.
                 explored_positions.add(current_pos_key)
 
                 # Scan for blaze spawners and fortress blocks
@@ -951,6 +944,11 @@ def hunt_blazes(
                     )
                 )
 
+                if len(blocks) >= 256:
+                    # Near a bridge, brick hits can fill the entire result limit.
+                    blocks.extend(_found_blocks(client.transport.dispatch("find_blocks", {
+                        "blocks": ["minecraft:spawner"], "radius": 20, "limit": 16,
+                    })))
                 if blocks:
                     fortress_blocks = []
                     new_spawners = []
@@ -1021,6 +1019,8 @@ def hunt_blazes(
 
         return final_rods
 
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         logger.error("Blaze hunt failed: %s", exc)
         return count_item(client, "minecraft:blaze_rod")

@@ -62,6 +62,7 @@ class LocalOpportunity:
     assigned_role: str = ""
     aid_request_id: str = ""
     utility_token: str = ""
+    ward_priority: bool = False
 
 
 JOB_COOLDOWNS = {
