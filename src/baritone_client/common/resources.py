@@ -25,7 +25,7 @@ from .movement_recovery import (
     recover_stalled_gathering,
 )
 from .mining_safety import run_mining_defense
-from .requirement_crafting import absolute_requirement as _absolute_requirement, craft_shortfall_with_table as _craft_shortfall_impl, mine_requiring_pickaxe as _mine_requiring_pickaxe, mine_or_cast_obsidian as _mine_or_cast_obsidian
+from .requirement_crafting import PROGRESSION_CRAFT_ITEMS, absolute_requirement as _absolute_requirement, craft_shortfall_with_table as _craft_shortfall_impl, mine_requiring_pickaxe as _mine_requiring_pickaxe, mine_or_cast_obsidian as _mine_or_cast_obsidian
 from .ore_gather_recovery import OreStallRecovery
 from .surface_egress import try_lower_surface_egress
 from .storage_safety import (
@@ -2359,32 +2359,7 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:ladder": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:ladder", qty),
 }
 
-# Progression recipes that use carried ingredients and have no special
-# preparation or acquisition strategy.
-_PROGRESSION_CRAFT_ITEMS = (
-    "minecraft:bread",
-    "minecraft:composter",
-    "minecraft:diamond_axe",
-    "minecraft:diamond_shovel",
-    "minecraft:iron_hoe",
-    "minecraft:stone_hoe",
-    "minecraft:torch",
-    "minecraft:white_bed",
-    "minecraft:wooden_hoe",
-    *(
-        f"minecraft:{wood}_{item}"
-        for wood in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo")
-        for item in ("door", "fence", "fence_gate")
-    ),
-    *(
-        f"minecraft:{wood}_slab"
-        for wood in (
-            "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove",
-            "cherry", "bamboo", "bamboo_mosaic", "pale_oak", "crimson", "warped",
-        )
-    ),
-)
-for _item_id in _PROGRESSION_CRAFT_ITEMS:
+for _item_id in PROGRESSION_CRAFT_ITEMS:
     DEFAULT_REQUIREMENT_STRATEGIES.setdefault(
         _item_id,
         lambda client, qty, item_id=_item_id: _craft_shortfall_with_table(client, item_id, qty),

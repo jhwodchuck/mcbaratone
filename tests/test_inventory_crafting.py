@@ -75,7 +75,7 @@ class RecipeAwareTransport:
         self.items = {"minecraft:oak_planks": 60}
         self.calls = []
 
-    def dispatch(self, route, payload):
+    def dispatch(self, route, payload, **kwargs):
         self.calls.append((route, payload))
         if route == "get_inventory":
             entries = [
@@ -90,7 +90,7 @@ class RecipeAwareTransport:
             count = payload.get("count", 1)
             if item_id == "minecraft:stick" and self.items.get("minecraft:oak_planks", 0) >= 2:
                 self.items["minecraft:oak_planks"] -= 2
-                self.items[item_id] = self.items.get(item_id, 0) + count
+                self.items[item_id] = self.items.get(item_id, 0) + 4
             elif (
                 item_id == "minecraft:wooden_pickaxe"
                 and self.items.get("minecraft:oak_planks", 0) >= 3
@@ -136,7 +136,7 @@ class FoodAndIronTransport:
             )
         elif item_id == "minecraft:stick" and self.items.get("minecraft:oak_planks", 0) >= 2:
             self.items["minecraft:oak_planks"] -= 2
-            self.items[item_id] = self.items.get(item_id, 0) + count
+            self.items[item_id] = self.items.get(item_id, 0) + 4
         elif (
             item_id == "minecraft:iron_pickaxe"
             and self.items.get("minecraft:iron_ingot", 0) >= 3
@@ -286,6 +286,8 @@ def test_tool_craft_prepares_sticks_before_pickaxe(monkeypatch):
 
 def test_food_and_iron_resumes_from_log_state_for_second_pickaxe(monkeypatch):
     transport = FoodAndIronTransport()
+    monkeypatch.setattr(harness_ops, "craft_planks_manual", lambda c, item, count: bool(
+        c.transport.dispatch("craft", {"item": item, "count": count})))
     client = DummyClient(transport)
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _client: True)
@@ -1783,18 +1785,18 @@ def test_craft_recipe_manual_bridge_fallback(monkeypatch):
         def __init__(self):
             self.calls = []
 
-        def dispatch(self, route, payload):
+        def dispatch(self, route, payload, **kwargs):
             self.calls.append((route, payload))
             if route == "place_recipe":
-                raise RuntimeError("Unsupported command")
+                return {"crafted": False, "retry_safe": True, "crafts_completed": 0}
             if route == "get_screen":
                 return {
                     "type": "class_1714",
                     "slots": [
                         {"slot": 0, "id": "minecraft:shield", "count": 1},
                         *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(1, 10)],
-                        {"slot": 10, "id": "minecraft:iron_ingot", "count": 1},
-                        {"slot": 11, "id": "minecraft:oak_planks", "count": 1},
+                        {"plain_for_feed": True, "slot": 10, "id": "minecraft:iron_ingot", "count": 1},
+                        {"plain_for_feed": True, "slot": 11, "id": "minecraft:oak_planks", "count": 1},
                         *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(12, 46)],
                     ]
                 }
@@ -1856,18 +1858,18 @@ def test_craft_recipe_manual_matches_underscore_planks_selector(monkeypatch):
         def __init__(self):
             self.calls = []
 
-        def dispatch(self, route, payload):
+        def dispatch(self, route, payload, **kwargs):
             self.calls.append((route, payload))
             if route == "place_recipe":
-                raise RuntimeError("Unsupported command")
+                return {"crafted": False, "retry_safe": True, "crafts_completed": 0}
             if route == "get_screen":
                 return {
                     "type": "class_1714",
                     "slots": [
                         {"slot": 0, "id": "minecraft:wooden_pickaxe", "count": 1},
                         *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(1, 10)],
-                        {"slot": 10, "id": "minecraft:spruce_planks", "count": 8},
-                        {"slot": 11, "id": "minecraft:stick", "count": 2},
+                        {"plain_for_feed": True, "slot": 10, "id": "minecraft:spruce_planks", "count": 8},
+                        {"plain_for_feed": True, "slot": 11, "id": "minecraft:stick", "count": 2},
                         *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(12, 46)],
                     ]
                 }
@@ -1917,7 +1919,7 @@ def test_harness_fallback_does_not_submit_atomic_recipe_twice(monkeypatch):
         def dispatch(self, route, payload, **_kwargs):
             calls.append((route, payload))
             if route == "place_recipe":
-                return {"data": {"crafted": False, "error": "output_not_collected"}}
+                return {"data": {"crafted": False, "retry_safe": True, "crafts_completed": 0}}
             return {}
 
     client = DummyClient(DummyTransport())
@@ -2440,7 +2442,7 @@ def test_partial_native_craft_stops_without_replaying_through_another_route(monk
     })
 
     assert not inventory.craft(DummyClient(transport), stick, 8)
-    assert transport.calls == [("craft", {"item": stick, "count": 8})]
+    assert transport.calls == [("craft", {"item": stick, "count": 3})]
 
 
 def test_unverified_collection_never_replays_even_with_zero_confirmed(monkeypatch):
@@ -2484,3 +2486,46 @@ def test_player_grid_uses_bamboo_block_yield_and_stops_on_unknown_collection(mon
         "expected_output": "minecraft:bamboo_planks", "expected_count": 2, "crafts": 2,
         "placements": [{"selector": "minecraft:bamboo_block", "grid_slot": 1}],
     })]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exception", "no_delta", "empty"])
+def test_unknown_craft_never_replays(monkeypatch, failure):
+    from baritone_client.core.exceptions import CommandError
+
+    calls = []
+
+    def dispatch(route, payload, **kwargs):
+        calls.append(route)
+        if failure == "timeout":
+            raise CommandError("timed out")
+        if failure == "exception":
+            raise OSError("connection closed")
+        return {} if failure == "empty" else {"crafted": True, "crafts_completed": 1}
+
+    client = DummyClient(SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_: False)
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    assert not inventory.craft(client, "minecraft:stick", 1)
+    assert calls == ["craft"]
+    if failure != "no_delta":
+        with pytest.raises((RuntimeError, OSError)):
+            harness_ops.place_recipe(client, "minecraft:stick", [("minecraft:oak_planks", 1)])
+        assert calls == ["craft", "place_recipe"]
+
+
+def test_native_batches_only_continue_after_confirmation(monkeypatch):
+    calls = []
+    count = 0
+
+    def dispatch(route, payload, **kwargs):
+        nonlocal count
+        calls.append(payload["count"])
+        count += payload["count"]
+        return {"crafted": True, "crafts_completed": payload["count"]}
+
+    client = DummyClient(SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(inventory, "count_item", lambda *_: count)
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    assert inventory.craft(client, "minecraft:bread", 8)
+    assert calls == [3, 3, 2]

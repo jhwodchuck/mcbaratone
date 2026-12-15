@@ -68,4 +68,41 @@ class PlaceRecipeCommandHandlerTest {
         scheduled.get().run();
         assertTrue(result.isCancelled());
     }
+
+    @Test
+    void oversizedKnownRecipeRefusesBeforeSchedulingAnyClicks() {
+        // Six slabs per craft. Nineteen cannot fit the three-craft budget.
+        var result = PlaceRecipeCommandHandler.craftKnownRecipe(null, "birch_slab", 19, "item").join();
+        assertFalse(result.getData().get("crafted").getAsBoolean());
+        assertTrue(result.getData().get("retry_safe").getAsBoolean());
+        assertEquals(0, result.getData().get("crafts_completed").getAsInt());
+    }
+
+    @Test
+    void interruptedAdvancedPlanNeverInvitesReplay() {
+        var data = AdvancedCraftCommandHandler.interruptedPlan(2, "collection unknown").getData();
+        assertFalse(data.get("success").getAsBoolean());
+        assertFalse(data.get("retry_safe").getAsBoolean());
+        assertEquals(2, data.get("steps_completed").getAsInt());
+    }
+
+    @Test
+    void skipsCustomizedBowEvenWhenRecipeRequestsBowByExactId() {
+        net.minecraft.SharedConstants.tryDetectVersion();
+        net.minecraft.server.Bootstrap.bootStrap();
+        // Bootstrap alone does not bind the client registry's data components.
+        var type = net.minecraft.core.Holder.direct(net.minecraft.world.item.Items.BOW,
+                net.minecraft.core.component.DataComponentMap.builder()
+                        .set(net.minecraft.core.component.DataComponents.MAX_STACK_SIZE, 1)
+                        .set(net.minecraft.core.component.DataComponents.MAX_DAMAGE, 384)
+                        .set(net.minecraft.core.component.DataComponents.DAMAGE, 0).build());
+        var bow = new net.minecraft.world.item.ItemStack(type);
+        assertTrue(PlaceRecipeCommandHandler.plainIngredient(bow));
+        bow.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                net.minecraft.network.chat.Component.literal("Keep"));
+        assertFalse(PlaceRecipeCommandHandler.plainIngredient(bow));
+        var damaged = new net.minecraft.world.item.ItemStack(type);
+        damaged.setDamageValue(1);
+        assertFalse(PlaceRecipeCommandHandler.plainIngredient(damaged));
+    }
 }

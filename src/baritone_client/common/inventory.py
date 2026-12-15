@@ -6,7 +6,7 @@ import logging
 import time
 from .copper import COPPER, RAW_COPPER
 from .crafting_engine import RECIPES, manual_spec
-from ..core.exceptions import BridgeResponseTimeout
+from .recipe_bridge import dispatch_craft, PLACE_RECIPE_CHUNK_SIZE
 from .armor_swap import swap_armor_in
 from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
@@ -702,27 +702,31 @@ def _specialized_table_driver(client, item_id: str):
 
 
 def _craft_via_bridge(client, item_id: str, count: int, target: int) -> bool:
-    """Try the bridge commands used by older transports and player-grid recipes."""
-    for route, size_key, timeout in (("craft", "count", 6.0), ("auto_craft", "quantity", 8.0)):
-        remaining = min(count, target - count_item(client, item_id))
-        if remaining <= 0:
-            return True
-        try:
-            response = client.transport.dispatch(route, {"item": item_id, size_key: remaining})
-        except BridgeResponseTimeout:
-            raise
-        except Exception as exc:
-            print(f"  [Craft Debug] {route} dispatch failed for {item_id}: {exc}")
-            continue
-        if isinstance(response, dict):
-            data = response.get("data", response)
-            if isinstance(data, dict) and data.get("retry_safe") is False:
-                raise RuntimeError(f"{route} outcome is uncertain for {item_id}, refusing replay")
-            if isinstance(data, dict) and data.get("error") and data.get("crafts_completed"):
-                raise RuntimeError(f"{route} partially completed for {item_id}: {data['error']}")
-            if response.get("error") or (isinstance(data, dict) and data.get("error")):
-                continue
-        if _wait_craft_result(client, item_id, target, timeout=timeout):
+    """Bound each native request and confirm each delta before continuing."""
+    primary = RECIPES.get(item_id, {"output": 1})
+    limit = PLACE_RECIPE_CHUNK_SIZE * min(
+        recipe["output"] for recipe in (primary, *primary.get("variants", ()))
+    )
+    for route, size_key in (("craft", "count"), ("auto_craft", "quantity")):
+        current = count_item(client, item_id)
+        while current < target:
+            chunk = min(count, limit, target - current)
+            data = dispatch_craft(client, route, {"item": item_id, size_key: chunk})
+            if data is None:
+                if current > target - count:
+                    raise RuntimeError("partial craft, refusing fallback")
+                break
+            if data.get("error") or data.get("crafted") is False:
+                raise RuntimeError("unconfirmed craft, refusing fallback")
+            if not _wait_craft_result(client, item_id, current + chunk):
+                raise RuntimeError("missing craft delta, refusing fallback")
+            if current + chunk >= target:
+                return True
+            observed = count_item(client, item_id)
+            if observed < current + chunk:
+                raise RuntimeError("craft delta changed, refusing fallback")
+            current = observed
+        else:
             return True
     return False
 
@@ -768,8 +772,9 @@ def craft(client, item_id: str, count: int = 1) -> bool:
                     return False
             return True
 
-        if has_harness and is_planks and harness_ops.craft_planks_manual(client, item_id, count):
-            return _wait_craft_result(client, item_id, target)
+        if has_harness and is_planks:
+            return (harness_ops.craft_planks_manual(client, item_id, count)
+                    and _wait_craft_result(client, item_id, target))
 
         # Stick preparation starts in the player's 2x2 grid. Its table recipe
         # also recovers when the bridge leaves that grid dirty.

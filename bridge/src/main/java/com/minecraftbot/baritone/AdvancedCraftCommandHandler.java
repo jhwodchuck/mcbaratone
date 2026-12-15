@@ -143,6 +143,15 @@ public class AdvancedCraftCommandHandler extends AsyncCommandHandler {
         }
     }
 
+    static CommandResult interruptedPlan(int completed, String error) {
+        var data = new JsonObject();
+        data.addProperty("success", false);
+        data.addProperty("steps_completed", completed);
+        data.addProperty("error", error);
+        data.addProperty("retry_safe", false);
+        return CommandResult.success(data);
+    }
+
     private void runSteps(Minecraft client, List<Step> steps, int index, boolean useWorkbench,
                           CompletableFuture<CommandResult> result,
                           AtomicReference<CompletableFuture<CommandResult>> active) {
@@ -158,28 +167,26 @@ public class AdvancedCraftCommandHandler extends AsyncCommandHandler {
         var step = steps.get(index);
         try {
             if (step.requiresTable() && !ensureWorkbenchAccess(client, useWorkbench)) {
-                result.complete(CommandResult.error("Cannot access workbench for " + step.item()));
+                result.complete(interruptedPlan(index, "Cannot access workbench for " + step.item()));
                 return;
             }
             if (result.isDone()) return;
-            var child = PlaceRecipeCommandHandler.craftKnownRecipe(client, step.item(), step.quantity(), "item",
-                    PlaceRecipeCommandHandler.MAX_CRAFTS_PER_REQUEST);
+            var child = PlaceRecipeCommandHandler.craftKnownRecipe(client, step.item(), step.quantity(), "item");
             active.set(child);
             if (result.isCancelled()) child.cancel(false);
             child.whenComplete((outcome, error) -> {
                 if (result.isDone()) return;
-                if (error != null) result.completeExceptionally(error);
+                if (error != null) result.complete(interruptedPlan(index, "Craft outcome unknown"));
                 else if (!outcome.isSuccess() || outcome.getData() == null
                         || !outcome.getData().has("crafted") || !outcome.getData().get("crafted").getAsBoolean()
                         || !outcome.getData().has("count") || outcome.getData().get("count").getAsInt() < step.quantity()) {
-                    result.complete(outcome.isSuccess()
-                            ? CommandResult.error("Incomplete verified craft for " + step.item()) : outcome);
+                    result.complete(interruptedPlan(index, "Incomplete verified craft for " + step.item()));
                 } else {
                     CompletableFuture.runAsync(() -> runSteps(client, steps, index + 1, useWorkbench, result, active));
                 }
             });
         } catch (RuntimeException e) {
-            result.complete(CommandResult.error(e.getMessage()));
+            result.complete(interruptedPlan(index, e.getMessage()));
         }
     }
 

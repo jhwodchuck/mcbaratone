@@ -1,3 +1,5 @@
+import pytest
+
 from tests.functional.test_base import FunctionalCase, FunctionalResult
 from tests.functional.shared import inventory_ops
 
@@ -179,7 +181,7 @@ def test_manual_iron_chestplate_uses_verified_eight_ingot_pattern(monkeypatch):
                     ],
                     {
                         "slot": 10,
-                        "id": "minecraft:iron_ingot",
+                        "id": "minecraft:iron_ingot", "plain_for_feed": True,
                         "count": 8,
                     },
                 ]
@@ -225,7 +227,7 @@ def test_manual_stone_axe_prefers_atomic_place_recipe(monkeypatch):
     calls = []
 
     class Transport:
-        def dispatch(self, route, payload):
+        def dispatch(self, route, payload, **kwargs):
             calls.append((route, payload))
             if route == "get_screen":
                 return {
@@ -236,7 +238,7 @@ def test_manual_stone_axe_prefers_atomic_place_recipe(monkeypatch):
                     ],
                 }
             if route == "place_recipe":
-                return {"data": {"crafted": True}}
+                return {"data": {"crafted": True, "crafts_completed": 1}}
             raise AssertionError(f"unexpected fallback route: {route}")
 
     class Context:
@@ -266,9 +268,12 @@ def test_manual_stone_axe_prefers_atomic_place_recipe(monkeypatch):
     ]
 
 
-def test_generic_manual_recipe_places_each_ingredient_and_verifies_output(monkeypatch):
+@pytest.mark.parametrize("plain", [True, False, None])
+def test_generic_manual_recipe_places_each_ingredient_and_verifies_output(monkeypatch, plain):
     class Transport:
-        def dispatch(self, route, _payload):
+        def dispatch(self, route, _payload, **kwargs):
+            if route == "place_recipe":
+                return {"retry_safe": True, "crafted": False, "crafts_completed": 0}
             if route != "get_screen":
                 return {}
             return {
@@ -285,12 +290,12 @@ def test_generic_manual_recipe_places_each_ingredient_and_verifies_output(monkey
                     ],
                     {
                         "slot": 10,
-                        "id": "minecraft:paper",
+                        "id": "minecraft:paper", "plain_for_feed": plain,
                         "count": 3,
                     },
                     {
                         "slot": 11,
-                        "id": "minecraft:leather",
+                        "id": "minecraft:leather", "plain_for_feed": True,
                         "count": 1,
                     },
                     *[
@@ -323,7 +328,7 @@ def test_generic_manual_recipe_places_each_ingredient_and_verifies_output(monkey
     monkeypatch.setattr(inventory_ops, "do_close_container", lambda _ctx: None)
     monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
 
-    assert inventory_ops.craft_recipe_manual(
+    result = inventory_ops.craft_recipe_manual(
         ctx,
         "minecraft:book",
         [
@@ -333,6 +338,10 @@ def test_generic_manual_recipe_places_each_ingredient_and_verifies_output(monkey
             ("minecraft:leather", 4),
         ],
     )
+    if not plain:
+        assert not result and not clicks
+        return
+    assert result
     right_click_targets = [
         slot
         for slot, action, button in clicks
@@ -484,7 +493,7 @@ def test_manual_crafting_table_recovers_from_full_inventory(monkeypatch):
     slots[9] = {"slot": 9, "id": "minecraft:dirt", "count": 64}
     slots[10] = {
         "slot": 10,
-        "id": "minecraft:oak_planks",
+        "id": "minecraft:oak_planks", "plain_for_feed": True,
         "count": 4,
     }
 

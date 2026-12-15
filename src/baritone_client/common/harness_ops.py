@@ -359,8 +359,8 @@ def craft_recipe_manual(
 
     Tries the bridge-native ``place_recipe`` command first (single TCP
     round-trip for the entire click choreography).  Falls back to the
-    Python per-click path if the bridge doesn't support the command or
-    returns an error.
+    Python per-click path only after an unsupported route or an explicit
+    pre-mutation refusal. Unknown outcomes stop the operation.
     """
     placements_list = _resolve_placement_selectors(client, placements)
 

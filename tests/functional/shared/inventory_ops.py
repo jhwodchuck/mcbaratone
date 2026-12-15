@@ -1898,73 +1898,7 @@ def _craft_tool_manual_generic(ctx, material_id_or_tag: str, tool_type: str, res
         ("minecraft:stick", grid_slot)
         for grid_slot in recipe["stick"]
     ]
-    if craft_recipe_manual(
-        ctx,
-        result_id,
-        placements,
-        crafts=1,
-        output_per_recipe=1,
-    ):
-        return True
-
-    screen = ctx.client.transport.dispatch("get_screen", {})
-    data = screen.get("data", screen)
-    slots = data.get("slots", [])
-    
-    mat_slot = -1
-    stick_slot = -1
-    
-    # 1. Check ingredients
-    for s in slots:
-        sid = s.get("id", "")
-        count = s.get("count", 0)
-        
-        # Check material
-        if material_id_or_tag in sid and count >= recipe["mat_count"]:
-            # Special case for planks vs logs vs sticks
-            if "stick" not in sid: 
-                mat_slot = s.get("slot")
-        
-        # Check sticks
-        if "stick" in sid and count >= len(recipe["stick"]):
-            stick_slot = s.get("slot")
-
-    if mat_slot == -1 or stick_slot == -1:
-        ctx.log_event(f"Manual {tool_type}: Missing ingredients (mat_slot={mat_slot}, stick_slot={stick_slot})")
-        return False
-
-    ctx.log_event(f"Placing {tool_type} recipe: material from {mat_slot}, sticks from {stick_slot}")
-
-    # 2. Clear output slot
-    safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
-    time.sleep(0.1)
-
-    # 3. Place Materials
-    safe_inventory_click(ctx, mat_slot, "PICKUP", 0)
-    time.sleep(0.1)
-    for grid_idx in recipe["material"]:
-        safe_inventory_click(ctx, grid_idx, "PICKUP", 1) # Right click place 1
-        time.sleep(0.1)
-    safe_inventory_click(ctx, mat_slot, "PICKUP", 0) # Return rest
-    time.sleep(0.1)
-
-    # 4. Place Sticks
-    safe_inventory_click(ctx, stick_slot, "PICKUP", 0)
-    time.sleep(0.1)
-    for grid_idx in recipe["stick"]:
-        safe_inventory_click(ctx, grid_idx, "PICKUP", 1)
-        time.sleep(0.1)
-    safe_inventory_click(ctx, stick_slot, "PICKUP", 0) # Return rest
-    time.sleep(0.1)
-
-    # 5. Take Result
-    safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
-    time.sleep(0.3)
-    
-    do_close_container(ctx)
-    time.sleep(0.2)
-
-    return ctx.has_item(result_id)
+    return craft_recipe_manual(ctx, result_id, placements, crafts=1, output_per_recipe=1)
 
 
 def craft_recipe_manual(
@@ -1999,25 +1933,10 @@ def craft_recipe_manual(
 
     # --- Bridge-native fast path (single round-trip) ---
     if try_bridge:
-        try:
-            payload = {
-                "placements": [
-                    {"selector": sel, "grid_slot": slot}
-                    for sel, slot in placements
-                ],
-                "expected_output": result_id,
-                "expected_count": output_per_recipe,
-                "crafts": crafts,
-            }
-            resp = ctx.client.transport.dispatch("place_recipe", payload)
-            data = resp.get("data", resp) if isinstance(resp, dict) else {}
-            if data.get("crafted"):
-                return True
-            # Bridge returned a structured error — fall through to Python path.
-        except Exception:
-            # Command not recognised by older bridge, transport error, etc.
-            pass
+        from baritone_client.common.recipe_bridge import try_place_recipe
 
+        if try_place_recipe(ctx.client, result_id, placements, crafts, output_per_recipe):
+            return True
 
     def matches(selector: str, item_id: str) -> bool:
         # "_planks" is the selector _craft_tool_manual_generic passes for
@@ -2080,6 +1999,7 @@ def craft_recipe_manual(
                     for slot in slots
                     if int(slot.get("slot", -1)) >= 10
                     and int(slot.get("count", 0)) > 0
+                    and slot.get("plain_for_feed") is True
                     and matches(selector, str(slot.get("id", "")))
                 ),
                 None,
@@ -2125,6 +2045,9 @@ def craft_recipe_manual(
             return False
         safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
         time.sleep(0.08)
+        if ctx.count_item(result_id) < before + (craft_index + 1) * output_per_recipe:
+            do_close_container(ctx)
+            return False
 
     target = before + crafts * output_per_recipe
     complete = ctx.count_item(result_id) >= target
@@ -2169,6 +2092,7 @@ def _craft_armor_manual_generic(
         (slot.get("slot"), int(slot.get("count", 0)))
         for slot in data.get("slots", [])
         if slot.get("slot", -1) >= 10
+        and slot.get("plain_for_feed") is True
         and slot.get("id") == material_id
         and int(slot.get("count", 0)) > 0
     ]
@@ -2406,7 +2330,7 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
         return ctx.count_item(plank_id) >= target
 
     # --- Python fallback per-click sequence ---
-    for _ in range(crafts_needed):
+    for batch in range(crafts_needed):
         do_close_container(ctx)
         time.sleep(0.05)
         screen = ctx.client.transport.dispatch("get_screen", {})
@@ -2415,7 +2339,7 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
         screen_type = data.get("type", "")
         if len(slots) < 46 or (
             "Player" not in screen_type
-            and screen_type not in {"class_1723", "PlayerScreenHandler"}
+            and screen_type not in {"class_1723", "PlayerScreenHandler", "InventoryMenu"}
         ):
             ctx.log_event(
                 f"Manual plank craft expected player 2x2 screen, got {screen_type} ({len(slots)} slots)"
@@ -2435,7 +2359,8 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
         slots = data.get("slots", [])
         log_slot = None
         for slot in slots:
-            if slot.get("slot", -1) >= 9 and slot.get("id") in materials and slot.get("count", 0) > 0:
+            if (9 <= slot.get("slot", -1) < 45 and slot.get("id") in materials
+                    and slot.get("plain_for_feed") is True and slot.get("count", 0) > 0):
                 log_slot = slot.get("slot")
                 break
         if log_slot is None:
@@ -2467,6 +2392,8 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
         # Shift click output
         safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
         time.sleep(0.05)
+        if ctx.count_item(plank_id) < before + (batch + 1) * recipe["output"]:
+            return False
 
     return ctx.count_item(plank_id) >= target
 
@@ -2520,7 +2447,8 @@ def craft_crafting_table_manual(ctx) -> bool:
     plank_slots = [
         (slot.get("slot"), slot.get("count", 0))
         for slot in slots
-        if slot.get("slot", -1) >= 9
+        if 9 <= slot.get("slot", -1) < 45
+        and slot.get("plain_for_feed") is True
         and slot.get("id", "").endswith("_planks")
         and slot.get("count", 0) > 0
     ]

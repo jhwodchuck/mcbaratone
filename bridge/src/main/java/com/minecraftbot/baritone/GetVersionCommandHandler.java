@@ -79,6 +79,8 @@ public class GetVersionCommandHandler extends AbstractCommandHandler {
             capabilities.addProperty("workstation_click_guard_v1", true);
             capabilities.addProperty("explicit_schematic_commit_v1", true);
             capabilities.addProperty("crafting_displays_v1", true);
+            data.addProperty("crafting_catalog_outputs", CraftingRecipes.all().size());
+            capabilities.addProperty("shared_crafting_v1", !CraftingRecipes.all().isEmpty());
             var commands = new com.google.gson.JsonArray();
             for (String route : CommandHandlerFactory.getRegisteredCommands()) commands.add(route);
             data.add("registered_handlers", commands);

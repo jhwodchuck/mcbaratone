@@ -1,6 +1,6 @@
 """Bounded, replay-safe dispatch for the bridge ``place_recipe`` command."""
 
-from ..core.exceptions import BridgeResponseTimeout
+from ..core.exceptions import CommandError, RouteError
 
 
 # The bridge caps one request so its worst-case confirmation polling remains
@@ -9,6 +9,34 @@ PLACE_RECIPE_CHUNK_SIZE = 3
 # The dispatcher owns a 30-second command deadline. Wait slightly longer so it
 # can return a structured outcome instead of abandoning a sent mutation.
 PLACE_RECIPE_TIMEOUT_SECONDS = 32.0
+
+
+def safe_refusal(data):
+    """Only a verified rejection before mutation permits another route."""
+    return (isinstance(data, dict) and data.get("retry_safe") is True
+            and data.get("crafted") is False and type(data.get("crafts_completed")) is int
+            and data["crafts_completed"] == 0 and data.get("count", 0) == 0)
+
+
+def dispatch_craft(client, route, payload):
+    """Return None only for an unsupported route or an explicit safe refusal."""
+    try:
+        response = client.transport.dispatch(route, payload, timeout=PLACE_RECIPE_TIMEOUT_SECONDS)
+    except RouteError:
+        return None
+    except CommandError as exc:
+        response = exc.response or {}
+        if safe_refusal(response.get("data", response)):
+            return None
+        raise
+    data = response.get("data", response) if isinstance(response, dict) else {}
+    if safe_refusal(data):
+        return None
+    if not isinstance(data, dict) or data.get("retry_safe") is False:
+        raise RuntimeError(f"Unverified collection for {route}, refusing duplicate fallback")
+    if not data or response.get("error") or response.get("success") is False:
+        raise RuntimeError(f"Unconfirmed {route}, refusing duplicate fallback")
+    return data
 
 
 def try_place_recipe(
@@ -35,50 +63,20 @@ def try_place_recipe(
             "expected_count": output_per_recipe,
             "crafts": chunk,
         }
-        try:
-            response = client.transport.dispatch(
-                "place_recipe",
-                payload,
-                timeout=PLACE_RECIPE_TIMEOUT_SECONDS,
-            )
-        except BridgeResponseTimeout:
-            print(
-                f"  [Craft Debug] place_recipe outcome is unknown for {result_id}; "
-                "refusing duplicate fallback crafting"
-            )
-            raise
-        except Exception as exc:
-            if crafts_completed:
-                raise RuntimeError(
-                    f"place_recipe stopped after {crafts_completed}/{crafts} "
-                    f"confirmed crafts for {result_id}; refusing duplicate fallback"
-                ) from exc
-            print(f"  [Craft Debug] place_recipe failed for {result_id}: {exc}")
+        data = dispatch_craft(client, "place_recipe", payload)
+        if data is None and not crafts_completed:
             return False
-
-        data = response.get("data", response) if isinstance(response, dict) else {}
-        completed = int(data.get("crafts_completed", 0) or 0)
-        if data.get("retry_safe") is False:
-            raise RuntimeError(f"Unverified collection for {result_id}, refusing duplicate fallback")
-        if data.get("crafted") and completed == chunk:
-            crafts_completed += completed
-            crafts_remaining -= completed
+        data = data or {}
+        completed = data.get("crafts_completed")
+        if (data.get("crafted") is True and type(completed) is int
+                and completed == chunk and not data.get("error")):
+            crafts_completed += chunk
+            crafts_remaining -= chunk
             continue
-
-        detail = data.get("error") or (
-            response.get("error") if isinstance(response, dict) else None
+        confirmed = crafts_completed + (completed if type(completed) is int else 0)
+        raise RuntimeError(
+            f"place_recipe stopped after {confirmed}/{crafts} confirmed crafts for {result_id}; "
+            "refusing duplicate fallback"
         )
-        if crafts_completed or completed:
-            confirmed = crafts_completed + completed
-            raise RuntimeError(
-                f"place_recipe stopped after {confirmed}/{crafts} confirmed "
-                f"crafts for {result_id}: {detail or data or response}; "
-                "refusing duplicate fallback"
-            )
-        print(
-            f"  [Craft Debug] place_recipe did not craft {result_id}: "
-            f"{detail or data or response}"
-        )
-        return False
 
     return True

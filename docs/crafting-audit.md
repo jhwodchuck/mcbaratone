@@ -1,5 +1,11 @@
 # Shared crafting catalog and coverage audit
 
+Bridge 1.0.46 reports `shared_crafting_v1` and `crafting_catalog_outputs`
+through `get_version`. The latter counts distinct output identifiers loaded
+from the packaged catalog, excluding alternative grids for the same item.
+A successful read verifies catalog loading. Confirm actual crafting by
+checking the ingredient and output changes after a bounded request.
+
 Minecraft Java 26.2 has 1,585 recipe definitions in the versioned data used here.
 [The coverage ledger](crafting-coverage.csv) lists each recipe ID, type, output
 when specified, yield, and disposition. Coverage means the engine has a grid

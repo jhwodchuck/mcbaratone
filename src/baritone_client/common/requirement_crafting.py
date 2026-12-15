@@ -238,3 +238,30 @@ def mine_or_cast_obsidian(
         if cast_obsidian(client, shortfall, goto=goto) <= 0:
             return False
     return mine_until_satisfied(client, block_id, quantity, timeout=timeout, poll=poll)
+
+
+# Progression recipes that use carried ingredients and have no special
+# preparation or acquisition strategy.
+PROGRESSION_CRAFT_ITEMS = (
+    "minecraft:bread",
+    "minecraft:composter",
+    "minecraft:diamond_axe",
+    "minecraft:diamond_shovel",
+    "minecraft:iron_hoe",
+    "minecraft:stone_hoe",
+    "minecraft:torch",
+    "minecraft:white_bed",
+    "minecraft:wooden_hoe",
+    *(
+        f"minecraft:{wood}_{item}"
+        for wood in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo")
+        for item in ("door", "fence", "fence_gate")
+    ),
+    *(
+        f"minecraft:{wood}_slab"
+        for wood in (
+            "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove",
+            "cherry", "bamboo", "bamboo_mosaic", "pale_oak", "crimson", "warped",
+        )
+    ),
+)
