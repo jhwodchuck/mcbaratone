@@ -57,3 +57,29 @@ def test_existing_slab_reduces_the_required_batches():
     validator = ResourceRequirementValidator(ResourceManager.DEFAULT_RECIPES, ResourceManager.EQUIVALENCIES)
     pack = {"minecraft:birch_slab": 1, "minecraft:birch_planks": 3}
     assert validator.has_requirement("minecraft:composter", 1, pack)
+
+
+def test_overlapping_requests_cannot_share_the_same_ingredient():
+    validator = ResourceRequirementValidator({
+        "first": {"ingredients": [("raw", 1)]},
+        "second": {"ingredients": [("raw", 1)]},
+    }, {})
+    assert validator.has_requirement("first", 1, {"raw": 1})
+    assert validator.has_requirement("second", 1, {"raw": 1})
+    assert not validator.has_requirements({"first": 1, "second": 1}, {"raw": 1})
+    assert validator.get_missing_requirements({"first": 1, "second": 1}, {"raw": 1}) == {"second": 1}
+
+
+def test_interchangeable_and_exact_inputs_cannot_count_the_same_carried_unit():
+    validator = ResourceRequirementValidator({
+        "result": {"ingredients": [("#group", 1), ("a", 1)]},
+    }, {"#group": ["a", "b"]})
+    assert not validator.has_requirement("result", 1, {"a": 1})
+    assert validator.has_requirement("result", 1, {"a": 1, "b": 1})
+
+
+def test_resource_requirements_include_alternate_yields():
+    validator = ResourceRequirementValidator(ResourceManager.DEFAULT_RECIPES, ResourceManager.EQUIVALENCIES)
+    assert validator.has_requirement("minecraft:stick", 1, {"minecraft:bamboo": 2})
+    assert not validator.has_requirement("minecraft:stick", 2, {"minecraft:bamboo": 2})
+    assert validator.has_requirement("minecraft:stick", 5, {"minecraft:bamboo": 2, "minecraft:oak_planks": 2})

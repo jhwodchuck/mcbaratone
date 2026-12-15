@@ -142,3 +142,20 @@ def test_remember_table_access_after_verified_screen(home, monkeypatch, opened):
     monkeypatch.setattr(m.container_reads, "remember_access", lambda c, t, ok: recorded.append(ok))
     assert m.supply(home, STATE, items(chest=1)) is opened
     assert recorded == [opened]
+
+
+@pytest.mark.parametrize("issue", [None, "locked"])
+def test_records_consumption_only_after_verified_machine_craft(home, monkeypatch, issue):
+    diagnostics = []
+    monkeypatch.setattr(m, "emit_diagnostic", lambda event, **fields: diagnostics.append((event, fields)))
+    home.add(MC + "oak_planks", 8)
+    home.issue = issue
+
+    assert m.supply(home, STATE, items(chest=1)) is (issue is None)
+    outcome, = [fields for event, fields in diagnostics if event == "craft_outcome"]
+    assert outcome["source"] == "machine"
+    assert outcome["item"] == MC + "chest"
+    assert outcome["requested"] == 1
+    assert outcome["success"] is (issue is None)
+    assert outcome["produced"] == (1 if issue is None else None)
+    assert outcome["consumed"] == ({MC + "oak_planks": 8} if issue is None else None)

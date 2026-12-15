@@ -166,181 +166,12 @@ def safe_inventory_click(ctx, slot: int, action: str, button: int = 0) -> None:
     time.sleep(0.1)  # Small delay for UI synchronization
 
 
-_CRAFTING_SPACE_DISCARD_PRIORITY = (
-    "minecraft:rotten_flesh",
-    "minecraft:poisonous_potato",
-    "minecraft:spider_eye",
-    "minecraft:leaf_litter",
-    "minecraft:beetroot_seeds",
-    "minecraft:melon_seeds",
-    "minecraft:pumpkin_seeds",
-    "minecraft:wheat_seeds",
-    "minecraft:wildflowers",
-    "minecraft:birch_sapling",
-    "minecraft:oak_sapling",
-    "minecraft:spruce_sapling",
-    "minecraft:grass_block",
-    "minecraft:moss_block",
-    "minecraft:dirt",
-)
-
-
 def ensure_crafting_output_space(ctx, screen=None) -> bool:
-    """Ensure the active player/table crafting result has a destination.
+    """Reserve output space through the production crafting driver."""
+    from baritone_client.common.crafting_grid import ensure_output_space, parse_menu, read_menu
 
-    Minecraft cannot quick-move a crafted result into a completely full
-    inventory. Early autonomous runs reached that state before attempting the
-    first crafting table, leaving a valid table in result slot 0 forever. We
-    only discard a deliberately low-value stack; valuable items are never
-    selected implicitly.
-    """
-
-    screen = screen or ctx.client.transport.dispatch("get_screen", {})
-    data = screen.get("data", screen)
-    slots = data.get("slots", [])
-    screen_type = data.get("type", "")
-    if "Player" in screen_type or screen_type in {"class_1723", "PlayerScreenHandler"}:
-        player_slot_range = range(9, 45)
-    elif "Crafting" in screen_type or screen_type in {"class_1714", "CraftingScreenHandler"}:
-        player_slot_range = range(10, 46)
-    else:
-        ctx.log_event(
-            f"Cannot reserve crafting output space from screen {screen_type}"
-        )
-        return False
-
-    # PlayerScreenHandler: 9-44. CraftingScreenHandler: 10-45. Use the
-    # already-open handler's slot ids directly so hotbar translation cannot
-    # accidentally target a crafting-grid or armor slot.
-    player_slots = [
-        slot
-        for slot in slots
-        if int(slot.get("slot", -1)) in player_slot_range
-    ]
-    if any(
-        not slot.get("id")
-        or slot.get("id") == "minecraft:air"
-        or int(slot.get("count", 0)) <= 0
-        for slot in player_slots
-    ):
-        return True
-
-    for item_id in _CRAFTING_SPACE_DISCARD_PRIORITY:
-        candidate = next(
-            (slot for slot in player_slots if slot.get("id") == item_id),
-            None,
-        )
-        if candidate is None:
-            continue
-        slot_id = int(candidate["slot"])
-        count = int(candidate.get("count", 0))
-        ctx.log_event(
-            f"Inventory full; dropping low-value stack {item_id} x{count} "
-            "to make room for crafting output"
-        )
-        safe_inventory_click(ctx, slot_id, "THROW", 1)
-        for _ in range(20):
-            refreshed = ctx.client.transport.dispatch("get_screen", {})
-            refreshed_data = refreshed.get("data", refreshed)
-            refreshed_slot = next(
-                (
-                    slot
-                    for slot in refreshed_data.get("slots", [])
-                    if int(slot.get("slot", -1)) == slot_id
-                ),
-                None,
-            )
-            if (
-                refreshed_slot is None
-                or refreshed_slot.get("id") == "minecraft:air"
-                or int(refreshed_slot.get("count", 0)) <= 0
-            ):
-                return True
-            time.sleep(0.1)
-        return False
-
-    # Mining commonly fills every remaining slot with cobblestone before the
-    # first furnace craft.  If several stacks exist, sacrifice the smallest
-    # one while retaining at least one recipe's eight blocks.  This is bounded
-    # and does not broaden the discard policy to tools, ores, food, or unique
-    # building materials.
-    cobble_slots = [
-        slot for slot in player_slots
-        if slot.get("id") == "minecraft:cobblestone"
-        and int(slot.get("count", 0)) > 0
-    ]
-    cobble_total = sum(int(slot.get("count", 0)) for slot in cobble_slots)
-    candidates = [
-        slot for slot in cobble_slots
-        if cobble_total - int(slot.get("count", 0)) >= 8
-    ]
-    if candidates:
-        candidate = min(candidates, key=lambda slot: int(slot.get("count", 0)))
-        slot_id = int(candidate["slot"])
-        count = int(candidate.get("count", 0))
-        ctx.log_event(
-            f"Inventory full; dropping redundant cobblestone stack x{count} "
-            f"(retaining {cobble_total - count}) to make room for crafting output"
-        )
-        safe_inventory_click(ctx, slot_id, "THROW", 1)
-        for _ in range(20):
-            refreshed = ctx.client.transport.dispatch("get_screen", {})
-            refreshed_data = refreshed.get("data", refreshed)
-            refreshed_slot = next(
-                (
-                    slot for slot in refreshed_data.get("slots", [])
-                    if int(slot.get("slot", -1)) == slot_id
-                ),
-                None,
-            )
-            if (
-                refreshed_slot is None
-                or refreshed_slot.get("id") == "minecraft:air"
-                or int(refreshed_slot.get("count", 0)) <= 0
-            ):
-                return True
-            time.sleep(0.1)
-        return False
-
-    # Cobblestone is the common case, not the only one. A bot deep underground
-    # fills up on deepslate, tuff, netherrack and gravel instead, and refusing
-    # to craft because none of it is literally cobblestone wedges the run: live
-    # A1 2026-09-04 at (-442, -54, -601) could not place a crafting table for
-    # want of one free slot, with 36 slots of exactly that kind of bulk.
-    #
-    # Reuse the progression keep-list rather than inventing a second policy --
-    # it already protects tools, armour, food, ores and portal materials, so
-    # what remains is bulk by construction.
-    from baritone_client.common.space_reclaim import space_reclaim_deposit_items
-
-    carried = {}
-    for slot in player_slots:
-        item_id = slot.get("id")
-        if item_id and item_id != "minecraft:air":
-            carried[item_id] = carried.get(item_id, 0) + int(slot.get("count", 0))
-    shedable = space_reclaim_deposit_items(carried)
-    spare = [
-        slot for slot in player_slots
-        if slot.get("id") in shedable and int(slot.get("count", 0)) > 0
-    ]
-    if spare:
-        # Largest stack first: one throw, most room, least likely to be the
-        # last of anything the bot is mid-way through using.
-        candidate = max(spare, key=lambda slot: int(slot.get("count", 0)))
-        slot_id = int(candidate["slot"])
-        ctx.log_event(
-            f"Inventory full; dropping {candidate.get('id')} "
-            f"x{candidate.get('count')} to make room for crafting output"
-        )
-        safe_inventory_click(ctx, slot_id, "THROW", 1)
-        time.sleep(0.3)
-        return True
-
-    ctx.log_event(
-        "Inventory is full and contains no approved low-value stack to drop; "
-        "crafting output cannot be collected safely"
-    )
-    return False
+    menu = read_menu(ctx.client) if screen is None else parse_menu(screen)
+    return menu is not None and ensure_output_space(ctx.client, menu) is not None
 
 
 def ensure_player_crafting_output_space(ctx, screen=None) -> bool:
@@ -784,199 +615,27 @@ def ensure_item_from_supply(ctx, item_id: str, count: int, suite_state: Dict) ->
     return ctx.has_item(item_id, count)
 
 
-def _reserve_furnace_transfer_space(ctx, data, item, protected_ids) -> bool:
-    """Reserve a destination before QUICK_MOVE; never discard valuables/fuel."""
-    player = [s for s in data.get("slots", []) if 3 <= int(s.get("slot", -1)) < 39]
-    if len(player) != 36:
-        return False
-    capacity = 0
-    for slot in player:
-        if slot.get("id") in (None, "minecraft:air") or int(slot.get("count", 0)) <= 0:
-            capacity += int(item.get("max_count", 64))
-        elif (
-            slot.get("id") == item.get("id")
-            and slot.get("components", {}) == item.get("components", {})
-            and slot.get("damage", 0) == item.get("damage", 0)
-        ):
-            capacity += max(0, int(slot.get("max_count", 64)) - int(slot.get("count", 0)))
-    if capacity >= int(item.get("count", 0)):
-        return True
-
-    # Banking's general keep-list is not a discard policy: spare equipment
-    # and retained working supplies must never be thrown away here. Restrict
-    # this fallback to ordinary surplus terrain and refuse all valuable-only
-    # inventories. Dropped items remain recoverable until they despawn.
-    shedable = {"minecraft:" + name for name in (
-        "smooth_basalt", "basalt", "calcite", "granite", "andesite", "diorite",
-        "gravel", "netherrack", "tuff", "rotten_flesh", "leaf_litter",
-    )}
-    candidates = [s for s in player if s.get("id") in shedable
-                  and s.get("id") not in protected_ids and int(s.get("count", 0)) > 0]
-    if not candidates:
-        ctx.log_event("Furnace transfer blocked: no safe inventory capacity")
-        return False
-    candidate = min(candidates, key=lambda s: int(s.get("count", 0)))
-    ctx.log_event(f"Inventory full; dropping surplus bulk {candidate['id']} x{candidate['count']} for furnace transfer")
-    ctx.client.transport.dispatch("inventory_click", {
-        "slot": int(candidate["slot"]), "type": "THROW", "button": 1,
-        "sync_id": data["sync_id"],
-    })
-    refreshed = ctx.client.transport.dispatch("get_screen", {})
-    refreshed = refreshed.get("data", refreshed)
-    if refreshed.get("sync_id") != data["sync_id"]:
-        return False
-    after = next((s for s in refreshed.get("slots", [])
-                  if s.get("slot") == candidate["slot"]), None)
-    return bool(after is not None and (after.get("id") == "minecraft:air" or after.get("count", 0) == 0))
-
-
 def smelt_in_furnace(ctx, furnace_pos: Tuple[int, int, int], input_id: str, fuel_id: str,
                       output_id: str, output_count: int, wait_per_item: float = 10.5) -> bool:
-    """
-    Smelt items in a furnace.
+    """Prepare a test furnace, then run the production batch driver."""
+    from baritone_client.common.furnace_processing import complete_furnace_batch
 
-    Places a furnace if none exists, loads it with input and fuel items,
-    waits for smelting to complete, then retrieves the output.
-
-    Args:
-        ctx: Test context
-        furnace_pos: (x, y, z) coordinates of the furnace
-        input_id: Item ID to smelt (e.g., "minecraft:iron_ore")
-        fuel_id: Fuel item ID (e.g., "minecraft:coal")
-        output_id: Expected output item ID (e.g., "minecraft:iron_ingot")
-        output_count: Minimum number of output items required
-        wait_per_item: Seconds to wait per item being smelted
-
-    Returns:
-        True if smelting successful and output items obtained.
-
-    Example:
-        >>> # Smelt 8 iron ore into iron ingots
-        >>> success = smelt_in_furnace(ctx, (10, 80, 10), "minecraft:iron_ore",
-        ...                            "minecraft:coal", "minecraft:iron_ingot", 8)
-        >>> assert success
-    """
     if output_count <= 0:
         return True
     starting_output_count = ctx.count_item(output_id)
-    target_output_count = starting_output_count + output_count
-
-    if "furnace" not in block_id_at(ctx, furnace_pos[0], furnace_pos[1], furnace_pos[2]):
-        if not bot_place_block(ctx, furnace_pos[0], furnace_pos[1], furnace_pos[2], "minecraft:furnace"):
+    if "furnace" not in block_id_at(ctx, *furnace_pos):
+        if not bot_place_block(ctx, *furnace_pos, "minecraft:furnace"):
             ctx.log_event("Failed to place furnace for smelting")
             return False
-
     if not do_open_container(ctx, furnace_pos, timeout=3.0):
         ctx.log_event("Failed to open furnace for smelting")
         return False
-
-    menu_id = None
-
-    def read():
-        nonlocal menu_id
-        screen = ctx.client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        if data.get("type") not in {"FurnaceMenu", "FurnaceScreenHandler", "BlastFurnaceMenu", "SmokerMenu"}:
-            raise RuntimeError("Smelting requires a verified furnace menu")
-        if data.get("sync_id") is None or (menu_id is not None and data["sync_id"] != menu_id):
-            raise RuntimeError("Furnace menu changed; reconcile before retry")
-        menu_id = data["sync_id"]
-        slots = {int(s["slot"]): s for s in data.get("slots", [])}
-        if set(slots) != set(range(39)):
-            raise RuntimeError("Incomplete furnace slot evidence")
-        return data, slots
-
-    def occupied(item):
-        return item.get("id") not in (None, "minecraft:air") and int(item.get("count", 0)) > 0
-
-    def collect(slot):
-        data, slots = read()
-        item = slots[slot]
-        if not occupied(item):
-            return True
-        if not _reserve_furnace_transfer_space(ctx, data, item, {input_id, fuel_id, output_id}):
-            return False
-        # Re-read after reserving space. Do not click a stale/empty output.
-        _, fresh = read()
-        if not occupied(fresh[slot]):
-            return True
-        ctx.client.transport.dispatch("inventory_click", {
-            "slot": slot, "type": "QUICK_MOVE", "button": 0, "sync_id": menu_id,
-        })
-        _, after = read()
-        return not occupied(after[slot])
-
     try:
-        _, slots = read()
-        # Finished food is useful now, even if unrelated input is still queued.
-        # Collect it before trying to empty the furnace's other compartments.
-        if occupied(slots[2]) and not collect(2):
-            return False
-        if ctx.count_item(output_id) >= target_output_count:
-            return True
-        _, slots = read()
-        if occupied(slots[0]) and slots[0].get("id") != input_id and not collect(0):
-            return False
-        _, slots = read()
-        from baritone_client.common.resources import FURNACE_FUEL_SMELTS
-        # Keep existing usable fuel instead of evicting it because its species
-        # differs from today's carried fuel. Non-fuel leftovers must be cleared.
-        if occupied(slots[1]) and slots[1].get("id") not in FURNACE_FUEL_SMELTS and not collect(1):
-            return False
-        _, slots = read()
-        payload = {"sync_id": menu_id, "expected_output": output_id}
-        for target, key, item_id in ((0, "input_slot", input_id), (1, "fuel_slot", fuel_id)):
-            loaded = slots[target]
-            if target == 1 and occupied(loaded):
-                continue
-            if int(loaded.get("count", 0)) >= int(loaded.get("max_count", 64)):
-                continue
-            source = next((s for i, s in slots.items() if i >= 3
-                           and s.get("id") == item_id and occupied(s)), None)
-            if source is not None:
-                payload[key] = int(source["slot"])
-            elif target == 0 and not occupied(loaded):
-                ctx.log_event("Missing smelt input in inventory and furnace")
-                return False
-        if "input_slot" in payload or "fuel_slot" in payload:
-            if payload.get("input_slot") == payload.get("fuel_slot") and "input_slot" in payload:
-                ctx.log_event("Input and fuel need distinct carried stacks; furnace left unchanged")
-                return False
-            # The bridge targets input/fuel explicitly. QUICK_MOVE wrongly
-            # routes smeltable fuel (such as logs) to the input compartment.
-            response = ctx.client.transport.dispatch("smelt_items", payload)
-            result = response.get("data", response)
-            if result.get("moved") is not True or result.get("postcondition_verified") is not True:
-                ctx.log_event("Furnace loading unverified; reconcile before retry")
-                return False
-
-        deadline = time.monotonic() + max(12.0, output_count * wait_per_item + 15.0)
-        while time.monotonic() < deadline:
-            if ctx.count_item(output_id) >= target_output_count:
-                return True
-            _, slots = read()
-            if occupied(slots[2]):
-                if slots[2].get("id") != output_id or not collect(2):
-                    return False
-                if ctx.count_item(output_id) >= target_output_count:
-                    return True
-            # A retained fuel species can run out before this batch finishes.
-            # Top up only from fresh evidence of an empty compartment, never
-            # replay a previous transfer after an unknown outcome.
-            if occupied(slots[0]) and not occupied(slots[1]):
-                source = next((s for i, s in slots.items() if i >= 3
-                               and s.get("id") == fuel_id and occupied(s)), None)
-                if source is not None:
-                    response = ctx.client.transport.dispatch("smelt_items", {
-                        "sync_id": menu_id, "fuel_slot": int(source["slot"]),
-                    })
-                    result = response.get("data", response)
-                    if result.get("moved") is not True or result.get("postcondition_verified") is not True:
-                        ctx.log_event("Furnace refuel unverified; reconcile before retry")
-                        return False
-            time.sleep(1.0)
-        ctx.log_event(f"Timed out waiting for {output_count} {output_id} in furnace output")
-        return False
+        return complete_furnace_batch(
+            ctx.client, input_id, fuel_id, output_id, output_count, wait_per_item,
+            count_output=lambda: ctx.count_item(output_id),
+            starting_output_count=starting_output_count, report=ctx.log_event,
+        )
     finally:
         do_close_container(ctx)
 
@@ -1898,7 +1557,73 @@ def _craft_tool_manual_generic(ctx, material_id_or_tag: str, tool_type: str, res
         ("minecraft:stick", grid_slot)
         for grid_slot in recipe["stick"]
     ]
-    return craft_recipe_manual(ctx, result_id, placements, crafts=1, output_per_recipe=1)
+    if craft_recipe_manual(
+        ctx,
+        result_id,
+        placements,
+        crafts=1,
+        output_per_recipe=1,
+    ):
+        return True
+
+    screen = ctx.client.transport.dispatch("get_screen", {})
+    data = screen.get("data", screen)
+    slots = data.get("slots", [])
+
+    mat_slot = -1
+    stick_slot = -1
+
+    # 1. Check ingredients
+    for s in slots:
+        sid = s.get("id", "")
+        count = s.get("count", 0)
+
+        # Check material
+        if material_id_or_tag in sid and count >= recipe["mat_count"]:
+            # Special case for planks vs logs vs sticks
+            if "stick" not in sid:
+                mat_slot = s.get("slot")
+
+        # Check sticks
+        if "stick" in sid and count >= len(recipe["stick"]):
+            stick_slot = s.get("slot")
+
+    if mat_slot == -1 or stick_slot == -1:
+        ctx.log_event(f"Manual {tool_type}: Missing ingredients (mat_slot={mat_slot}, stick_slot={stick_slot})")
+        return False
+
+    ctx.log_event(f"Placing {tool_type} recipe: material from {mat_slot}, sticks from {stick_slot}")
+
+    # 2. Clear output slot
+    safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
+    time.sleep(0.1)
+
+    # 3. Place Materials
+    safe_inventory_click(ctx, mat_slot, "PICKUP", 0)
+    time.sleep(0.1)
+    for grid_idx in recipe["material"]:
+        safe_inventory_click(ctx, grid_idx, "PICKUP", 1) # Right click place 1
+        time.sleep(0.1)
+    safe_inventory_click(ctx, mat_slot, "PICKUP", 0) # Return rest
+    time.sleep(0.1)
+
+    # 4. Place Sticks
+    safe_inventory_click(ctx, stick_slot, "PICKUP", 0)
+    time.sleep(0.1)
+    for grid_idx in recipe["stick"]:
+        safe_inventory_click(ctx, grid_idx, "PICKUP", 1)
+        time.sleep(0.1)
+    safe_inventory_click(ctx, stick_slot, "PICKUP", 0) # Return rest
+    time.sleep(0.1)
+
+    # 5. Take Result
+    safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
+    time.sleep(0.3)
+
+    do_close_container(ctx)
+    time.sleep(0.2)
+
+    return ctx.has_item(result_id)
 
 
 def craft_recipe_manual(
@@ -1909,150 +1634,12 @@ def craft_recipe_manual(
     output_per_recipe: int = 1,
     try_bridge: bool = True,
 ) -> bool:
-    """Craft a bounded shaped/shapeless recipe through verified grid clicks.
+    """Execute the same verified table craft as the survival controller."""
+    from baritone_client.common.crafting_grid import craft_recipe
 
-    ``placements`` contains ``(ingredient_selector, grid_slot)`` pairs.  An
-    exact item id selects that item; ``#planks`` accepts any plank variant.
-    The crafting-table GUI must already be open.  This is intentionally small
-    and deterministic for progression recipes unavailable through recipe
-    listing on the live 1.21.x client.
-
-    By default, tries the bridge-native ``place_recipe`` command first (single
-    TCP round-trip).  Set ``try_bridge=False`` when the caller already made
-    that attempt; this prevents a failed atomic craft from being submitted a
-    second time before the per-click recovery path runs.
-    """
-    if crafts <= 0:
-        return True
-
-    # Both the bridge-native and per-click paths QUICK_MOVE the result.  A
-    # completely full inventory leaves valid output stranded in slot 0 and
-    # used to make the controller repeat the recipe indefinitely.
-    if not ensure_crafting_output_space(ctx):
-        return False
-
-    # --- Bridge-native fast path (single round-trip) ---
-    if try_bridge:
-        from baritone_client.common.recipe_bridge import try_place_recipe
-
-        if try_place_recipe(ctx.client, result_id, placements, crafts, output_per_recipe):
-            return True
-
-    def matches(selector: str, item_id: str) -> bool:
-        # "_planks" is the selector _craft_tool_manual_generic passes for
-        # wooden tools (from _TOOL_MATERIALS["wooden"]); "#planks" is the
-        # convention used by hand-authored _MANUAL_GRID_RECIPES placements
-        # elsewhere. Both mean "any plank family" and must match here, or an
-        # exact-equality fallback against a literal item id like
-        # "minecraft:spruce_planks" never matches and every wooden tool
-        # craft fails at this step regardless of carried plank count --
-        # confirmed live: Bot09 stuck looping "missing _planks" with 8
-        # spruce planks in hand.
-        if selector in ("#planks", "_planks"):
-            return item_id.endswith("_planks")
-        # Same class of bug as the plank selector above: a "#coals" placement
-        # never matched a literal item id, so a bot holding charcoal could not
-        # manually craft torches. Coal and charcoal are interchangeable for
-        # every recipe that burns them. Confirmed live: Bot16 held 6 charcoal
-        # and 4 sticks and failed torch_supply 50 times.
-        if selector in ("#coals", "any_coal"):
-            return item_id in ("minecraft:coal", "minecraft:charcoal")
-        return item_id == selector
-
-    def read_slots():
-        screen = ctx.client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        slots = data.get("slots", [])
-        screen_type = data.get("type", "")
-        if len(slots) < 46 or (
-            "Crafting" not in screen_type
-            and screen_type not in {"class_1714", "CraftingScreenHandler"}
-        ):
-            ctx.log_event(
-                f"Manual recipe failed: expected crafting table, got "
-                f"{screen_type} ({len(slots)} slots)"
-            )
-            return None
-        return slots
-
-    slots = read_slots()
-    if slots is None:
-        return False
-    for grid_slot in range(1, 10):
-        slot_info = next(
-            (slot for slot in slots if slot.get("slot") == grid_slot), None
-        )
-        if slot_info and int(slot_info.get("count", 0)) > 0:
-            safe_inventory_click(ctx, grid_slot, "QUICK_MOVE", 0)
-            time.sleep(0.05)
-
-    before = ctx.count_item(result_id)
-    for craft_index in range(crafts):
-        for selector, grid_slot in placements:
-            slots = read_slots()
-            if slots is None:
-                do_close_container(ctx)
-                return False
-            source = next(
-                (
-                    slot
-                    for slot in slots
-                    if int(slot.get("slot", -1)) >= 10
-                    and int(slot.get("count", 0)) > 0
-                    and slot.get("plain_for_feed") is True
-                    and matches(selector, str(slot.get("id", "")))
-                ),
-                None,
-            )
-            if source is None:
-                ctx.log_event(
-                    f"Manual {result_id} missing {selector} at craft "
-                    f"{craft_index + 1}/{crafts}"
-                )
-                do_close_container(ctx)
-                return False
-            source_slot = int(source["slot"])
-            safe_inventory_click(ctx, source_slot, "PICKUP", 0)
-            time.sleep(0.04)
-            safe_inventory_click(ctx, grid_slot, "PICKUP", 1)
-            time.sleep(0.04)
-            safe_inventory_click(ctx, source_slot, "PICKUP", 0)
-            time.sleep(0.04)
-
-        output_ready = False
-        for _ in range(10):
-            slots = read_slots()
-            if slots is None:
-                break
-            output = next(
-                (slot for slot in slots if int(slot.get("slot", -1)) == 0),
-                None,
-            )
-            if (
-                output
-                and output.get("id") == result_id
-                and int(output.get("count", 0)) >= output_per_recipe
-            ):
-                output_ready = True
-                break
-            time.sleep(0.05)
-        if not output_ready:
-            ctx.log_event(
-                f"Manual {result_id} produced no verified output at craft "
-                f"{craft_index + 1}/{crafts}"
-            )
-            do_close_container(ctx)
-            return False
-        safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
-        time.sleep(0.08)
-        if ctx.count_item(result_id) < before + (craft_index + 1) * output_per_recipe:
-            do_close_container(ctx)
-            return False
-
-    target = before + crafts * output_per_recipe
-    complete = ctx.count_item(result_id) >= target
-    do_close_container(ctx)
-    return complete
+    return craft_recipe(
+        ctx.client, result_id, placements, crafts, output_per_recipe, try_bridge=try_bridge
+    )
 
 
 def _craft_armor_manual_generic(
@@ -2092,7 +1679,6 @@ def _craft_armor_manual_generic(
         (slot.get("slot"), int(slot.get("count", 0)))
         for slot in data.get("slots", [])
         if slot.get("slot", -1) >= 10
-        and slot.get("plain_for_feed") is True
         and slot.get("id") == material_id
         and int(slot.get("count", 0)) > 0
     ]
@@ -2301,192 +1887,15 @@ def craft_sticks_manual(ctx) -> bool:
     return robust_craft(ctx, "minecraft:stick", 1)
 
 def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
-    """Craft one wood family's planks in the verified player 2x2 grid.
+    from baritone_client.common.crafting_grid import craft_planks
 
-    Tries the bridge-native ``place_recipe`` command first. Falls back
-    to manual grid clicks if unavailable or fails.
-    """
-    from baritone_client.common.crafting_engine import RECIPES
-    from baritone_client.common.recipe_bridge import try_place_recipe
-
-    recipe = RECIPES.get(plank_id)
-    if not recipe or not plank_id.endswith("_planks"):
-        return False
-    inputs = [cell for cell in recipe["grid"] if cell]
-    if len(inputs) != 1:
-        return False
-    materials = inputs[0].split("|")
-    output = recipe["output"]
-    before = ctx.count_item(plank_id)
-    target = before + max(1, int(output_count))
-    crafts_needed = (target - before + output - 1) // output
-    if not ensure_crafting_output_space(ctx):
-        return False
-
-    # Use an exact single-material batch when possible. Mixed log variants
-    # can still share the click fallback below.
-    log_id = next((item for item in materials if ctx.count_item(item) >= crafts_needed), None)
-    if log_id and try_place_recipe(ctx.client, plank_id, [(log_id, 1)], crafts_needed, output):
-        return ctx.count_item(plank_id) >= target
-
-    # --- Python fallback per-click sequence ---
-    for batch in range(crafts_needed):
-        do_close_container(ctx)
-        time.sleep(0.05)
-        screen = ctx.client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        slots = data.get("slots", [])
-        screen_type = data.get("type", "")
-        if len(slots) < 46 or (
-            "Player" not in screen_type
-            and screen_type not in {"class_1723", "PlayerScreenHandler", "InventoryMenu"}
-        ):
-            ctx.log_event(
-                f"Manual plank craft expected player 2x2 screen, got {screen_type} ({len(slots)} slots)"
-            )
-            return False
-
-        # Clear residue from failed native recipes before using one grid cell.
-        for grid_slot in (1, 2, 3, 4):
-            slot_info = next((slot for slot in slots if slot.get("slot") == grid_slot), None)
-            if slot_info and slot_info.get("count", 0) > 0:
-                safe_inventory_click(ctx, grid_slot, "QUICK_MOVE", 0)
-                time.sleep(0.05)
-
-        # Find log in inventory (slots >= 9)
-        screen = ctx.client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        slots = data.get("slots", [])
-        log_slot = None
-        for slot in slots:
-            if (9 <= slot.get("slot", -1) < 45 and slot.get("id") in materials
-                    and slot.get("plain_for_feed") is True and slot.get("count", 0) > 0):
-                log_slot = slot.get("slot")
-                break
-        if log_slot is None:
-            ctx.log_event(f"Manual plank craft: no input for {plank_id}")
-            return False
-
-        # Click log slot to pick up, click grid slot 1 (right click to place 1), put log back to source
-        safe_inventory_click(ctx, log_slot, "PICKUP", 0)
-        time.sleep(0.05)
-        safe_inventory_click(ctx, 1, "PICKUP", 1)  # right-click to place 1
-        time.sleep(0.05)
-        safe_inventory_click(ctx, log_slot, "PICKUP", 0)
-        time.sleep(0.05)
-
-        # Wait for output in slot 0
-        output_ready = False
-        for _ in range(10):
-            screen = ctx.client.transport.dispatch("get_screen", {})
-            data = screen.get("data", screen)
-            output = next((s for s in data.get("slots", []) if s.get("slot") == 0), None)
-            if output and output.get("id") == plank_id and output.get("count", 0) == recipe["output"]:
-                output_ready = True
-                break
-            time.sleep(0.05)
-        if not output_ready:
-            ctx.log_event("Manual plank craft: output not ready")
-            return False
-
-        # Shift click output
-        safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
-        time.sleep(0.05)
-        if ctx.count_item(plank_id) < before + (batch + 1) * recipe["output"]:
-            return False
-
-    return ctx.count_item(plank_id) >= target
+    return craft_planks(ctx.client, plank_id, output_count)
 
 
 def craft_crafting_table_manual(ctx) -> bool:
-    """Craft a table directly in the player's 2x2 grid.
+    from baritone_client.common.crafting_grid import craft_table
 
-    The 1.21.8 bridge recipe handler can leave the plank stack on the cursor
-    while filling this recipe, which makes the fourth ingredient lookup fail.
-    Drive the four player-grid slots explicitly instead.
-    """
-    ctx.log_event("Starting manual 2x2 crafting-table sequence...")
-    do_close_container(ctx)
-    screen = {}
-    data = {}
-    slots = []
-    screen_type = ""
-    for _ in range(10):
-        screen = ctx.client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        slots = data.get("slots", [])
-        screen_type = data.get("type", "")
-        if len(slots) >= 46 and (
-            "Player" in screen_type
-            or screen_type in {"class_1723", "PlayerScreenHandler"}
-        ):
-            break
-        # A just-finished container interaction can enqueue its open callback
-        # after the first close. Reissue the close only after observing that
-        # stale menu, then leave enough time for the client thread to apply it.
-        ctx.client.transport.dispatch("close_screen", {})
-        time.sleep(0.35)
-    else:
-        ctx.log_event(
-            f"Manual crafting table failed: expected player 2x2 screen, got {screen_type} ({len(slots)} slots)"
-        )
-        return False
-
-    for grid_slot in (1, 2, 3, 4):
-        slot_info = next((slot for slot in slots if slot.get("slot") == grid_slot), None)
-        if slot_info and slot_info.get("count", 0) > 0:
-            safe_inventory_click(ctx, grid_slot, "QUICK_MOVE", 0)
-            time.sleep(0.05)
-
-    screen = ctx.client.transport.dispatch("get_screen", {})
-    data = screen.get("data", screen)
-    slots = data.get("slots", [])
-    if not ensure_player_crafting_output_space(ctx, screen):
-        return False
-
-    plank_slots = [
-        (slot.get("slot"), slot.get("count", 0))
-        for slot in slots
-        if 9 <= slot.get("slot", -1) < 45
-        and slot.get("plain_for_feed") is True
-        and slot.get("id", "").endswith("_planks")
-        and slot.get("count", 0) > 0
-    ]
-    if sum(count for _slot, count in plank_slots) < 4:
-        ctx.log_event(f"Manual crafting table failed: need 4 planks, found {plank_slots}")
-        return False
-
-    remaining_grid = [1, 2, 3, 4]
-    for source_slot, source_count in plank_slots:
-        if not remaining_grid:
-            break
-        safe_inventory_click(ctx, source_slot, "PICKUP", 0)
-        time.sleep(0.05)
-        place_count = min(source_count, len(remaining_grid))
-        for _ in range(place_count):
-            target_slot = remaining_grid.pop(0)
-            safe_inventory_click(ctx, target_slot, "PICKUP", 1)
-            time.sleep(0.05)
-        # Return any unused cursor stack to its source slot.
-        safe_inventory_click(ctx, source_slot, "PICKUP", 0)
-        time.sleep(0.05)
-
-    result_screen = ctx.client.transport.dispatch("get_screen", {})
-    result_data = result_screen.get("data", result_screen)
-    result_slot = next(
-        (slot for slot in result_data.get("slots", []) if slot.get("slot") == 0),
-        None,
-    )
-    ctx.log_event(f"Manual crafting table result slot: {result_slot}")
-    if not result_slot or result_slot.get("id") != "minecraft:crafting_table":
-        return False
-
-    safe_inventory_click(ctx, 0, "QUICK_MOVE", 0)
-    success = ctx.wait_for_item("minecraft:crafting_table", 1, timeout=3.0)
-    ctx.log_event(
-        "Manual crafting table successful!" if success else "Manual crafting table missing after result click"
-    )
-    return success
+    return craft_table(ctx.client)
 
 
 # --- Status and Counting Helpers ---

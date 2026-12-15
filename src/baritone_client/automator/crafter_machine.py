@@ -369,6 +369,12 @@ def _operate(client, origin, recipe, record):
 
 
 def run(client, state):
+    from ..common.crafting_stations import run_station
+
+    return run_station(client, "crafter", action="run_machine", state=state)
+
+
+def _run_machine(client, state):
     record = {}
     try:
         origin, recipe, record = _site(state)

@@ -300,11 +300,21 @@ def visit(client, kind, pos, target, guard):
     return detail
 
 
+def _kind_for_target(target):
+    return "brewing" if target in MIXES else "enchanting"
+
+
+def station_for_job(job):
+    if job.target_item in STATIONS.values():
+        return job.target_item
+    return STATIONS[_kind_for_target(job.target_item)]
+
+
 def run(client, state, job):
     anchor = _base_anchor(state)
     if job.target_item in STATIONS.values():
         return station_provision.run(client, state, job, anchor)
-    kind = "brewing" if job.target_item in MIXES else "enchanting"
+    kind = _kind_for_target(job.target_item)
 
     def guard():
         safe(client, anchor)

@@ -10,7 +10,7 @@ reach of one stand on the front row::
     z+0   . . S . . .
           ^ approach from the north, two columns out
 
-Tending is one short visit (``furnace_tending.tend_furnace`` per furnace):
+Tending is one short visit per furnace:
 take out what is done, load a carried stack of raw iron, raw gold or raw
 food, top the coal up to what that stack needs, and leave. The next visit
 is booked for when the slowest furnace finishes; carrying a batch to smelt
@@ -177,7 +177,7 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     ``extra`` adds ``(raw, product)`` pairs this visit may load too, after
     the usual ones: logs for charcoal, which are otherwise kept for crafting.
     """
-    from ..common.furnace_tending import tend_furnace
+    from ..common.crafting_stations import run_station
     from ..common.navigation import goto
 
     current = time.time() if now is None else float(now)
@@ -196,8 +196,9 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
         key = ",".join(map(str, position))
         held = slots.get(key, {}).get("item", "") if isinstance(slots.get(key), Mapping) else ""
         choice = _pick(client, held, extra)
-        visit = tend_furnace(client, position, load=choice[0] if choice else None,
-                             output=choice[1] if choice else None, fuel=fuel)
+        visit = run_station(client, "furnace", action="tend", position=position,
+                            load=choice[0] if choice else None,
+                            output=choice[1] if choice else None, fuel=fuel)
         if not visit.opened:
             problems.append(visit.problem)
             continue

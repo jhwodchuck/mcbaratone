@@ -1,11 +1,10 @@
 """Inventory management - Item counting, crafting, and organization."""
 
-from collections import Counter
 from typing import Dict, Optional, List, Tuple
 import logging
 import time
 from .copper import COPPER, RAW_COPPER
-from .crafting_engine import RECIPES, manual_spec
+from .crafting_engine import RECIPES
 from .recipe_bridge import dispatch_craft, PLACE_RECIPE_CHUNK_SIZE
 from .armor_swap import swap_armor_in
 from .piglin_ward import WARD_FLOOR, kept_ward_pieces
@@ -624,7 +623,7 @@ def _nearest_local_crafting_table(client, found_tables, *, maximum_distance: flo
     return nearest_local_crafting_table(client, found_tables, maximum_distance=maximum_distance)
 
 
-def _open_manual_crafting_table(client) -> bool:
+def _open_manual_crafting_table(client, *, bootstrap=True) -> bool:
     from . import harness_ops
     from .crafting_workstation import open_local_table
 
@@ -652,53 +651,10 @@ def _open_manual_crafting_table(client) -> bool:
     if found_tables is None and harness_ops.ensure_crafting_table_open(client):
         return True
 
+    if not bootstrap:
+        return False
     _safe_close_screen(client, "prepare crafting table")
     return craft(client, "minecraft:crafting_table") and harness_ops.ensure_crafting_table_open(client)
-
-
-def _craft_known_grid(client, item_id: str, target: int) -> bool:
-    """Use a batch for identical placements and plan again when stock changes."""
-    from . import harness_ops
-
-    counts = get_inventory(client)
-    current = counts.get(item_id, 0)
-    while current < target:
-        spec = manual_spec(item_id, counts)
-        if spec is None:
-            return False
-
-        placements, output = spec["placements"], spec["output"]
-        needed = (target - current + output - 1) // output
-        costs = Counter(item for item, _slot in placements)
-        crafts = min(needed, min(counts[item] // cost for item, cost in costs.items()))
-        if not harness_ops.craft_recipe_manual(
-            client, item_id, placements, crafts=crafts, output_per_recipe=output
-        ):
-            return False
-        if not _wait_craft_result(client, item_id, current + crafts * output):
-            return False
-        if crafts == needed:
-            return True
-        counts = get_inventory(client)
-        current = counts.get(item_id, 0)
-        if current < target and not _open_manual_crafting_table(client):
-            return False
-    return True
-
-
-def _specialized_table_driver(client, item_id: str):
-    from . import harness_ops
-
-    name = item_id.split(":")[-1]
-    if harness_ops.parse_tool_id(item_id):
-        return lambda: harness_ops.craft_tool_manual(client, item_id)
-    if harness_ops.parse_armor_id(item_id):
-        return lambda: harness_ops.craft_armor_manual(client, item_id)
-    if name.endswith("_bed"):
-        return lambda: harness_ops.craft_bed_manual(client, item_id)
-    if name.endswith("_door"):
-        return lambda: harness_ops.craft_door_manual(client, item_id)
-    return None
 
 
 def _craft_via_bridge(client, item_id: str, count: int, target: int) -> bool:
@@ -732,79 +688,55 @@ def _craft_via_bridge(client, item_id: str, count: int, target: int) -> bool:
 
 
 def craft(client, item_id: str, count: int = 1) -> bool:
-    """Produce additional items and confirm the requested inventory delta."""
-    from . import harness_ops
+    """Compatibility entry point for additional output."""
+    from .crafting import craft as produce
 
-    if count <= 0:
-        return True
-    if ":" not in item_id:
-        item_id = f"minecraft:{item_id}"
+    return produce(client, item_id, count)
+
+
+def _craft_prepared(client, item_id: str, count: int) -> bool:
+    from . import crafting, harness_ops
+
     if item_id == "minecraft:bread":
         from .enclosed_workstation import prepare_sheltered_bread_craft
-
         if not prepare_sheltered_bread_craft(client, harness_ops.ensure_crafting_table_open):
+            crafting._record(item_id, count, False, "unsafe_bread_station")
             return False
-    if item_id == "minecraft:crafting_table" and not _ensure_raw_planks(client, 4 * count):
-        print("  [Craft Debug] could not prepare planks for minecraft:crafting_table")
+    is_table = item_id == "minecraft:crafting_table"
+    if is_table and not _ensure_raw_planks(client, 4 * count):
+        crafting._record(item_id, count, False, "missing_planks")
         return False
-    if not _ensure_wooden_tool_ingredients(client, item_id, count):
-        print(f"  [Craft Debug] could not prepare wooden tool ingredients for {item_id}")
-        return False
-    if not ensure_tool_sticks(client, item_id, count):
-        print(f"  [Craft Debug] could not prepare stick dependency for {item_id}")
+    if not _ensure_wooden_tool_ingredients(client, item_id, count) or not ensure_tool_sticks(client, item_id, count):
+        crafting._record(item_id, count, False, "tool_materials")
         return False
 
     before = count_item(client, item_id)
     target = before + count
-    has_harness = harness_ops.available()
-    is_table = item_id == "minecraft:crafting_table"
-    is_planks = item_id.split(":")[-1].endswith("_planks")
-    has_grid = item_id in RECIPES
-    manual = _specialized_table_driver(client, item_id) if has_harness else None
-
-    try:
-        if has_harness and is_table:
-            _safe_close_screen(client, "craft crafting table")
-            for expected in range(before + 1, target + 1):
-                if not harness_ops.craft_crafting_table_manual(client):
-                    return False
-                if not _wait_craft_result(client, item_id, expected):
-                    return False
-            return True
-
-        if has_harness and is_planks:
-            return (harness_ops.craft_planks_manual(client, item_id, count)
-                    and _wait_craft_result(client, item_id, target))
-
-        # Stick preparation starts in the player's 2x2 grid. Its table recipe
-        # also recovers when the bridge leaves that grid dirty.
-        use_bridge = (
-            not has_harness or is_planks or item_id == "minecraft:stick"
-            or (not has_grid and not harness_ops.parse_tool_id(item_id))
-        )
-        if use_bridge and _craft_via_bridge(client, item_id, count, target):
-            return True
-
-        if has_harness and has_grid:
-            if not _open_manual_crafting_table(client):
-                print(f"  [Craft Debug] no verified crafting table for {item_id}")
-                return False
-            return _craft_known_grid(client, item_id, target)
-
-        if manual:
-            while (current := count_item(client, item_id)) < target:
-                # Specialized drivers take one recipe's output at a time.
-                if not _open_manual_crafting_table(client) or not manual():
-                    return False
-                if not _wait_craft_result(client, item_id, current + 1):
-                    return False
-            return True
-    except Exception as exc:
-        print(f"  [Craft Debug] crafting failed for {item_id}: {exc}")
-        return False
-
-    print(f"  [Craft Debug] all methods failed for {item_id} (have {count_item(client, item_id)}, wanted {target})")
-    return False
+    if is_table:
+        _safe_close_screen(client, "craft crafting table")
+        ok = all(harness_ops.craft_crafting_table_manual(client)
+                 and _wait_craft_result(client, item_id, expected)
+                 for expected in range(before + 1, target + 1))
+    elif item_id.endswith("_planks") and item_id in RECIPES:
+        ok = (harness_ops.craft_planks_manual(client, item_id, count)
+              and _wait_craft_result(client, item_id, target))
+    else:
+        recipes = crafting._catalog(client, item_id)
+        if item_id == "minecraft:stick" or not recipes:
+            if _craft_via_bridge(client, item_id, count, target):
+                crafting._record(item_id, count, True, "verified", {item_id: before},
+                                 {item_id: count_item(client, item_id)})
+                return True
+        if recipes and not crafting.check(client, item_id, count)["can_craft"]:
+            crafting._record(item_id, count, False, "missing_inputs")
+            return False
+        if not recipes or not _open_manual_crafting_table(client):
+            crafting._record(item_id, count, False, "table_unavailable" if recipes else "unknown_recipe")
+            return False
+        return crafting.execute_grid(client, item_id, target, recipes=recipes)
+    crafting._record(item_id, count, ok, "verified" if ok else "player_grid_failed",
+                     {item_id: before}, {item_id: count_item(client, item_id)})
+    return ok
 
 
 def get_recipes_for(client, item_id: str) -> List[Dict]:
@@ -1591,49 +1523,14 @@ def withdraw_required_from_catalog(
 
 
 def check_craft(client, output_item: str, count: int = 1) -> Dict:
-    """Check if a given output_item can be crafted.
+    """Check the same inventory plan used by execution without mutating the world."""
+    from .crafting import check
 
-    Tries the bridge `check_craft` route if available, otherwise falls back to
-    querying recipes and checking inventory locally.
-
-    Returns:
-        {"can_craft": bool, "missing": [{"item": str, "count": int}], "recipe_id": Optional[str]}
-    """
-    try:
-        # Try bridge-supported endpoint first
-        resp = client.transport.dispatch("check_craft", {"output_item": output_item, "count": count})
-        if resp.get("status") == "ok":
-            data = resp.get("data", {})
-            return {
-                "can_craft": bool(data.get("can_craft", False)),
-                "missing": data.get("missing", []),
-                "recipe_id": data.get("recipe_id"),
-            }
-    except Exception:
-        # Fallback to local inference
-        pass
-
-    # Fallback: get recipes and check inventory
-    recipes = get_recipes_for(client, output_item)
-    inv = get_inventory(client)
-
-    for r in recipes:
-        req = r.get("requires", {}) or r.get("ingredients", {})
-        missing = []
-        ok = True
-        for item, needed in req.items():
-            if inv.get(item, 0) < needed * count:
-                missing.append({"item": item, "count": needed * count - inv.get(item, 0)})
-                ok = False
-        if ok:
-            return {"can_craft": True, "missing": [], "recipe_id": r.get("id")}
-
-    # If none found craftable
-    return {"can_craft": False, "missing": [{"item": "unknown", "count": 0}], "recipe_id": None}
+    return check(client, output_item, count)
 
 
 def craft_item(client, recipe_id: str, count: int = 1) -> bool:
-    """Compatibility alias for verified crafting by output item ID."""
+    """Legacy bridge recipe IDs are namespaced output items."""
     return craft(client, recipe_id, count)
 
 

@@ -10,8 +10,8 @@ from ..resource_manager import ResourceManager
 from ..state_manager import Phase, StateManager
 from ...common import TaskResult, SequentialTask, ActionTask, harness_ops
 from ...common.crafting_engine import manual_spec
+from ...common.crafting import execute_grid
 from ...common.inventory import (
-    _craft_known_grid,
     craft,
     count_item,
     deposit_excess_to_chest,
@@ -1273,7 +1273,7 @@ class EnchantingPipelineHandler(PhaseHandler):
             return False
         if not harness_ops.ensure_crafting_table_open(client):
             return False
-        return _craft_known_grid(client, "minecraft:bookshelf", target)
+        return execute_grid(client, "minecraft:bookshelf", target)
 
     def _ensure_bookshelf_planks(
         self,

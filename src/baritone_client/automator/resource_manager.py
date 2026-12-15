@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..common.crafting_engine import RECIPES
+from ..common.crafting_plan import plan
 from ..common.tasks import TaskResult
 from .state_manager import Phase
 
@@ -14,7 +15,10 @@ def _recipe_requirements(recipe: Dict) -> Dict:
     slots = [slot for slot in recipe["grid"] if slot]
     counts = Counter("#coals" if set(slot.split("|")) == {"minecraft:coal", "minecraft:charcoal"}
                      else slot for slot in slots)
-    return {"ingredients": list(counts.items()), "yield": recipe["output"]}
+    requirements = {"ingredients": list(counts.items()), "yield": recipe["output"]}
+    if variants := recipe.get("variants"):
+        requirements["variants"] = [_recipe_requirements(variant) for variant in variants]
+    return requirements
 
 
 @dataclass
@@ -46,95 +50,78 @@ class ResourceRequirementValidator:
         self.recipes = recipes
         self.equivalencies = equivalencies
 
+    def _choices(self, selector):
+        choices = []
+        for item in selector.split("|"):
+            choices.extend(self.equivalencies.get(item, ()) if item.startswith("#") else (item,))
+        return tuple(dict.fromkeys(choices))
+
     def get_item_count(self, item_id: str, inventory: Dict[str, int]) -> int:
-        """
-        Get count of item, handling equivalency groups.
+        """Count all carried items accepted by a requirement."""
+        return sum(inventory.get(item, 0) for item in self._choices(item_id))
 
-        Args:
-            item_id: Item ID or group ID (starting with #)
-            inventory: Current inventory counts
+    def _grid_recipes(self):
+        def grid_recipe(recipe):
+            if "grid" in recipe:
+                return recipe
+            grid = []
+            for selector, count in recipe.get("ingredients", ()):
+                choices = "|".join(self._choices(selector))
+                if not choices or type(count) is not int or not 1 <= count <= 9 - len(grid):
+                    return None
+                grid.extend([choices] * count)
+            if not grid:
+                return None
+            return {"grid": grid + [None] * (9 - len(grid)), "output": recipe.get("yield", 1),
+                    "variants": [converted for variant in recipe.get("variants", ())
+                                 if (converted := grid_recipe(variant))]}
 
-        Returns:
-            Total count available
-        """
-        if "|" in item_id:
-            return sum(inventory.get(option, 0) for option in set(item_id.split("|")))
-        if item_id.startswith("#"):
-            group_items = self.equivalencies.get(item_id, [])
-            return sum(inventory.get(specific_item, 0) for specific_item in group_items)
-        return inventory.get(item_id, 0)
+        return {item: converted for item, recipe in self.recipes.items()
+                if (converted := grid_recipe(recipe))}
+
+    def _can_plan(self, requirements, inventory, recipes):
+        targets = Counter()
+        for item, quantity in requirements.items():
+            if quantity > 0:
+                choices = self._choices(item)
+                if not choices:
+                    return False
+                targets["|".join(choices)] += quantity
+        try:
+            plan(inventory, targets, recipes=recipes, diagnose_missing=False)
+        except ValueError:
+            return False
+        return True
 
     def has_requirement(self, item_id: str, required_quantity: int, inventory: Dict[str, int], _visiting=None) -> bool:
-        """
-        Check if a requirement can be satisfied from inventory, crafting, or alternatives.
+        """Check a single absolute requirement against carried items and crafts."""
+        return self.has_requirements({item_id: required_quantity}, inventory)
 
-        Properly checks alternative resources by validating group totals rather than
-        individual items, preventing false positives when alternatives exist but
-        aren't fully validated.
-
-        Args:
-            item_id: Required item ID
-            required_quantity: Minimum quantity needed
-            inventory: Current inventory counts
-
-        Returns:
-            True if requirement can be satisfied
-        """
-        # Check direct inventory (including group totals for equivalency groups)
-        current = self.get_item_count(item_id, inventory)
-        if current >= required_quantity:
-            return True
-
-        visiting = frozenset() if _visiting is None else _visiting
-        if item_id in visiting:
-            return False
-
-        if "|" in item_id:
-            # A selector may be supplied by crafting any of its accepted items.
-            # Account for the units already present across the selector first.
-            deficit = required_quantity - current
-            return any(
-                self.has_requirement(option, inventory.get(option, 0) + deficit,
-                                     inventory, visiting | {item_id})
-                for option in set(item_id.split("|"))
-            )
-
-        # Check if we can craft this item
-        recipe = self.recipes.get(item_id)
-        if recipe:
-            ingredients = recipe.get("ingredients", [])
-            yield_count = recipe.get("yield", 1)
-
-            # Calculate how many crafts we need
-            crafts_needed = (required_quantity - current + yield_count - 1) // yield_count  # Ceiling division
-
-            # Check if we have all ingredients (recursive check)
-            if all(self.has_requirement(ing_id, ing_count * crafts_needed, inventory, visiting | {item_id}) for ing_id, ing_count in ingredients):
-                return True
-
-        return False
+    def has_requirements(self, requirements: Dict[str, int], inventory: Dict[str, int]) -> bool:
+        """Check a whole bill using one inventory allocation."""
+        return self._can_plan(requirements, inventory, self._grid_recipes())
 
     def get_missing_requirements(self, requirements: Dict[str, int], inventory: Dict[str, int]) -> Dict[str, int]:
-        """
-        Get requirements that cannot be satisfied, properly filtering against inventory.
-
-        Unlike buggy implementations that only append items without checking inventory,
-        this correctly verifies actual inventory quantities before assuming requirements are missing.
-
-        Args:
-            requirements: Dict of item_id -> required_quantity
-            inventory: Current inventory counts
-
-        Returns:
-            Dict of item_id -> shortfall_quantity for unsatisfied requirements
-        """
+        """Report target shortfalls, preserving earlier requirements' allocations."""
+        recipes = self._grid_recipes()
+        if self._can_plan(requirements, inventory, recipes):
+            return {}
+        accepted = {}
         missing = {}
-        for item_id, required in requirements.items():
-            if not self.has_requirement(item_id, required, inventory):
-                # Calculate actual shortfall (can't be satisfied by crafting or alternatives)
-                current = self.get_item_count(item_id, inventory)
-                if current < required:
-                    missing[item_id] = required - current
+        for item, required in requirements.items():
+            accepted[item] = required
+            if self._can_plan(accepted, inventory, recipes):
+                continue
+            low, high = 0, required
+            while high - low > 1:
+                middle = (high + low) // 2
+                accepted[item] = middle
+                if self._can_plan(accepted, inventory, recipes):
+                    low = middle
+                else:
+                    high = middle
+            accepted[item] = low
+            missing[item] = required - low
         return missing
 
 
@@ -358,18 +345,22 @@ class ResourceManager:
                 if output in RECIPES:
                     self.recipes[output] = _recipe_requirements(RECIPES[output])
                     continue
-                if output in self.recipes:
-                    continue
                 slots = row.get("ingredients", [])
                 if not slots or any(not isinstance(slot, list) for slot in slots):
                     continue
                 selectors = ["|".join(sorted(set(slot))) for slot in slots if slot
                              and all(isinstance(item, str) for item in slot)]
                 if selectors and len(selectors) == sum(bool(slot) for slot in slots):
-                    self.recipes[output] = {
-                        "ingredients": list(Counter(selectors).items()),
-                        "yield": max(1, int(row.get("yield", 1))),
-                    }
+                    recipe = {"ingredients": list(Counter(selectors).items()),
+                              "yield": max(1, int(row.get("yield", 1)))}
+                    if output not in self.recipes:
+                        self.recipes[output] = recipe
+                    else:
+                        primary = self.recipes[output]
+                        if recipe != {key: primary[key] for key in ("ingredients", "yield")}:
+                            variants = primary.setdefault("variants", [])
+                            if recipe not in variants:
+                                variants.append(recipe)
         except Exception as exc:
             print(f"Could not fetch crafting recipes: {exc}")
 
@@ -515,10 +506,8 @@ class ResourceManager:
         Returns:
             True if all requirements met
         """
-        for item_id, required in requirements.items():
-            if not self.can_satisfy_requirement(item_id, required):
-                return False
-        return True
+        self.refresh_inventory()
+        return self.validator.has_requirements(requirements, self.cached_inventory)
     
     def check_phase_requirements(self, phase: Phase) -> Dict[str, int]:
         """

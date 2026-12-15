@@ -122,6 +122,34 @@ The legacy queue records requests and does not launch them. Python uses
 `place_recipe` for resolved table grids with a click fallback for safe failures.
 A partial batch or uncertain collection must stop the operation before retry.
 
-The resource manager estimates requirements for a limited progression set
-and unlocked displays. It does not reserve inventory across independent
-goals. A successful estimate is insufficient evidence of a completed craft.
+## Controller entry points
+
+Use `baritone_client.common.crafting` for new callers.
+
+| Call | Meaning |
+| --- | --- |
+| `check(client, item, count)` | Estimate whether carried quantities can produce additional output. Menu access, stack eligibility and server acceptance require execution. |
+| `craft(client, item, count)` | Produce additional output using the existing progression preparation rules. |
+| `ensure(client, item, quantity)` | Reach an absolute inventory target. By default, use carried supplies and an accessible table or the player grid. |
+| `run_station(client, station, action=..., **kwargs)` | Dispatch an allowed operation to the station driver with its existing evidence checks and return type. |
+
+The bounded planner accounts for alternate inputs, batch yields and shared
+stock within a request. Resource estimates, machine supply and grid execution
+apply their own allowed intermediate recipes and reserve policies. Managed
+storage requires automation state. Gathering is opt-in for `ensure`.
+Planning does not lock items against other jobs.
+
+The production grid and furnace drivers work without the test harness.
+Native recipe-book placement requires an exact eligible recipe and a clean
+menu. The bridge reports `plain_for_crafting` for ordinary ingredients,
+including unstackable items. Discard checks still use `plain_for_feed`.
+
+Run `python -m pytest -q tests/test_crafting_simulation.py tests/test_crafting_service.py`
+for all 1,039 catalog grids and the controller regressions. These simulations
+check planning and placement data offline. Live validation still requires a
+compatible bridge, a server and a controlled inventory.
+
+The production report groups `craft_outcome` events by source and item.
+Review success rates, surplus and failures by phase. Observed input decreases
+on failed attempts may include partial output. Missing evidence counts as
+unknown loss.

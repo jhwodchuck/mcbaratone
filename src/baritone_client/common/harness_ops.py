@@ -1,23 +1,9 @@
-"""
-Adapter exposing the battle-tested functional-harness primitives
-(tests/functional/shared + tests/utils/mc_harness) to the automator.
+"""Compatibility entry points for crafting and survival interactions.
 
-The harness library was hardened over hundreds of consecutive live runs and
-solves problems the automator's native actions handle poorly: finding real
-placement spots, opening containers with GUI verification, and crafting
-without recipe listing (unavailable on 1.21.4 clients) via manual grid
-clicks.
-
-Imports are lazy: the harness modules import `from baritone_client import
-Client`, so pulling them in at module load time creates a circular import
-when this module is itself loaded during baritone_client initialization.
-Everything degrades gracefully: if the tests package is not importable
-(e.g. an installed copy of baritone_client without the repo checkout),
-available() is False and callers fall back to their native logic.
-
-Only survival-safe helpers are exposed. The harness also contains
-creative/cheat utilities (give_item, set_block, teleport) which must never
-be used by the autonomous survival controller - do not add them here.
+Crafting uses the production grid and workstation drivers. Placement,
+storage and other legacy helpers load their functional-harness adapters
+lazily when running from a source checkout. Keep the imported helpers
+survival-safe.
 """
 
 import os
@@ -102,18 +88,6 @@ def _load():
             "TestContext": TestContext,
             "ensure_item_in_hotbar": mc_inventory.ensure_item_in_hotbar,
             "select_hotbar_item": mc_inventory.select_hotbar_item,
-            "ensure_crafting_table_open": inv_ops.ensure_crafting_table_open,
-            "craft_tool_manual_generic": inv_ops._craft_tool_manual_generic,
-            "craft_armor_manual_generic": inv_ops._craft_armor_manual_generic,
-            "craft_bed_manual": inv_ops.craft_bed_manual,
-            "craft_door_manual": inv_ops.craft_door_manual,
-            "craft_chest_manual": inv_ops.craft_chest_manual,
-            "craft_furnace_manual": inv_ops.craft_furnace_manual,
-            "craft_crafting_table_manual": inv_ops.craft_crafting_table_manual,
-            "craft_planks_manual": inv_ops.craft_planks_manual,
-            "craft_recipe_manual": inv_ops.craft_recipe_manual,
-            "ensure_crafting_output_space": inv_ops.ensure_crafting_output_space,
-            "smelt_in_furnace": inv_ops.smelt_in_furnace,
             "open_container": inv_ops.do_open_container,
             "count_any_planks": inv_ops.count_any_planks,
             "count_all_logs": inv_ops.count_all_logs,
@@ -156,8 +130,9 @@ def make_ctx(client):
 
 def ensure_crafting_table_open(client, table_pos=None) -> bool:
     """Find/place a crafting table nearby and open its GUI (verified)."""
-    h = _load()
-    return bool(h["ensure_crafting_table_open"](make_ctx(client), table_pos=table_pos))
+    from .crafting_workstation import ensure_table_open
+
+    return ensure_table_open(client, table_pos)
 
 
 def place_block(client, x, y, z, block_type) -> bool:
@@ -257,95 +232,67 @@ def parse_armor_id(item_id: str):
 
 
 def craft_tool_manual(client, item_id: str) -> bool:
-    """
-    Craft a tool by clicking ingredients into the open crafting-table grid.
-    Requires the table GUI to already be open (see ensure_crafting_table_open).
-    Immune to the missing recipe-listing on 1.21.4.
-    """
-    parsed = parse_tool_id(item_id)
-    if not parsed:
-        return False
-    material, tool = parsed
-    h = _load()
-    return bool(h["craft_tool_manual_generic"](make_ctx(client), material, tool, item_id))
+    """Craft a tool in the verified, already-open crafting table."""
+    from .crafting_grid import craft_catalog_recipe
+
+    return bool(parse_tool_id(item_id)) and craft_catalog_recipe(client, item_id)
 
 
 def craft_armor_manual(client, item_id: str) -> bool:
-    """Craft one armor piece in a verified, already-open 3x3 table."""
-    parsed = parse_armor_id(item_id)
-    if not parsed:
-        return False
-    material, armor_type = parsed
-    h = _load()
-    return bool(
-        h["craft_armor_manual_generic"](
-            make_ctx(client), material, armor_type, item_id
-        )
-    )
+    """Craft one armor piece in the verified, already-open crafting table."""
+    from .crafting_grid import craft_catalog_recipe
+
+    return bool(parse_armor_id(item_id)) and craft_catalog_recipe(client, item_id)
 
 
 def craft_bed_manual(client, bed_id="minecraft:white_bed") -> bool:
-    return bool(_load()["craft_bed_manual"](make_ctx(client), bed_id))
+    """Prefer the requested bed color, then use another available color."""
+    from .crafting_grid import RECIPES, craft_catalog_recipe
+
+    alternatives = tuple(item for item in RECIPES if item.endswith("_bed") and item != bed_id)
+    return craft_catalog_recipe(client, bed_id, alternatives=alternatives)
 
 
 def craft_door_manual(client, door_id="minecraft:oak_door") -> bool:
-    return bool(_load()["craft_door_manual"](make_ctx(client), door_id))
+    """Craft the requested door, or use another available wood family."""
+    from .crafting_grid import RECIPES, craft_catalog_recipe
+
+    alternatives = tuple(
+        item for item in RECIPES
+        if item.endswith("_door") and item not in {door_id, "minecraft:iron_door"}
+    )
+    return craft_catalog_recipe(client, door_id, alternatives=alternatives)
 
 
 def craft_chest_manual(client) -> bool:
-    return bool(_load()["craft_chest_manual"](make_ctx(client)))
+    from .crafting_grid import craft_catalog_recipe
+
+    return craft_catalog_recipe(client, "minecraft:chest")
 
 
 def craft_furnace_manual(client) -> bool:
-    return bool(_load()["craft_furnace_manual"](make_ctx(client)))
+    from .crafting_grid import craft_catalog_recipe
+
+    return craft_catalog_recipe(client, "minecraft:furnace")
+
+
+def crafting_available(client) -> bool:
+    """Whether the client can dispatch production crafting commands."""
+    return callable(getattr(getattr(client, "transport", None), "dispatch", None))
 
 
 def craft_crafting_table_manual(client) -> bool:
     """Craft a table in the player's 2x2 grid without recipe lookup."""
-    return bool(_load()["craft_crafting_table_manual"](make_ctx(client)))
+    from .crafting_grid import craft_table
+
+    return craft_table(client)
 
 
 def craft_planks_manual(client, plank_id: str, output_count: int = 4) -> bool:
     """Craft one wood family's planks in the verified player 2x2 grid."""
-    return bool(
-        _load()["craft_planks_manual"](
-            make_ctx(client), plank_id, output_count=output_count
-        )
-    )
+    from .crafting_grid import craft_planks
 
-
-_SELECTOR_MEMBERS = {
-    "#coals": ("minecraft:coal", "minecraft:charcoal"),
-    "any_coal": ("minecraft:coal", "minecraft:charcoal"),
-}
-
-
-def _resolve_placement_selectors(client, placements):
-    """Replace tag selectors with a concrete item the player is carrying.
-
-    The bridge's native ``place_recipe`` only understands literal item ids --
-    it rejected a "#coals" selector outright with "Missing ingredient
-    '#coals' for grid slot 1", forcing every such craft down the slow Python
-    per-click path (or failing entirely). Resolving here lets both paths work
-    and keeps the recipe tables tag-based. Selectors with no carried member,
-    and ones the harness resolves itself such as "#planks", pass through
-    untouched.
-    """
-    from .inventory import count_item
-
-    resolved = []
-    for selector, slot in placements:
-        members = _SELECTOR_MEMBERS.get(selector)
-        if members:
-            carried = next(
-                (item for item in members if count_item(client, item) > 0),
-                None,
-            )
-            if carried is not None:
-                resolved.append((carried, slot))
-                continue
-        resolved.append((selector, slot))
-    return resolved
+    return craft_planks(client, plank_id, output_count)
 
 
 def craft_recipe_manual(
@@ -355,34 +302,10 @@ def craft_recipe_manual(
     crafts: int = 1,
     output_per_recipe: int = 1,
 ) -> bool:
-    """Drive an explicit progression recipe in an open crafting table.
+    """Drive an explicit recipe in an open crafting table."""
+    from .crafting_grid import craft_recipe
 
-    Tries the bridge-native ``place_recipe`` command first (single TCP
-    round-trip for the entire click choreography).  Falls back to the
-    Python per-click path only after an unsupported route or an explicit
-    pre-mutation refusal. Unknown outcomes stop the operation.
-    """
-    placements_list = _resolve_placement_selectors(client, placements)
-
-    if not _load()["ensure_crafting_output_space"](make_ctx(client)):
-        return False
-
-    # --- Bridge-native fast path ---
-    if _try_bridge_place_recipe(client, result_id, placements_list,
-                                crafts, output_per_recipe):
-        return True
-
-    # --- Python per-click fallback ---
-    return bool(
-        _load()["craft_recipe_manual"](
-            make_ctx(client),
-            result_id,
-            placements_list,
-            crafts=crafts,
-            output_per_recipe=output_per_recipe,
-            try_bridge=False,
-        )
-    )
+    return craft_recipe(client, result_id, placements, crafts, output_per_recipe)
 
 
 def place_recipe(
@@ -404,7 +327,11 @@ def place_recipe(
 
 
 def smelt_in_furnace(client, furnace_pos, input_id, fuel_id, output_id, output_count=1, wait_per_item=10.5) -> bool:
-    return bool(_load()["smelt_in_furnace"](make_ctx(client), furnace_pos, input_id, fuel_id, output_id, output_count, wait_per_item=wait_per_item))
+    from .crafting_stations import run_station
+
+    return run_station(client, "furnace", action="smelt", furnace_pos=furnace_pos,
+                       input_id=input_id, fuel_id=fuel_id, output_id=output_id,
+                       output_count=output_count, wait_per_item=wait_per_item)
 
 
 def open_container(

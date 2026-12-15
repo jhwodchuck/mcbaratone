@@ -58,11 +58,11 @@ def _stored(state: Any, item: str) -> int:
 
 def supply_composter(client: Any, state: Any, block: str, wanted: int) -> int:
     """Supply the bin through the verified machine grid, including slab batches."""
-    from .machine_materials import supply
+    from ..common.crafting import ensure
 
     if block != COMPOSTER:
         return blueprint.stock(client, state, block, wanted, "COMPOSTER")
-    if not supply(client, state, {COMPOSTER: wanted}):
+    if not ensure(client, COMPOSTER, wanted, state=state, allow_storage=True):
         return 0
     return _count(client, COMPOSTER)
 

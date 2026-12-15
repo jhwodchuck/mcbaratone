@@ -34,7 +34,10 @@ def dispatch_craft(client, route, payload):
         return None
     if not isinstance(data, dict) or data.get("retry_safe") is False:
         raise RuntimeError(f"Unverified collection for {route}, refusing duplicate fallback")
-    if not data or response.get("error") or response.get("success") is False:
+    if not data or any(
+        part.get("error") or part.get("success") is False or part.get("status") in ("error", "failed")
+        for part in (response, data)
+    ):
         raise RuntimeError(f"Unconfirmed {route}, refusing duplicate fallback")
     return data
 

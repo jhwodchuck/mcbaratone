@@ -144,10 +144,12 @@ def nearby(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["brewing", "enchanting"])
 def test_verified_visit(kind):
+    from baritone_client.common.crafting_stations import run_station
+
     client = Menu(kind)
     state, job, gates = choose(client)
     assert job.kind == OpportunityKind.WORKSTATION and gates[kind]["reason"] == "offered"
-    result = jobs.run(client, state, job)
+    result = run_station(client, jobs.station_for_job(job), action="visit", state=state, job=job)
     assert result[0] and result[2:] == (0, 1), result
     assert not client.sync and not client.cursor["count"]
     if kind == "brewing":

@@ -2684,7 +2684,7 @@ def _smelt_with_furnace(
     furnace_pos: Optional[tuple[int, int, int]] = None,
 ) -> bool:
     """Smelt an absolute output target using verified nearby infrastructure."""
-    from .base import place_furnace, open_furnace
+    from .base import place_furnace
     from .automation_utils import get_player_pos
 
     # Map desired output to input
@@ -2784,110 +2784,19 @@ def _smelt_with_furnace(
         print("  No verified furnace block is available for smelting.")
         return False
 
-    # Preferred: harness smelter (loads furnace, waits per item, verifies)
     from . import harness_ops
-    state = _read_state_optional(client, retries=3, label="Furnace distance state")
-    if state is None:
-        return False
-    position = state.get("block_position", state.get("position", {}))
-    distance = sum(
-        (float(position.get(axis, 0)) - float(coordinate)) ** 2
-        for axis, coordinate in zip(("x", "y", "z"), fpos)
-    ) ** 0.5
-    if distance > 4.5:
-        if not harness_ops.available() or not harness_ops.move_near(
-            client,
-            int(fpos[0]),
-            int(fpos[1]),
-            int(fpos[2]),
-            timeout=30.0,
+
+    try:
+        if harness_ops.smelt_in_furnace(
+            client, tuple(fpos), input_item, fuel_id, item_id, output_count=needed,
         ):
-            print(f"  Could not move beside furnace at {fpos}.")
-            return False
-    # Never issue a generic goto for the furnace coordinate itself: Baritone
-    # treats the solid goal block as an obstruction and mines the workstation.
-    verified_block = client.transport.dispatch(
-        "get_block",
-        {"x": int(fpos[0]), "y": int(fpos[1]), "z": int(fpos[2])},
-    ).get("id", "")
-    if "furnace" not in verified_block:
-        print(f"  Furnace disappeared before interaction (found {verified_block}).")
-        return False
+            return count_item(client, item_id) >= qty
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except RuntimeError as exc:
+        print(f"  Furnace batch could not be verified ({exc})")
 
-    if harness_ops.available():
-        try:
-            if harness_ops.smelt_in_furnace(
-                client,
-                tuple(fpos),
-                input_item,
-                fuel_id,
-                item_id,
-                output_count=needed,
-            ):
-                return count_item(client, item_id) >= qty
-            print("  Harness smelt fell short; trying native furnace flow...")
-        except Exception as e:
-            print(f"  Harness smelt failed (falling back): {e}")
-
-    if collect_finished_furnace_output(client, item_id, qty, fpos):
-        return True
-
-    # Native fallback uses the live container-slot list rather than raw player
-    # indices, then collects partial output throughout the burn.
-    if not open_furnace(client):
-        return False
-    screen = client.transport.dispatch("get_screen", {})
-    data = screen.get("data", screen)
-    slots = data.get("slots", [])
-
-    fuel_slot = next(
-        (
-            int(slot["slot"])
-            for slot in slots
-            if int(slot.get("slot", -1)) >= 3 and slot.get("id") == fuel_id
-        ),
-        None,
-    )
-    input_slot = next(
-        (
-            int(slot["slot"])
-            for slot in slots
-            if int(slot.get("slot", -1)) >= 3 and slot.get("id") == input_item
-        ),
-        None,
-    )
-    if fuel_slot is None or input_slot is None:
-        client.transport.dispatch("close_screen", {})
-        return False
-    client.transport.dispatch(
-        "inventory_click",
-        {"slot": fuel_slot, "type": "QUICK_MOVE", "button": 0},
-    )
-    client.transport.dispatch(
-        "inventory_click",
-        {"slot": input_slot, "type": "QUICK_MOVE", "button": 0},
-    )
-
-    deadline = time.monotonic() + max(15.0, needed * 10.5 + 15.0)
-    while time.monotonic() < deadline:
-        screen = client.transport.dispatch("get_screen", {})
-        data = screen.get("data", screen)
-        output = next(
-            (slot for slot in data.get("slots", []) if slot.get("slot") == 2),
-            None,
-        )
-        if output and output.get("id") == item_id and output.get("count", 0) > 0:
-            client.transport.dispatch(
-                "inventory_click",
-                {"slot": 2, "type": "QUICK_MOVE", "button": 0},
-            )
-        if count_item(client, item_id) >= qty:
-            client.transport.dispatch("close_screen", {})
-            return True
-        time.sleep(1.0)
-
-    client.transport.dispatch("close_screen", {})
-    return count_item(client, item_id) >= qty
+    return collect_finished_furnace_output(client, item_id, qty, fpos)
 
 
 def _smelt_requirement_shortfall(

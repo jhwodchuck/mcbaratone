@@ -163,6 +163,52 @@ def furnace_run(monkeypatch):
         ctx, (1, 2, 3), "minecraft:beef", "minecraft:oak_log", "minecraft:cooked_beef", count)
 
 
+def test_production_smelt_collects_verified_output_without_loading_test_harness(monkeypatch):
+    from baritone_client.common import container_reads, furnace_processing, harness_ops
+
+    ctx = FurnaceContext()
+    position = (1, 2, 3)
+    opened = False
+    interactions = []
+
+    def dispatch(route, payload):
+        nonlocal opened
+        if route == "get_screen" and not opened:
+            return {"sync_id": 0}
+        if route == "get_block":
+            return {"id": "minecraft:furnace", "loaded": True}
+        if route == "interact_block":
+            assert payload == {"x": 1, "y": 2, "z": 3, "expected_block": "minecraft:furnace"}
+            interactions.append(route)
+            opened = True
+            return {"accepted": True}
+        if route == "close_screen":
+            opened = False
+            return {}
+        result = ctx.dispatch(route, payload)
+        if route == "get_screen":
+            result.update(cursor_empty=True, workstation_token="current-furnace")
+        return result
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(inventory, "count_item", lambda _, item: ctx.count_item(item))
+    monkeypatch.setattr(container_reads, "approach_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(furnace_processing.time, "sleep", lambda _: None)
+
+    def refuse_harness():
+        pytest.fail("Production smelting loaded the test harness")
+
+    monkeypatch.setattr(harness_ops, "_load", refuse_harness)
+    assert harness_ops.smelt_in_furnace(
+        client, position, "minecraft:beef", "minecraft:oak_log", "minecraft:cooked_beef", 4,
+    )
+    assert ctx.count_item("minecraft:cooked_beef") == 4
+    assert interactions == ["interact_block"]
+    assert [route for route, _ in ctx.calls] == ["smelt_items", "inventory_click"]
+    assert ctx.calls[1][1]["workstation_token"] == "current-furnace"
+    assert not opened
+
+
 def test_full_inventory_collects_existing_food_before_foreign_input(furnace_run):
     ctx = FurnaceContext(full=True)
     ctx.slots[0] = stack("minecraft:raw_iron", 2)

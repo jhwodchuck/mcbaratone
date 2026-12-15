@@ -728,7 +728,11 @@ class AdaptiveScheduler:
             elif opportunity.kind is OpportunityKind.UTILITY:
                 result = OpportunityResult(opportunity, *utility_jobs.run(self.client, self.state, opportunity))
             elif opportunity.kind is OpportunityKind.WORKSTATION:
-                result = OpportunityResult(opportunity, *station_jobs.run(self.client, self.state, opportunity))
+                from ..common.crafting_stations import run_station
+
+                result = OpportunityResult(opportunity, *run_station(
+                    self.client, station_jobs.station_for_job(opportunity), action="visit",
+                    state=self.state, job=opportunity))
             elif opportunity.kind in home_works.KINDS:
                 result = OpportunityResult(opportunity, *home_works.run(self.client, self.state, opportunity))
             elif opportunity.kind is OpportunityKind.GEAR_RECYCLING:

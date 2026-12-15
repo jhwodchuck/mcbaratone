@@ -7,6 +7,8 @@ from baritone_client.actions.base import BaseAction
 from baritone_client.actions.inventory import InventoryAction
 from baritone_client.actions.movement import MovementAction
 from baritone_client.common import harness_ops, inventory
+from baritone_client.common.furnace_recovery import SMELTING_INPUTS
+from baritone_client.common.utility_blocks import inspect_block
 from baritone_client.core.interfaces import ActionContext, ActionResult
 
 
@@ -269,13 +271,25 @@ class CraftingAction(BaseAction):
             
         return self.craft(context, item_id, count)
 
-    def smelt(self, context: ActionContext, item_id: str, count: int = 1) -> bool:
-        """Smelt items using a furnace."""
-        # Simple placeholder port
+    def smelt(self, context: ActionContext, item_id: str, count: int = 1, *,
+              output_id: str | None = None, fuel_id: str = "minecraft:coal") -> bool:
+        """Collect additional smelted output from a nearby furnace."""
+        if type(count) is not int or count < 1 or not isinstance(item_id, str):
+            return False
+        item_id = item_id if ":" in item_id else "minecraft:" + item_id
+        if output_id is None:
+            output_id = next((result for result, raw in SMELTING_INPUTS.items() if item_id in {
+                raw,
+                raw.replace(":raw_", ":") + "_ore",
+                raw.replace(":raw_", ":deepslate_") + "_ore",
+            }), None)
+        if not output_id:
+            return False
         furnace_pos = self.movement.find_nearby_block(context, ["minecraft:furnace"], radius=4)
-        if furnace_pos:
-            self.run_command(context, "interact_block", {"x": furnace_pos[0], "y": furnace_pos[1], "z": furnace_pos[2]})
-            time.sleep(1)
-            print(f"Smelting {item_id} (Stub)")
-            return True
-        return False
+        if furnace_pos is None:
+            return False
+        block = inspect_block(context.client, *furnace_pos)
+        if block is None or block.get("id") != "minecraft:furnace":
+            return False
+        return harness_ops.smelt_in_furnace(context.client, furnace_pos, item_id, fuel_id,
+                                            output_id, output_count=count)

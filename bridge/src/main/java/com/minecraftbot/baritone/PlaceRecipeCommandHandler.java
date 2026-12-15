@@ -758,7 +758,8 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
 
     /** Respect customized ingredients, including unstackable tools and equipment. */
     static boolean plainIngredient(ItemStack stack) {
-        return !stack.isEmpty() && stack.getCount() <= stack.getMaxStackSize()
+        return !stack.isEmpty() && stack.typeHolder() != null && stack.getCount() > 0
+                && stack.getCount() <= stack.getMaxStackSize()
                 && ItemStack.isSameItemSameComponents(stack, new ItemStack(stack.typeHolder()));
     }
 

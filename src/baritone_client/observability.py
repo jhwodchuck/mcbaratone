@@ -71,6 +71,7 @@ _HISTORY_FIELDS = {
     "crafter_machine": "success detail recipe queued pending",
     "machine_materials": "outcome reason shortages suppliers consumer",
     "production_yield": "source items",
+    "craft_outcome": "item requested produced success reason consumed source phase",
     "workstation_access": "station access_stand verified",
     "production_status": "kind status target unit observed not_before action",
     "blueprint_site_search": "key width depth rejected selected",
@@ -165,7 +166,7 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
             elif key == "detail" and re.match(r"^[\w.]+: ", value):
                 value = value.partition(":")[0]  # Do not retain exception messages.
             value = value[:200]
-        elif key in ("items", "delta", "shortages", "rejected") and isinstance(value, dict):
+        elif key in ("items", "delta", "shortages", "rejected", "consumed") and isinstance(value, dict):
             value = {k[:96]: v for k, v in value.items() if type(v) is int}
         elif key == "suppliers" and isinstance(value, dict):
             value = {k: v for k, v in value.items() if re.fullmatch(r"minecraft:[a-z_]{1,64}", k)

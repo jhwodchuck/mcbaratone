@@ -6,7 +6,8 @@ import sqlite3
 from ..common import container_reads
 from ..common.chest_pairs import _data, _valid_slot
 from ..common.container_transfer import withdraw_bounded_items
-from ..common.crafting_engine import RECIPES, manual_spec, table_slots
+from ..common.crafting_engine import RECIPES, table_slots
+from ..common.crafting_plan import PlanningError, plan
 from ..common.food_supply import _base_anchor
 from ..common.harness_ops import open_container
 from ..common.material_needs import supplier
@@ -40,7 +41,9 @@ MAX_CRAFTS = 14
 def _ingredient_choices(item):
     if item not in RECIPES or (item not in COMPONENTS and not item.endswith(("_planks", "_slab"))):
         return ()
-    return tuple(choices for _, choices in table_slots(RECIPES[item]))
+    recipe = RECIPES[item]
+    return tuple(choices for variant in (recipe, *recipe.get("variants", ()))
+                 for _, choices in table_slots(variant))
 
 
 def _supplies():
@@ -137,80 +140,33 @@ def restock_feed(client, state, pack, item, amount):
 
 
 def _plan(pack, needed, stock, *, shortages=None):
-    """Simulate the entire bill, reserving finished components before their ingredients."""
-    if shortages is not None:
-        # Exhaust real alternatives before simulating any missing ingredients.
-        try:
-            return _plan(pack, needed, stock)
-        except ValueError:
-            pass
-    pulls, crafts = Counter(), []
-    available = pack.copy()
-
-    def in_storage(item):
-        return stock.get(item, (0,))[0] - pulls[item]
-
-    def use_one(choices):
-        if len(choices) == 1:
-            use(choices[0], 1)
-            return choices[0]
-        for item in sorted(choices, key=lambda key: (available[key], in_storage(key)), reverse=True):
-            if available[item] or in_storage(item):
-                use(item, 1)
-                return item
-        for item in choices:
-            if not _ingredient_choices(item):
-                continue
-            saved_available, saved_pulls, saved_crafts = available.copy(), pulls.copy(), len(crafts)
-            try:
-                use(item, 1)
-            except ValueError:
-                available.clear()
-                available.update(saved_available)
-                pulls.clear()
-                pulls.update(saved_pulls)
-                del crafts[saved_crafts:]
-            else:
-                return item
+    """Reserve all components and needed pulls before touching inventory."""
+    pulls = Counter()
+    try:
+        crafts = plan(pack, needed, allowed={item for item in SUPPLIES if _ingredient_choices(item)},
+                      stock={item: count for item, (count, _) in stock.items()}, pulls=pulls,
+                      max_crafts=MAX_CRAFTS, max_pulls=MAX_PULLS, reserves={IRON: LOW_STOCK},
+                      diagnose_missing=shortages is not None)
+    except PlanningError as exc:
         if shortages is not None:
-            use(choices[0], 1)
-            return choices[0]
-        raise ValueError("missing_" + choices[0].removeprefix(MC))
-
-    def use(item, amount):
-        if available[item] < amount and item in stock:
-            take = min(amount - available[item], in_storage(item))
-            if take:
-                pulls[item] += take
-                available[item] += take
-        while available[item] < amount:
-            ingredients = _ingredient_choices(item)
-            if not ingredients and shortages is not None:
-                shortages[item] += amount - available[item]
-                available[item] = amount
-                break
-            require(ingredients, "missing_" + item.removeprefix(MC))
-            # Reserve wood subcomponents before taking interchangeable planks from their supply.
-            ordered = sorted(ingredients, key=lambda choices: choices[0].endswith("_planks"))
-            reserved = Counter(use_one(choices) for choices in ordered)
-            spec = manual_spec(item, reserved)
-            require(spec, "invalid_recipe_" + item.removeprefix(MC))
-            require(len(crafts) < MAX_CRAFTS, "craft_limit")
-            crafts.append((item, spec["placements"], spec["output"]))
-            available[item] += spec["output"]
-        available[item] -= amount
-
-    for item, n in needed.items():
-        use(item, n)
-    if any(ingredient == IRON for _, cells, _ in crafts for ingredient, _ in cells):
-        use(IRON, LOW_STOCK)
-    if shortages:
-        raise ValueError("missing_" + next(iter(shortages)).removeprefix(MC))
-    require(len(pulls) <= MAX_PULLS, "withdrawal_limit")
+            shortages.update(exc.missing)
+        raise
     return pulls, crafts
 
 
 def _craft(client, anchor, table, expected, item, placements, output):
+    try:
+        _verified_craft(client, anchor, table, expected, item, placements, output)
+    except Exception as exc:
+        emit_diagnostic("craft_outcome", item=item, requested=output, produced=None, success=False,
+                        reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                        consumed=None, source="machine")
+        raise
+    emit_diagnostic("craft_outcome", item=item, requested=output, produced=output, success=True,
+                    reason="verified", consumed=dict(Counter(k for k, _ in placements)), source="machine")
+
+
+def _verified_craft(client, anchor, table, expected, item, placements, output):
     with jobs.exclusive_combat_action(client, blocking=False) as acquired:
         require(acquired, "controls_busy")
         jobs.safe(client, anchor)
@@ -307,7 +263,7 @@ def supply(client, state, needed) -> bool:
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:
-        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         emit_diagnostic("machine_materials", outcome="blocked", reason=reason[:100], consumer=consumer,
                         shortages=dict(shortages), suppliers={k: supplier(k) for k in shortages})
         return False

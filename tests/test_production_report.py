@@ -63,3 +63,25 @@ def test_keep_machine_inputs_when_dropping(monkeypatch):
     monkeypatch.setattr(inventory, "free_inventory_slots", lambda _: 0)
     monkeypatch.setattr(inventory, "drop_items", lambda *a, **kw: 1 / 0)
     assert not space_reclaim.reclaim_drop_tier(object(), 1)
+
+
+def test_craft_outcomes_track_success_loss_surplus_and_phase_blockers(monkeypatch, tmp_path):
+    monkeypatch.setattr(obs, "_OUTPUT_DIR", tmp_path)
+    obs._CURRENT_PHASE.set("smelt")
+    obs.emit_diagnostic("craft_outcome", item="minecraft:iron_ingot", requested=2,
+                        produced=3, success=True, reason="", consumed=None, source="forge")
+    obs._CURRENT_PHASE.set("assemble")
+    obs.emit_diagnostic("craft_outcome", item="minecraft:iron_ingot", requested=2,
+                        produced=None, success=False, reason="missing_parts",
+                        consumed={"minecraft:iron_ore": 2}, source="forge")
+    obs._CURRENT_PHASE.set("unknown")
+    obs.emit_diagnostic("craft_outcome", item="minecraft:iron_ingot", requested=1,
+                        produced=None, success=False, reason="no_station",
+                        consumed=None, source="forge")
+    result = report(list(history(tmp_path / "telemetry", 0)))
+    craft = result["jobs"]["forge"]["crafting"]["minecraft:iron_ingot"]
+    assert craft["success_rate"] == 1 / 3
+    assert craft["surplus"] == 1
+    assert craft["observed_input_loss"] == {"minecraft:iron_ore": 2}
+    assert craft["unknown_input_loss"] == 1
+    assert craft["phases"] == {"assemble": {"missing_parts": 1}, "unknown": {"no_station": 1}}
