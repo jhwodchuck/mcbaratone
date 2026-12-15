@@ -105,4 +105,12 @@ class PlaceRecipeCommandHandlerTest {
         damaged.setDamageValue(1);
         assertFalse(PlaceRecipeCommandHandler.plainIngredient(damaged));
     }
+
+    @Test
+    void incompleteStackCannotQualifyAsPlain() {
+        var stack = org.mockito.Mockito.mock(net.minecraft.world.item.ItemStack.class);
+        org.mockito.Mockito.when(stack.getCount()).thenReturn(1);
+        org.mockito.Mockito.when(stack.getMaxStackSize()).thenReturn(64);
+        assertFalse(PlaceRecipeCommandHandler.plainIngredient(stack));
+    }
 }

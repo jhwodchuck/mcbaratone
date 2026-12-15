@@ -128,7 +128,7 @@ class FoodAndIronTransport:
             stacks = {slot: (item, count) for slot, (item, count) in enumerate(self.items.items(), 9)
                       if count > 0}
             return {
-                "type": "InventoryMenu",
+                "type": "InventoryMenu", "sync_id": 0, "cursor_empty": True,
                 "slots": [
                     {"slot": slot, "id": item, "count": count, "plain_for_feed": count > 0}
                     for slot in range(46)
@@ -1587,7 +1587,7 @@ def test_golden_helmet_uses_one_verified_recipe_without_empty_clicks(monkeypatch
             return {"inventory": [dict(slot=i, id=item, count=n)
                                   for i, (item, n) in enumerate(carried.items()) if n]}
         if route == "get_screen":
-            return {"type": "CraftingMenu", "slots": [
+            return {"type": "CraftingMenu", "sync_id": 7, "cursor_empty": True, "slots": [
                 dict(slot=i, id=ingot if i == 37 else "minecraft:air", count=gold if i == 37 else 0,
                      plain_for_feed=i == 37)
                 for i in range(46)

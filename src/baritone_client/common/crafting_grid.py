@@ -28,6 +28,7 @@ _DISCARD_PRIORITY = (
     "minecraft:grass_block",
     "minecraft:moss_block",
     "minecraft:dirt",
+    "minecraft:tuff",
 )
 
 
@@ -64,7 +65,10 @@ def parse_menu(response, *, player=None, identity=None):
         return None
     if player is not None and player != (grid_size == 4):
         return None
-    menu_identity = (menu_type, data.get("sync_id"))
+    sync = data.get("sync_id")
+    if type(sync) is not int or (sync != 0 if grid_size == 4 else sync <= 0):
+        return None
+    menu_identity = (menu_type, sync)
     if identity is not None and identity != menu_identity:
         return None
     rows = data.get("slots")
@@ -90,15 +94,12 @@ def parse_menu(response, *, player=None, identity=None):
 
 
 def _click(client, menu, slot, action, button=0):
-    payload = {"slot": slot, "type": action, "button": button}
-    if menu.identity[1] is not None:
-        payload["sync_id"] = menu.identity[1]
+    payload = {"slot": slot, "type": action, "button": button, "sync_id": menu.identity[1]}
     reply = client.transport.dispatch("inventory_click", payload)
     data = response_data(reply)
-    return isinstance(reply, dict) and not (
-        reply.get("error") or reply.get("success") is False
-        or (isinstance(reply.get("data"), dict) and reply["data"].get("error"))
-        or data.get("retry_safe") is False
+    return data.get("clicked") is True and not any(
+        part.get("success") is False or part.get("status") in ("error", "failed")
+        or part.get("retry_safe") is False for part in (reply, data)
     )
 
 
@@ -125,8 +126,6 @@ def _counts(menu, available=None):
 
 
 def _discard_slot(menu, protected, keep_cobble):
-    from .space_reclaim import space_reclaim_deposit_items
-
     slots = menu.slots
     player_slots = [slot for slot in _player_slots(menu) if slot in menu.discardable]
     for item_id in _DISCARD_PRIORITY:
@@ -142,16 +141,11 @@ def _discard_slot(menu, protected, keep_cobble):
     ]
     if candidates:
         return min(candidates, key=lambda slot: slots[slot][1])
-    shedable = space_reclaim_deposit_items(counts)
-    candidates = [
-        slot for slot in player_slots
-        if slots[slot][0] in shedable and slots[slot][0] not in protected
-    ]
-    return max(candidates, key=lambda slot: slots[slot][1], default=None)
+    return None
 
 
 def _cursor_empty(menu):
-    return menu.data.get("cursor_empty", True) is True and not (
+    return menu.data.get("cursor_empty") is True and not (
         (menu.data.get("cursor") or {}).get("count", 0)
     )
 

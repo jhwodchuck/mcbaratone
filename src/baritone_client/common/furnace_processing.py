@@ -113,14 +113,18 @@ def _reserve_furnace_transfer_space(client, data, item, protected_ids, report) -
         "smooth_basalt", "basalt", "calcite", "granite", "andesite", "diorite",
         "gravel", "netherrack", "tuff", "rotten_flesh", "leaf_litter",
     )}
-    candidates = [s for s in player if s.get("id") in shedable
+    candidates = [s for s in player if s.get("id") in shedable and s.get("plain_for_feed") is True
                   and s.get("id") not in protected_ids and int(s.get("count", 0)) > 0]
     if not candidates:
         report("Furnace transfer blocked: no safe inventory capacity")
         return False
     candidate = min(candidates, key=lambda s: int(s.get("count", 0)))
+    latest = _screen(client)
+    if (latest.get("sync_id") != data["sync_id"] or latest.get("type") != data.get("type")
+            or latest.get("cursor_empty") is not True or latest.get("slots") != data.get("slots")):
+        return False
     report(f"Inventory full; dropping surplus bulk {candidate['id']} x{candidate['count']} for furnace transfer")
-    _click(client, data, int(candidate["slot"]), "THROW", 1)
+    _click(client, latest, int(candidate["slot"]), "THROW", 1)
     refreshed = _screen(client)
     if refreshed.get("sync_id") != data["sync_id"]:
         return False
@@ -186,6 +190,15 @@ def complete_furnace_batch(client, input_id, fuel_id, output_id, output_count, w
     if occupied(slots[1]) and slots[1].get("id") not in FURNACE_FUEL_SMELTS and not collect(1):
         return False
     _, slots = read()
+    # Never consume custom or unverified stock, even if its ID matches.
+    # Fuel may already be burning, but adding more input could consume a
+    # customized fuel stack held in the furnace.
+    def plain(slot):
+        return slot.get("plain_for_crafting", slot.get("plain_for_feed")) is True
+
+    if any(occupied(slots[i]) and not plain(slots[i]) for i in (0, 1)):
+        report("Furnace contains customized or unverified stock")
+        return False
     payload = {"sync_id": menu_id, "expected_output": output_id}
     for target, key, item_id in ((0, "input_slot", input_id), (1, "fuel_slot", fuel_id)):
         loaded = slots[target]
@@ -194,9 +207,12 @@ def complete_furnace_batch(client, input_id, fuel_id, output_id, output_count, w
         if int(loaded.get("count", 0)) >= int(loaded.get("max_count", 64)):
             continue
         source = next((s for i, s in slots.items() if i >= 3
-                       and s.get("id") == item_id and occupied(s)), None)
+                       and s.get("id") == item_id and occupied(s) and plain(s)), None)
         if source is not None:
             payload[key] = int(source["slot"])
+        elif any(i >= 3 and s.get("id") == item_id and occupied(s) for i, s in slots.items()):
+            report("No plain furnace source stack")
+            return False
         elif target == 0 and not occupied(loaded):
             report("Missing smelt input in inventory and furnace")
             return False
@@ -221,12 +237,15 @@ def complete_furnace_batch(client, input_id, fuel_id, output_id, output_count, w
                 return False
             if count_output() >= target_output_count:
                 return True
+            _, slots = read()
+        if any(occupied(slots[i]) and not plain(slots[i]) for i in (0, 1)):
+            return False
         # A retained fuel species can run out before this batch finishes.
         # Top up only from fresh evidence of an empty compartment, never
         # replay a previous transfer after an unknown outcome.
         if occupied(slots[0]) and not occupied(slots[1]):
             source = next((s for i, s in slots.items() if i >= 3
-                           and s.get("id") == fuel_id and occupied(s)), None)
+                           and s.get("id") == fuel_id and occupied(s) and plain(s)), None)
             if source is not None:
                 result = response_data(client.transport.dispatch("smelt_items", {
                     "sync_id": menu_id, "fuel_slot": int(source["slot"]),

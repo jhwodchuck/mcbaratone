@@ -304,6 +304,12 @@ def _kind_for_target(target):
     return "brewing" if target in MIXES else "enchanting"
 
 
+def visit_job(client, state, job):
+    from ..common.crafting_stations import run_station
+
+    return run_station(client, station_for_job(job), action="visit", state=state, job=job)
+
+
 def station_for_job(job):
     if job.target_item in STATIONS.values():
         return job.target_item

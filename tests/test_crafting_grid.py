@@ -84,7 +84,7 @@ class GridTransport:
             self.slots[0] = self.result if ready else AIR
         if slot == 0 and action == "QUICK_MOVE" and self.collect:
             self.slots.update(self.remainders)
-        return {}
+        return {"data": {"clicked": True}}
 
     def find_empty_slot(self):
         return next(slot for slot in range(9 if self.player else 10, 45 if self.player else 46)
@@ -199,7 +199,8 @@ def test_existing_table_is_verified_without_loading_harness():
                 self.opened = True
                 return {}
             assert route == "get_screen"
-            return {"type": "CraftingMenu" if self.opened else "InventoryMenu", "slots": menu_rows()}
+            return {"type": "CraftingMenu" if self.opened else "InventoryMenu",
+                    "sync_id": 7 if self.opened else 0, "cursor_empty": True, "slots": menu_rows()}
 
     assert harness_ops.ensure_crafting_table_open(SimpleNamespace(transport=Transport()), table_pos=(3, 65, 1))
 
@@ -290,3 +291,41 @@ def test_specialized_crafting_drives_catalog_recipe_without_harness(driver, args
     transport.native = native
     assert driver(SimpleNamespace(transport=transport), *args)
     assert requested == [(output, yield_count)]
+
+
+@pytest.mark.parametrize("item", ["cobblestone", "redstone", "torch", "quartz"])
+def test_banking_eligibility_does_not_authorize_throw(item):
+    stacks = {slot: ("minecraft:diamond", 64) for slot in range(9, 45)}
+    stacks[9] = ("minecraft:" + item, 4)
+    transport = GridTransport(stacks, player=True)
+    client = SimpleNamespace(transport=transport)
+    assert crafting_grid.ensure_output_space(client, crafting_grid.read_menu(client)) is None
+    assert not any(route == "inventory_click" for route, _ in transport.calls)
+
+
+@pytest.mark.parametrize("player,sync", [(True, 1), (True, False), (False, None), (False, 0)])
+def test_ambiguous_craft_screen_fails_closed(player, sync):
+    data = GridTransport({}, player=player).dispatch("get_screen", {})["data"]
+    data.pop("cursor_empty")
+    assert not crafting_grid._cursor_empty(crafting_grid.parse_menu(data))
+    data["sync_id"] = sync
+    assert crafting_grid.parse_menu(data) is None
+
+
+@pytest.mark.parametrize("reply", [{}, {"clicked": False}, {"clicked": 1},
+                                   {"success": False, "data": {"clicked": True}},
+                                   {"status": "error", "data": {"clicked": True}},
+                                   {"data": {"clicked": True, "retry_safe": False}}])
+def test_unconfirmed_pickup_stops_before_placing_an_ingredient(reply):
+    transport = GridTransport({10: (WHEAT, 3)})
+    clicks = []
+
+    def dispatch(route, payload, **kwargs):
+        if route == "inventory_click":
+            clicks.append(payload)
+            return reply
+        return transport.dispatch(route, payload, **kwargs)
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert not crafting_grid.craft_recipe(client, BREAD, [(WHEAT, i) for i in (1, 2, 3)], try_bridge=False)
+    assert clicks == [{"slot": 10, "type": "PICKUP", "button": 0, "sync_id": 7}]
