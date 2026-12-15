@@ -47,6 +47,7 @@ WARD_GOLD = 5
 #: retire it after 13.
 WARD_FLOOR = 16
 _GOLD_CACHE_SECONDS = 15.0
+_CATALOG_RETRY = 1800.0
 _REACH = {"max_travel_distance": 96.0, "max_vertical_distance": 32.0}
 
 
@@ -55,15 +56,25 @@ def in_nether(state: Any) -> bool:
     return isinstance(state, dict) and "nether" in str(state.get("dimension") or "").lower()
 
 
+def _snapshot(client):
+    from ..inventory_evidence import unwrap_inventory, valid_inventory
+
+    try:
+        data = unwrap_inventory(client.transport.dispatch("get_inventory", {}))
+        if (data and valid_inventory(data) and isinstance(data.get("inventory"), list)
+                and isinstance(data.get("armor"), list)):
+            return data
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        pass
+    return None
+
+
 def worn_golden(client: Any) -> Dict[str, Dict]:
     """Worn golden armour records, keyed by armour piece."""
-    from .inventory import get_equipped_armor_details
-
-    return {
-        piece: item
-        for piece, item in get_equipped_armor_details(client).items()
-        if item.get("id") in GOLDEN_ARMOR
-    }
+    return {item["id"].rsplit("_", 1)[-1]: item for item in (_snapshot(client) or {}).get("armor", [])
+            if item.get("id") in GOLDEN_ARMOR and item.get("count", 0) > 0}
 
 
 def _remember(client: Any, seen: Any) -> None:
@@ -115,22 +126,21 @@ def _durable(item: Dict, *, strict: bool) -> bool:
     return left is None or left >= WARD_FLOOR
 
 
+def _has_ward(items, *, helmet_only=True):
+    return any(item.get("id") in GOLDEN_ARMOR and item.get("count", 0) > 0
+               and (not helmet_only or item["id"] == WARD) and _durable(item, strict=helmet_only)
+               for item in items)
+
+
 def _wearing_ward(client: Any, *, helmet_only=True) -> bool:
-    return any(_durable(item, strict=helmet_only) for item in worn_golden(client).values()
-               if not helmet_only or item.get("id") == WARD)
+    return _has_ward((_snapshot(client) or {}).get("armor", []), helmet_only=helmet_only)
 
 
 def _fresh_carried(client: Any, *, helmet_only=True) -> List[Dict]:
     """Only a helmet preserves the iron-tier loadout required at a spawner."""
     from .combat_loadout import remaining_durability
 
-    try:
-        response = client.transport.dispatch("get_inventory", {})
-    except (PlayerDeathDetected, SurvivalRecoveryRequired):
-        raise
-    except Exception:
-        return []
-    data = response.get("data", response) if isinstance(response, dict) else {}
+    data = _snapshot(client) or {}
     carried = [
         item
         for item in data.get("inventory", []) or []
@@ -187,11 +197,22 @@ def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bo
     """
     from .armor_swap import ArmorSwapNotStarted, swap_armor_in
 
-    if _wearing_ward(client, helmet_only=provision):
+    snapshot = _snapshot(client)
+    if snapshot is None:
+        return False
+    if _has_ward(snapshot["armor"], helmet_only=provision):
         return True
     try:
-        if provision and not _fresh_carried(client):
-            _provision(client, state)
+        if provision and not _has_ward(snapshot["inventory"]):
+            try:
+                _provision(client, state)
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
+            except Exception:
+                _discount_catalog(state)
+                raise
+            if not _fresh_carried(client):
+                _discount_catalog(state)
         for attempt in range(2):
             carried = _fresh_carried(client, helmet_only=provision)
             if not carried:
@@ -212,6 +233,13 @@ def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bo
     return False
 
 
+def _discount_catalog(state):
+    """After an unsuccessful retrieval, temporarily rely on carried supplies."""
+    custom = getattr(state, "custom_data", None)
+    if isinstance(custom, dict):
+        custom["ward_catalog_retry"] = time.time() + _CATALOG_RETRY
+
+
 def _banked_near_home(state: Any, items) -> int:
     """How many of ``items`` the catalog last saw within ward reach of home."""
     import math
@@ -219,6 +247,11 @@ def _banked_near_home(state: Any, items) -> int:
     from .food_supply import _base_anchor
     from .storage_catalog import catalog_for
 
+    custom = getattr(state, "custom_data", None)
+    retry = custom.get("ward_catalog_retry") if isinstance(custom, dict) else None
+    if (items in ((GOLD,), (WARD,)) and type(retry) in (int, float)
+            and 0 < retry - time.time() <= _CATALOG_RETRY):
+        return 0
     anchor = _base_anchor(state)
     if anchor is None or not getattr(state, "checkpoint_dir", None):
         return 0
@@ -252,12 +285,11 @@ def gold_wanted(client: Any, state: Any) -> bool:
     Counts carried ingots and raw gold, and ingots banked within reach. Any
     read error says not wanted: gold is a detour, never a reason to fail.
     """
-    from .inventory import count_item
-
     try:
-        if _wearing_ward(client) or _fresh_carried(client):
+        snapshot = _snapshot(client)
+        if snapshot is None or _has_ward(snapshot["armor"]) or _has_ward(snapshot["inventory"]):
             return False
-        carried = count_item(client, GOLD) + count_item(client, RAW_GOLD)
+        carried = sum(item["count"] for item in snapshot["inventory"] if item.get("id") in (GOLD, RAW_GOLD))
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:

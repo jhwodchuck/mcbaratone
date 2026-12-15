@@ -1863,3 +1863,39 @@ def test_fortress_search_stops_after_dimension_change(monkeypatch):
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
     assert nether.find_nether_fortress(client, timeout=2) is None
     assert calls == ["get_state", "explore", "get_state", "cancel"]
+
+
+@pytest.mark.parametrize("path_flags", [{}, {"is_pathing": False}])
+def test_blaze_vertical_stall_never_descends(monkeypatch, path_flags):
+    calls = []
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_state":
+            return dict(path_flags, dimension="the_nether", block_position=dict(x=0, y=80, z=0))
+        return {}
+
+    monkeypatch.setattr(nether.time, "sleep", lambda _: None)
+    monkeypatch.setattr("baritone_client.common.combat.survival_tick", lambda *_: False)
+    monkeypatch.setattr("baritone_client.common.navigation.run_navigation_defense", lambda *_: False)
+    monkeypatch.setattr(nether, "try_lower_surface_egress", lambda *a, **k: pytest.fail("unsafe descent"))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert not nether._travel_to(client, (0, 64, 0), radius=4, require_nether=True)
+    assert calls.count("goto") == 1 and calls[-1] == "cancel"
+
+
+@pytest.mark.parametrize("reply, success", [({"cancelled": True}, True), ({"cancelled": False}, False), ({}, False)])
+def test_blaze_arrival_releases_remaining_path_before_handoff(monkeypatch, reply, success):
+    calls = []
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_state":
+            return dict(dimension="the_nether", is_pathing=True, block_position=dict(x=0, y=64, z=6))
+        return reply if route == "cancel" else {}
+
+    monkeypatch.setattr("baritone_client.common.combat.survival_tick", lambda *_: False)
+    monkeypatch.setattr("baritone_client.common.navigation.run_navigation_defense", lambda *_: False)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert nether._travel_to(client, (0, 64, 0), radius=4, require_nether=True) is success
+    assert calls == ["goto", "get_state", "cancel"]

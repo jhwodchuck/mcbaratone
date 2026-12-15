@@ -113,6 +113,17 @@ def execute_nether_travel(
         # Count vertical progress and allow active paths time for stair bends.
         remaining = math.dist(pos, (x, y, z))
         if remaining <= radius + 2:
+            # Our arrival tolerance is wider than GoalNear. Release the
+            # previous goal before camping, even if path flags are missing.
+            if require_nether:
+                try:
+                    result = api._unwrap(client.transport.dispatch("cancel", {}))
+                except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                    raise
+                except Exception as exc:
+                    api.logger.warning("Cannot confirm fortress travel cancellation: %s", exc)
+                    return False
+                return result.get("cancelled") is True
             return True
         if remaining < best_distance:
             best_distance = remaining
@@ -122,14 +133,14 @@ def execute_nether_travel(
         pathing = state.get("is_pathing") is True or state.get("path_calculating") is True
         limit = max(3, math.ceil(12.0 / interval)) if pathing else 3
         if stalled >= limit:
-            if not egress_attempted and not pathing:
+            # A stale fortress waypoint on another deck does not justify
+            # descending through the floor, even if pathing appears idle.
+            if not require_nether and not egress_attempted and not pathing:
                 egress_attempted = True
                 landing = api.try_lower_surface_egress(
                     client, state, minimum_altitude=0, allow_upward_excavation=False,
                 )
                 if landing is not None:
-                    if require_nether and nether_position(api._unwrap(client.transport.dispatch("get_state", {}))) is None:
-                        break
                     if time.time() >= deadline:
                         break
                     api.logger.info("Recovered marooned travel via lower surface %s", landing)
