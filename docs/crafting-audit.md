@@ -115,8 +115,9 @@ products. The catalog supplies their nine-cell recipes.
 
 The Java commands `craft`, `auto_craft` and `craft_advanced` share the
 placement and collection executor. The first two request additional output.
-Advanced crafting can plan intermediate steps. The optimizer uses an absolute
-target, checks direct recipes first, then tries the bounded dependency planner.
+Python plans intermediate steps. Each Java command executes a direct recipe.
+The optimizer estimates direct costs and returns `needs_python_plan` when
+the available inputs cannot meet the requested amount directly.
 The legacy queue records requests and does not launch them. Python uses
 `place_recipe` for resolved table grids with a click fallback for safe failures.
 A partial batch or uncertain collection must stop the operation before retry.
