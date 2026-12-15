@@ -42,17 +42,13 @@ def test_initial_gathering_can_initialize_its_actions():
 
 def test_crafting_table_open_is_verified():
     action = CraftingAction()
-    action.run_command = MagicMock(side_effect=[
-        {},
-        {"block_position": {"x": 2, "y": 64, "z": 3}},
-        {},
-        {},
-        {"has_gui": True},
-    ])
-
-    assert action._open_crafting_table(
-        ActionContext(client=MagicMock(), state=MagicMock()), 1, 64, 3
-    )
+    context = ActionContext(client=MagicMock(), state=MagicMock())
+    with patch("baritone_client.common.harness_ops.ensure_crafting_table_open") as verify:
+        verify.return_value = False
+        assert not action._open_crafting_table(context, 1, 64, 3)
+        verify.assert_called_once_with(context.client, table_pos=(1, 64, 3))
+        verify.return_value = True
+        assert action._open_crafting_table(context, 1, 64, 3)
 
 
 def test_crafting_table_placement_avoids_baritone_builder():

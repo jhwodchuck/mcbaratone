@@ -860,7 +860,10 @@ def test_mining_workstation_opens_bounded_local_target(monkeypatch):
         "count_item",
         lambda _client, item_id: int(item_id == "minecraft:crafting_table"),
     )
-    monkeypatch.setattr(iron_age.harness_ops, "available", lambda: True)
+    placed = []
+    monkeypatch.setattr(iron_age.harness_ops, "available", lambda: False)
+    monkeypatch.setattr("baritone_client.common.automation_utils.place_block",
+                        lambda client, *args: placed.append(args) or True)
     monkeypatch.setattr(
         iron_age.harness_ops,
         "ensure_crafting_table_open",
@@ -869,6 +872,7 @@ def test_mining_workstation_opens_bounded_local_target(monkeypatch):
     monkeypatch.setattr(iron_age, "_safe_close_screen", lambda *_args: None)
 
     assert handler._ensure_mining_workstation(client)
+    assert placed == [(-410, 79, -12, "minecraft:crafting_table")]
     assert opened == [(-410, 79, -12)]
 
 
