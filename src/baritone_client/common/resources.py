@@ -25,7 +25,7 @@ from .movement_recovery import (
     recover_stalled_gathering,
 )
 from .mining_safety import run_mining_defense
-from .requirement_crafting import PROGRESSION_CRAFT_ITEMS, absolute_requirement as _absolute_requirement, craft_shortfall_with_table as _craft_shortfall_impl, mine_requiring_pickaxe as _mine_requiring_pickaxe, mine_or_cast_obsidian as _mine_or_cast_obsidian
+from .requirement_crafting import PROGRESSION_CRAFT_ITEMS as _PROGRESSION_CRAFT_ITEMS, absolute_requirement as _absolute_requirement, craft_shortfall_with_table as _craft_shortfall_impl, mine_requiring_pickaxe as _mine_requiring_pickaxe, mine_or_cast_obsidian as _mine_or_cast_obsidian
 from .ore_gather_recovery import OreStallRecovery
 from .surface_egress import try_lower_surface_egress
 from .storage_safety import (
@@ -2359,7 +2359,7 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:ladder": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:ladder", qty),
 }
 
-for _item_id in PROGRESSION_CRAFT_ITEMS:
+for _item_id in _PROGRESSION_CRAFT_ITEMS:
     DEFAULT_REQUIREMENT_STRATEGIES.setdefault(
         _item_id,
         lambda client, qty, item_id=_item_id: _craft_shortfall_with_table(client, item_id, qty),
