@@ -180,8 +180,59 @@ def test_an_animal_that_stops_following_is_given_up_and_the_gate_stays_shut(monk
     paddock.add("pig", 103.5, 80.5, follows=False)
     (progress, detail, before, after), _record = _tend(paddock)
     assert not progress and before == after == 0
-    assert "the pig stopped following" in detail
+    assert "the pig stopped following (4 m behind) after 1 step(s)" in detail
     assert not paddock.gate_open and paddock.clicks == 0
+
+
+def _wanders(monkeypatch, paddock, animal, *, every_time=False):
+    """The animal strolls 14 m east while the player walks out to it."""
+    walks = []
+
+    def goto(_c, x, _y, z, **_k):
+        ax, _ay, az = paddock.animals[animal]["pos"]
+        out_to_it = math.hypot(x + 0.5 - ax, z + 0.5 - az) <= 3
+        moved = paddock.walk(x + 0.5, z + 0.5)
+        if out_to_it and (every_time or not walks):
+            paddock.animals[animal]["pos"][0] += 14.0
+        if out_to_it:
+            walks.append((x, z))
+        return moved
+
+    monkeypatch.setattr(navigation, "goto", goto)
+    return walks
+
+
+def test_an_animal_that_wandered_off_during_the_walk_out_is_caught_up_with(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    pig = paddock.add("pig", 103.5, 80.5)
+    _wanders(monkeypatch, paddock, pig)
+    (progress, detail, before, after), _record = _tend(paddock)
+    assert progress and (before, after) == (0, 1) and "led a pig into the pen" in detail
+
+
+def test_an_animal_that_keeps_wandering_off_is_given_up_after_a_few_tries(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    pig = paddock.add("pig", 103.5, 80.5)
+    walks = _wanders(monkeypatch, paddock, pig, every_time=True)
+    (progress, detail, before, after), _record = _tend(paddock)
+    assert not progress and before == after == 0
+    assert "could not catch up with the pig (13 m off)" in detail
+    assert len(walks) == pen_herd.APPROACH_TRIES
+    assert not paddock.gate_open and paddock.clicks == 0
+
+
+def test_food_swapped_out_of_hand_mid_lead_is_held_up_again(monkeypatch):
+    paddock = Paddock(monkeypatch)
+    paddock.add("pig", 103.5, 80.5, speed=1.5)
+
+    def step(_c, x, z, **_k):
+        moved = paddock.walk(x + 0.5, z + 0.5)
+        paddock.held = TOOL  # Baritone picked a tool for the walk
+        return moved
+
+    monkeypatch.setattr(navigation, "goto_xz", step)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert progress and "led a pig into the pen" in detail
 
 
 def test_the_lead_is_given_up_when_health_falls(monkeypatch):
