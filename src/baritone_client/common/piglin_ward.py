@@ -104,15 +104,19 @@ def kept_ward_pieces(client: Any) -> FrozenSet[str]:
     return frozenset(golden) if in_nether(state) else frozenset()
 
 
-def _durable(item: Dict) -> bool:
+def _durable(item: Dict, *, strict: bool) -> bool:
     from .combat_loadout import remaining_durability
 
+    if strict:
+        maximum, damage = item.get("max_damage"), item.get("damage")
+        return (type(maximum) is int and type(damage) is int
+                and 0 <= damage <= maximum - WARD_FLOOR)
     left = remaining_durability(item)
     return left is None or left >= WARD_FLOOR
 
 
 def _wearing_ward(client: Any, *, helmet_only=True) -> bool:
-    return any(_durable(item) for item in worn_golden(client).values()
+    return any(_durable(item, strict=helmet_only) for item in worn_golden(client).values()
                if not helmet_only or item.get("id") == WARD)
 
 
@@ -131,7 +135,7 @@ def _fresh_carried(client: Any, *, helmet_only=True) -> List[Dict]:
         item
         for item in data.get("inventory", []) or []
         if item.get("id") in GOLDEN_ARMOR and (not helmet_only or item.get("id") == WARD)
-        and int(item.get("count", 0) or 0) > 0 and _durable(item)
+        and int(item.get("count", 0) or 0) > 0 and _durable(item, strict=helmet_only)
     ]
     return sorted(carried, key=lambda item: (item.get("id") != WARD, -(remaining_durability(item) or 999)))
 
@@ -220,7 +224,12 @@ def _banked_near_home(state: Any, items) -> int:
         return 0
     try:
         catalog = catalog_for(None, state)
-        rows = [row for item in items for row in catalog.find_item(item)]
+        rows = []
+        for item in items:
+            # A vanilla gold helmet has 77 uses. Catalog counts are only
+            # hints; verify live durability again before entering the portal.
+            filters = {"max_damage_taken": 77 - WARD_FLOOR} if item == WARD else {}
+            rows.extend(catalog.find_item(item, **filters))
     except Exception:
         return 0
     total = 0

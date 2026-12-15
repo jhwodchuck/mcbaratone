@@ -240,7 +240,7 @@ def test_scan_reached_frontier_before_backtracking(monkeypatch):
 
     def dispatch(route, payload):
         if route == "get_state":
-            return {"difficulty": "normal", "block_position": dict(zip("xyz", current))}
+            return {"difficulty": "normal", "dimension": "the_nether", "block_position": dict(zip("xyz", current))}
         if route == "find_blocks":
             scans.append(current[0])
             block = "minecraft:spawner" if current[0] else "minecraft:nether_bricks"
@@ -294,6 +294,7 @@ def test_gold_cooldown_does_not_start_a_routine_refill(bot, gold, monkeypatch):
     monkeypatch.setattr(worker, "observe", lambda: _signals(inventory={"minecraft:bread": 40}))
     monkeypatch.setattr(scheduler.time, "time", lambda: 1000)
     monkeypatch.setattr(scheduler.armor_upkeep, "select_armor_opportunity", lambda *_: None)
+    monkeypatch.setattr(scheduler.home_works, "select", lambda *_: [])
     monkeypatch.setattr(worker, "run_local_opportunity", lambda *_: pytest.fail("routine refill"))
     assert worker.next_step(_post_food_planner()).role_hold
 
@@ -314,7 +315,7 @@ def test_unavailable_travel_position_cannot_count_as_arrival(monkeypatch):
 
 @pytest.mark.parametrize("distance,arrives", [(60, True), (60, False), (10, False)])
 def test_shared_spawner_before_fortress_and_no_widening_from_portal(monkeypatch, distance, arrives):
-    state = SimpleNamespace(get_locations=lambda key: {key: [dict(x=distance, y=64, z=0)]})
+    state = SimpleNamespace(get_locations=lambda key: {key: [dict(x=distance, y=64, z=0, dimension="the_nether")]})
     calls = []
     pos = dict(x=0, y=64, z=0)
     rods = [0]
@@ -322,13 +323,14 @@ def test_shared_spawner_before_fortress_and_no_widening_from_portal(monkeypatch,
 
     def dispatch(route, _):
         if route == "get_state":
-            return {"difficulty": "normal", "block_position": pos}
+            return {"difficulty": "normal", "dimension": "the_nether", "block_position": pos}
         if route == "find_blocks":
             calls.append("scan")
             return {"found": [dict(block="minecraft:spawner", x=distance, y=65, z=1)]}
         pytest.fail(route)
 
-    def travel(_, target, radius, timeout):
+    def travel(_, target, radius, timeout, require_nether):
+        assert require_nether
         assert target == (distance, 64, 0) and 0 < timeout <= 60
         calls.append("approach")
         if arrives:
@@ -354,3 +356,132 @@ def test_shared_spawner_before_fortress_and_no_widening_from_portal(monkeypatch,
     reached = arrives or distance <= 20
     assert nether.hunt_blazes(client, 6, 60, state=state) == (6 if reached else 0)
     assert calls == ["shared"] + (["approach"] if distance > 20 else []) + (["scan"] if reached else [])
+
+
+@pytest.mark.parametrize("food_hold", [True, False])
+def test_nether_holds_can_collect_food(bot, gold, monkeypatch, food_hold):
+    bot.ingots, bot.banked = 8, 12
+    st = state({mine.KEY: {"gold_retry": 2000}})
+    signals = _signals(inventory={"minecraft:bread": 15 if food_hold else 40})
+    work = scheduler.local_upkeep
+    bank = scheduler.LocalOpportunity(Kind.FURNACE_BANK, 120, "collect cooked food")
+    monkeypatch.setattr(work.home_works, "select", lambda *_: [bank])
+    monkeypatch.setattr(work.armor_upkeep, "select_armor_opportunity", lambda *_: None)
+    monkeypatch.setattr(work.pack_upkeep, "select_pack_opportunity", lambda *_: None)
+    if food_hold:
+        offers = []
+        work.add_offers(offers, bot, st, signals, 1000, lambda *_: True, None, food_hold=True)
+        assert offers == [bank]
+    else:
+        assert work.ward_work(bot, st, signals, 1000, lambda *_: True, None) is bank
+
+
+def test_mixed_iron_restores_the_reserve(bot, gold, monkeypatch, mining_home):
+    bot.ingots, bot.raw_iron, bot.banked = 3, 2, 2
+    st = state()
+    monkeypatch.setattr(mine, "_near", lambda *_: True)
+    assert scheduler.mining_prep.run_mining_prep(bot, st, ward_priority=True)[0]
+    assert (bot.ingots, bot.raw_iron, bot.banked) == (7, 0, 0)
+    assert mine.select_mining_job(bot, st, None, 1000).kind is Kind.GOLD_TRIP
+
+
+def test_failed_reserve_retrieval_allows_refill(bot, gold, monkeypatch):
+    bot.ingots, bot.banked = 3, 12
+    st = state({"adaptive_scheduler": {"opportunities": {"mining_prep": {"success": False}}}})
+    monkeypatch.setattr(scheduler.armor_upkeep, "select_armor_opportunity", lambda *_: None)
+    job = scheduler.local_upkeep.ward_work(bot, st, _signals(), 1000, lambda *_: True, None)
+    assert job.kind is Kind.IRON_REFILL
+
+
+@pytest.mark.parametrize("field", ["damage", "max_damage"])
+def test_departure_requires_known_helmet_condition(field):
+    bot = Bot(OVERWORLD, helmet=piglin_ward.WARD)
+    del bot.worn["helmet"][field]
+    assert not piglin_ward._wearing_ward(client_for(bot))
+
+
+def test_stored_spent_helmet_does_not_block_mining(tmp_path, monkeypatch):
+    from baritone_client.common import storage_catalog
+
+    st = state()
+    st.checkpoint_dir = tmp_path
+    db = storage_catalog.StorageCatalog(tmp_path / "stock.db", "test")
+    monkeypatch.setattr(storage_catalog, "catalog_for", lambda *_: db)
+    for damage, wanted in [(None, True), (62, True), (61, False)]:
+        db.observe_inventory((0, 70, 2), [{"slot": 0, "id": piglin_ward.WARD, "count": 1, "damage": damage}],
+                             dimension=OVERWORLD, capacity_slots=27)
+        assert piglin_ward.gold_wanted(client_for(Bot(OVERWORLD)), st) is wanted
+
+
+@pytest.mark.parametrize("dimension", [None, "minecraft:overworld", "custom:fake_nether"])
+def test_blaze_search_refuses_unverified_dimension(monkeypatch, dimension):
+    def dispatch(route, _):
+        assert route == "get_state"
+        return {"difficulty": "normal", "dimension": dimension, "block_position": dict(x=0, y=60, z=1)}
+
+    monkeypatch.setattr(nether, "count_item", lambda *_: 2)
+    monkeypatch.setattr(nether, "_shared_blaze_spawners", lambda *_: pytest.fail("wrong dimension"))
+    assert nether.hunt_blazes(SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch)), 6) == 2
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_failed_camp_discards_prior_frontier(monkeypatch, expired):
+    clock = [100]
+    visits = []
+    scans = []
+
+    def dispatch(route, _):
+        if route == "get_state":
+            return {"difficulty": "normal", "dimension": "the_nether",
+                    "block_position": dict(x=len(visits) * 12, y=60, z=1)}
+        if route == "find_blocks":
+            scans.append(len(visits))
+            return {"found": [dict(block="minecraft:nether_bricks", x=8, y=60, z=1),
+                              dict(block="minecraft:spawner", x=12 + len(visits), y=60, z=1)]}
+        pytest.fail(route)
+
+    def camp(_, target, *, deadline, **kwargs):
+        visits.append(target)
+        clock[0] = deadline if expired else clock[0] + 6
+        return len(visits) == 2
+
+    monkeypatch.setattr(nether, "_shared_blaze_spawners", lambda *_: [])
+    monkeypatch.setattr(nether, "_publish_blaze_spawner", lambda *_: None)
+    monkeypatch.setattr(nether, "_advance_blaze_frontier", lambda *a, **k: pytest.fail("stale scan"))
+    monkeypatch.setattr(nether, "_camp_blaze_spawner", camp)
+    monkeypatch.setattr(nether, "count_item", lambda *_: 6 if len(visits) == 2 else 0)
+    monkeypatch.setattr(nether.time, "time", lambda: clock[0])
+    monkeypatch.setattr(nether.time, "sleep", lambda _: pytest.fail("unexpected delay"))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert nether.hunt_blazes(client, 6, 10) == (0 if expired else 6)
+    assert scans == ([0] if expired else [0, 1])
+
+
+def test_blaze_trip_cancels_on_dimension_change(monkeypatch):
+    from baritone_client.common.nether_travel import blaze_travel
+
+    actions = []
+    dims = iter(("the_nether", "overworld"))
+
+    def dispatch(route, _):
+        actions.append(route)
+        if route == "get_state":
+            return {"dimension": next(dims), "block_position": dict(x=5, y=60, z=5)}
+        return {}
+
+    monkeypatch.setattr("baritone_client.common.combat.survival_tick", lambda *_: False)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert not blaze_travel(client, (5, 60, 5), radius=4, deadline=nether.time.time() + 10)
+    assert actions == ["get_state", "goto", "get_state", "cancel"]
+
+
+@pytest.mark.parametrize("seconds", [0, 2])
+def test_ring_travel_respects_remaining_hunt_budget(monkeypatch, seconds):
+    calls = []
+    here = dict(dimension="the_nether", block_position=dict(x=0, y=60, z=0))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: here))
+    monkeypatch.setattr(nether.time, "time", lambda: 100)
+    monkeypatch.setattr(nether, "_travel_to", lambda *a, **kw: calls.append(kw["timeout"]))
+    nether._advance_blaze_frontier(client, [], set(), [], current=(0, 60, 0), center=(0, 60, 0),
+                                   frontier_index=0, deadline=100 + seconds)
+    assert calls == ([2] if seconds else [])

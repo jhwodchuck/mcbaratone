@@ -113,8 +113,12 @@ establish that acceptance.
 
 ## Nether progression
 
-When the balanced scheduler selects the Nether objective, it pauses optional
-home projects. Food recovery and defense still take priority. If gold is
+A ready Nether departure takes priority over optional home construction.
+When a missing helmet blocks departure, the scheduler checks mining and kit
+work first, then allows bounded home production during otherwise idle holds.
+A food shortage still permits farm construction, fuel and furnace work.
+The next decision reassesses departure. Food recovery and defense still
+take priority. If gold is
 missing, the miner can prepare a durable pickaxe or take a gold trip below
 the normal iron stock target. Daylight, survival, tool and retry checks still
 apply. Portal entry from the Overworld requires a verified golden helmet.

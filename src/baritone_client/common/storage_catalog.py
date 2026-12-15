@@ -310,7 +310,7 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
                     item_id,
                     count,
                     int(raw.get("max_count", 0) or 0) or None,
-                    int(raw.get("damage", 0) or 0),
+                    raw["damage"] if type(raw.get("damage")) is int else None,
                 )
             )
             item_totals[item_id] = item_totals.get(item_id, 0) + count
@@ -462,7 +462,7 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def find_item(self, item_id: str) -> list[Dict[str, Any]]:
+    def find_item(self, item_id: str, *, max_damage_taken: Optional[int] = None) -> list[Dict[str, Any]]:
         with self._connect() as db:
             rows = db.execute(
                 """
@@ -471,11 +471,12 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
                 FROM container_items i
                 JOIN containers c USING(world_id, dimension, x, y, z)
                 WHERE i.world_id=? AND i.item_id=? AND c.status!='missing'
+                  AND (? IS NULL OR i.damage BETWEEN 0 AND ?)
                 GROUP BY c.dimension, c.x, c.y, c.z, c.label, c.purpose,
                          c.last_inventory_scan
                 ORDER BY count DESC
                 """,
-                (self.world_id, item_id),
+                (self.world_id, item_id, max_damage_taken, max_damage_taken),
             ).fetchall()
         return list(general_rows(self, (dict(row) for row in rows)))
 

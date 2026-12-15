@@ -1295,6 +1295,7 @@ def test_blaze_hunt_widens_when_local_fortress_scan_is_empty(monkeypatch):
 def test_blaze_spawner_camp_holds_position_and_reanchors(monkeypatch):
     """An empty first scan must not walk out of spawner activation range."""
     client = SimpleNamespace(transport=PortalTransport())
+    client.transport.dimension = "minecraft:the_nether"
     client.transport.blocks[(-332, 70, 104)] = "minecraft:spawner"
     rods = {"count": 0}
     travels = []
@@ -1847,3 +1848,18 @@ def test_choose_portal_site_returns_the_first_qualifying_ring():
         chosen = nether_prep._choose_portal_site(client=None, snapshot=snapshot)
 
     assert chosen == qualifying_origin
+
+
+def test_fortress_search_stops_after_dimension_change(monkeypatch):
+    calls = []
+    dims = iter(("the_nether", "overworld"))
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_state":
+            return {"dimension": next(dims), "block_position": dict(x=0, y=64, z=0)}
+        return {}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert nether.find_nether_fortress(client, timeout=2) is None
+    assert calls == ["get_state", "explore", "get_state", "cancel"]

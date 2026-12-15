@@ -18,22 +18,37 @@ def observed_position(state):
     return tuple(math.floor(pos[axis]) for axis in "xyz")
 
 
+def nether_position(state):
+    if api._dimension_matches(api._dimension(state), "the_nether"):
+        return observed_position(state)
+    return None
+
+
+def blaze_travel(client, target, *, radius, deadline, timeout=45.0):
+    """Budget all fortress, spawner and frontier travel against the same hunt."""
+    if nether_position(api._unwrap(client.transport.dispatch("get_state", {}))) is None:
+        return False
+    remaining = deadline - time.time()
+    return remaining > 0 and api._travel_to(
+        client, target, radius=radius, timeout=min(timeout, remaining), require_nether=True
+    )
+
+
 def fortress_search_center(client, state, deadline):
     """Expand from the fortress, never from a stalled route near the portal."""
-    here = observed_position(api._unwrap(client.transport.dispatch("get_state", {})))
+    here = nether_position(api._unwrap(client.transport.dispatch("get_state", {})))
     if here is None or state is None:
         return here
     rows = state.get_locations("nether_fortress").get("nether_fortress", [])
     centers = [observed_position({"position": row}) for row in rows
-               if isinstance(row, dict) and "nether" in str(row.get("dimension", "the_nether"))]
+               if isinstance(row, dict) and api._dimension_matches(api._dimension(row), "the_nether")]
     center = min(filter(None, centers), key=lambda pos: math.dist(here, pos), default=None)
     if center is None:
         return here if not rows else None
     # The scan radius is 20. A centroid inside solid brick is not a waypoint
     # we need to stand on when already within range.
     if math.dist(here, center) > 20:
-        remaining = deadline - time.time()
-        if remaining <= 0 or not api._travel_to(client, center, radius=12, timeout=min(120, remaining)):
+        if not blaze_travel(client, center, radius=12, timeout=120, deadline=deadline):
             return None
     return center
 
@@ -46,9 +61,11 @@ def execute_nether_travel(
     timeout: float,
     on_defense: Optional[Callable[[], bool]],
     defense_check_interval: float,
+    require_nether: bool = False,
 ) -> bool:
     """Wait for a Nether goal with survival and defense supervision."""
     x, y, z = int(target[0]), int(target[1]), int(target[2])
+    deadline = time.time() + timeout
     interval = max(0.1, float(defense_check_interval))
     try:
         client.transport.dispatch(
@@ -58,7 +75,6 @@ def execute_nether_travel(
         api.logger.warning("Travel dispatch failed: %s", exc)
         return False
 
-    deadline = time.time() + timeout
     best_distance = math.inf
     stalled = 0
     egress_attempted = False
@@ -71,6 +87,8 @@ def execute_nether_travel(
             if survival_tick(client, state):
                 client.transport.dispatch("cancel", {})
                 return False
+            if require_nether and nether_position(state) is None:
+                break
             if run_navigation_defense(client, on_defense):
                 client.transport.dispatch("cancel", {})
                 return False
@@ -110,6 +128,10 @@ def execute_nether_travel(
                     client, state, minimum_altitude=0, allow_upward_excavation=False,
                 )
                 if landing is not None:
+                    if require_nether and nether_position(api._unwrap(client.transport.dispatch("get_state", {}))) is None:
+                        break
+                    if time.time() >= deadline:
+                        break
                     api.logger.info("Recovered marooned travel via lower surface %s", landing)
                     client.transport.dispatch(
                         "goto", {"x": x, "y": y, "z": z, "radius": int(radius)}
