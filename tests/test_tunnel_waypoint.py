@@ -113,11 +113,16 @@ def test_airborne_recenter_is_not_an_arrival(world, monkeypatch):
     assert len(calls) == 2 and not visits and events[-1][1]["outcome"] == "missed"
 
 
-@pytest.mark.parametrize("failure", [None, "no_floor", "blocked_head", "no_motion"])
+@pytest.mark.parametrize("failure", [None, "no_floor", "blocked_head", "no_motion", "ore_floor", "lava_floor"])
 def test_turn_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure):
     _open_spine(world, STAIRS)
     for y in range(67, 70):
         world.blocks.pop((-3, y, 0), None)
+    if failure == "ore_floor":  # rolled on level, standing on ore (A1 2026-12-15)
+        world.blocks[-3, 67, 0] = "minecraft:deepslate_gold_ore"
+        failure = None
+    if failure == "lava_floor":
+        world.blocks[-3, 67, 0] = "minecraft:lava"
     if failure == "no_floor":
         world.blocks.pop((-3, 66, 0))
     if failure == "blocked_head":

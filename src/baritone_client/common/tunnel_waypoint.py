@@ -4,6 +4,7 @@ import math
 import time
 
 from .. import observability
+from .tunnel_planner import is_support
 from .tunnel_travel_defense import (
     CorridorStepDefense, _finite_vector, _player_failure, _valid_step, turn_landing,
 )
@@ -64,7 +65,13 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
         _report(live, target, beyond, returning, "unstable_lip", "aborted")
         raise MineAbort("tunnel stair lip changed before recovery")
     destination = beyond if retry else target
-    guard = CorridorStepDefense(miner.client, target, landing, miner.block)
+    toward = landing
+    if landing != beyond and is_support(miner.block(landing)):
+        # Solid ground past the turn: the bot rolled on level, standing on it.
+        # Live A1 2026-12-15: gold ore there refused every recenter and the
+        # trip with it, though stepping back onto the tread is a level move.
+        toward = (landing[0], target[1], landing[2])
+    guard = CorridorStepDefense(miner.client, target, toward, miner.block)
     if not guard.preflight() or miner.block((landing[0], landing[1] + 2, landing[2])) not in {
         "minecraft:air", "minecraft:cave_air", "minecraft:torch",
     }:
