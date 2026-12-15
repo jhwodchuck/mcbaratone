@@ -54,6 +54,12 @@ PEN_CAP = 12
 #: Minecraft parents cannot breed again for five minutes.
 BREED_COOLDOWN = 330.0
 FOOD_CARRY = 8
+#: Seeds come from breaking grass when home storage has none. Live A1
+#: 2026-12-14: a wild chicken was the only animal in reach and no home chest
+#: held seeds, so the pen stayed empty all day. A drop is one in eight, so the
+#: search is bounded rather than counted in blocks.
+SEEDS = "minecraft:wheat_seeds"
+SEED_GATHER_SECONDS = 60
 #: A lead is abandoned below this health.
 MIN_HEALTH = 12.0
 #: Next pass: soon after progress, later when there was nothing to do.
@@ -362,7 +368,10 @@ def cull(client: Any, origin: Position, size: int, gate: Position, family: str, 
 
 
 def _food_ready(client: Any, state: Any):
-    """``has_food(food, n)``: carry at least ``n``, topping up from home storage."""
+    """``has_food(food, n)``: carry at least ``n``, topping up from home storage.
+
+    Seeds missing from storage are gathered from grass, for a bounded minute.
+    """
     from ..common.food_supply import _base_anchor
     from ..common.inventory import count_item
 
@@ -379,6 +388,17 @@ def _food_ready(client: Any, state: Any):
                                               max_vertical=HOME_VERTICAL, recovery=True)
             except Exception as exc:
                 print(f"ANIMAL PEN: could not fetch {food} ({exc})")
+        if food == SEEDS and count_item(client, food) < wanted:
+            from ..common.farming import _gather_seeds
+            from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+            try:
+                _gather_seeds(client, wanted, timeout=SEED_GATHER_SECONDS)
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
+            except Exception as exc:
+                print(f"ANIMAL PEN: could not gather seeds from grass ({exc})")
+            print(f"ANIMAL PEN: gathered seeds from grass: holding {count_item(client, food)}")
         return count_item(client, food) >= wanted
 
     return has_food
