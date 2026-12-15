@@ -18,8 +18,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional, Tuple
 
-from ..common.crafting_engine import RECIPES, table_slots
-from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+from ..observability import emit_diagnostic
 from . import blueprint
 from .blueprint import Blueprint
 
@@ -58,54 +57,13 @@ def _stored(state: Any, item: str) -> int:
 
 
 def supply_composter(client: Any, state: Any, block: str, wanted: int) -> int:
-    """Carry a composter: from home storage, else crafted from seven wooden slabs."""
-    from ..common.inventory import _craft_family_count, _ensure_raw_planks
-    from ..common.resources import _craft_with_table
+    """Supply the bin through the verified machine grid, including slab batches."""
+    from .machine_materials import supply
 
-    carried = blueprint.stock(client, state, block, wanted, "COMPOSTER")
-    if block != COMPOSTER or carried >= wanted:
-        return carried
-
-    recipe = RECIPES[COMPOSTER]
-    cells = list(table_slots(recipe))
-    batches = (wanted - carried + recipe["output"] - 1) // recipe["output"]
-    slabs = {item: _count(client, item) for item in cells[0][1]}
-    missing = batches * len(cells) - sum(slabs.values())
-    slab_inputs = {}
-    for slab in slabs:
-        slab_recipe = RECIPES[slab]
-        plank_cells = list(table_slots(slab_recipe))
-        slab_inputs[slab] = (plank_cells[0][1][0], len(plank_cells), slab_recipe["output"])
-
-    try:
-        while missing > 0:
-            plank_counts = {plank: _count(client, plank) for plank, _, _ in slab_inputs.values()}
-            batch_counts = {slab: plank_counts[plank] // cost for slab, (plank, cost, _) in slab_inputs.items()}
-            slab = max(batch_counts, key=batch_counts.get)
-            if not batch_counts[slab]:
-                needed = min(cost - plank_counts[plank] for plank, cost, _ in slab_inputs.values())
-                if not _ensure_raw_planks(client, _craft_family_count(client, "minecraft:oak_planks") + needed):
-                    break
-                # The plank helper may choose a different wood than the one we were short of.
-                if not any(_count(client, plank) >= cost for plank, cost, _ in slab_inputs.values()):
-                    break
-                continue
-            output = slab_inputs[slab][2]
-            craft_batches = min((missing + output - 1) // output, batch_counts[slab])
-            target = slabs[slab] + craft_batches * output
-            if not _craft_with_table(client, slab, target):
-                break
-            actual = _count(client, slab)
-            if actual < target:
-                break
-            missing -= actual - slabs[slab]
-            slabs[slab] = actual
-        if missing <= 0:
-            _craft_with_table(client, COMPOSTER, wanted)
-    except (PlayerDeathDetected, SurvivalRecoveryRequired):
-        raise
-    except Exception as exc:
-        print(f"COMPOSTER: could not craft a composter ({exc})")
+    if block != COMPOSTER:
+        return blueprint.stock(client, state, block, wanted, "COMPOSTER")
+    if not supply(client, state, {COMPOSTER: wanted}):
+        return 0
     return _count(client, COMPOSTER)
 
 
@@ -190,6 +148,8 @@ def tend(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool,
         if problem or used >= MAX_ITEMS:
             break
     meal = _count(client, BONE_MEAL) - meal_before
+    if 0 < meal <= emptied:
+        emit_diagnostic("production_yield", source="composting", items={BONE_MEAL: meal})
     left = sum(surplus(client, state).values())
     record.update(last_run=current, composted=int(record.get("composted", 0)) + used,
                   next_check=current + (AGAIN_SECONDS if left >= MIN_SURPLUS and used and not problem

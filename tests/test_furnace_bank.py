@@ -394,3 +394,18 @@ def test_the_scheduler_runs_a_bank_pass(monkeypatch):
     pick = LocalOpportunity(OpportunityKind.FURNACE_BANK, 120, "bank", location=HOUSE)
     result = scheduler.run_local_opportunity(pick)
     assert calls == [state] and result.success and result.detail == "furnace bank: loaded 8"
+
+
+def test_load_later_reports_only_verified_output_once(monkeypatch):
+    from baritone_client import observability
+
+    bank = Bank(monkeypatch, pack=[(RAW, 8), (COAL, 20)])
+    events = []
+    monkeypatch.setattr(observability, "emit_diagnostic", lambda name, **kw: events.append((name, kw)))
+    state = _built_state()
+    furnace_bank.load_later(bank.client, state)
+    bank.smelt(80)
+    furnace_bank.load_later(bank.client, state)
+    furnace_bank.load_later(bank.client, state)
+    assert [kw for name, kw in events if name == "production_yield"] == [
+        {"source": "furnace_bank", "items": {INGOT: 8}}]

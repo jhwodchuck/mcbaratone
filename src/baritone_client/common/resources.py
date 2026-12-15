@@ -2363,6 +2363,7 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
 # preparation or acquisition strategy.
 _PROGRESSION_CRAFT_ITEMS = (
     "minecraft:bread",
+    "minecraft:composter",
     "minecraft:diamond_axe",
     "minecraft:diamond_shovel",
     "minecraft:iron_hoe",
@@ -2375,10 +2376,18 @@ _PROGRESSION_CRAFT_ITEMS = (
         for wood in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo")
         for item in ("door", "fence", "fence_gate")
     ),
+    *(
+        f"minecraft:{wood}_slab"
+        for wood in (
+            "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove",
+            "cherry", "bamboo", "bamboo_mosaic", "pale_oak", "crimson", "warped",
+        )
+    ),
 )
 for _item_id in _PROGRESSION_CRAFT_ITEMS:
-    DEFAULT_REQUIREMENT_STRATEGIES[_item_id] = (
-        lambda client, qty, item_id=_item_id: _craft_shortfall_with_table(client, item_id, qty)
+    DEFAULT_REQUIREMENT_STRATEGIES.setdefault(
+        _item_id,
+        lambda client, qty, item_id=_item_id: _craft_shortfall_with_table(client, item_id, qty),
     )
 
 

@@ -23,6 +23,10 @@ class Kitchen:
         self.sync = 7
         self.calls = []
         self.burn = {pos: 0 for pos in self.furnaces}
+        from baritone_client.common import container_reads
+
+        monkeypatch.setattr(container_reads, "approach_container", lambda _client, pos: pos in self.furnaces)
+        monkeypatch.setattr(container_reads, "_stand_block", lambda *_: "minecraft:furnace")
         monkeypatch.setattr(harness_ops, "open_container", self.open_at)
         self.client = SimpleNamespace(transport=SimpleNamespace(dispatch=self.dispatch))
 
@@ -280,3 +284,10 @@ def test_a_furnace_that_will_not_open_is_reported(monkeypatch):
     kitchen = Kitchen(monkeypatch, pack=[(RAW, 20), (COAL, 30)])
     visit = furnace_tending.tend_furnace(kitchen.client, (0, 0, 0), load=RAW, output=INGOT, fuel=COAL)
     assert not visit.opened and "could not open" in visit.problem
+
+
+def test_missing_output_without_matching_pack_gain_is_not_production(monkeypatch):
+    kitchen = Kitchen(monkeypatch, furnaces={POS: {0: None, 1: None, 2: [INGOT, 6]}})
+    monkeypatch.setattr(kitchen, "_stow", lambda *a: None)
+    visit = _tend(kitchen)
+    assert not visit.collected and "not verified" in visit.problem

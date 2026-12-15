@@ -529,13 +529,15 @@ def test_paper_objective_crafts_banked_cane_without_leaving_home(monkeypatch):
     )
     monkeypatch.setattr(handler, "_withdraw_at_home", lambda *_args: 0)
 
-    def make_paper(_client, item_id, count):
+    def make_paper(_client, item_id, _placements, *, crafts, output_per_recipe):
+        count = crafts * output_per_recipe
         crafted.append((item_id, count))
         inventory["minecraft:sugar_cane"] -= count
         inventory["minecraft:paper"] += count
         return True
 
-    monkeypatch.setattr(enchanting, "craft", make_paper)
+    monkeypatch.setattr(enchanting.harness_ops, "ensure_crafting_table_open", lambda _client: True)
+    monkeypatch.setattr(enchanting.harness_ops, "craft_recipe_manual", make_paper)
     monkeypatch.setattr(
         handler,
         "_leave_starter_house",

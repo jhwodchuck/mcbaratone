@@ -202,3 +202,28 @@ def test_wheat_reserve_and_custom_input():
     other["plain_for_feed"] = False
     with pytest.raises(ValueError):
         cm._source([stack, other], wheat, reserve, 0)
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_crafter_retrieves_only_missing_nuggets_and_rechecks_before_feed(world, monkeypatch, confirmed):
+    world.nuggets = 4
+    signals = SimpleNamespace(safe_for_local_work=True, count=lambda item: world.nuggets)
+    assert cm.select(world.state, signals, True) is None
+    pos = (2, 64, 0)
+    monkeypatch.setattr(machine_materials, "_sources", lambda *_: {NUGGET: (5, pos)})
+    monkeypatch.setattr(machine_materials.jobs, "safe", lambda *_: None)
+    monkeypatch.setattr(machine_materials.bench, "available_pack", lambda _: world.screen()["slots"][9:45])
+    calls = []
+
+    def withdraw(client, chest, items, **params):
+        calls.append(params)
+        assert chest == pos and items == [NUGGET]
+        if confirmed:
+            world.nuggets += 5
+        return 5
+
+    monkeypatch.setattr(machine_materials, "withdraw_bounded_items", withdraw)
+    assert cm.select(world.state, signals, True)
+    assert cm.run(world, world.state)[0] is confirmed
+    assert calls == [dict(target_total=9, open_attempts=1, allow_recovery_access=False, require_plain_feed=True)]
+    assert world.pulses == world.clicks == int(confirmed)

@@ -6,7 +6,7 @@ from ..common import workstations as ws
 from ..common.chest_pairs import _data
 from ..common.combat import get_nearby_entities
 from ..common.combat_action import exclusive_combat_action
-from ..common.container_reads import _stand_block, approach_container
+from ..common.container_reads import _stand_block, approach_container, remember_access
 from ..common.defense import assess_threats
 from ..common.food_supply import _base_anchor
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
@@ -268,13 +268,18 @@ def visit(client, kind, pos, target, guard):
     original = _inventory(client)[9:45]
     require(sum(not s["count"] for s in original) >= 2, "need_pack_space")
     coords = dict(zip("xyz", pos))
-    _data(client.transport.dispatch("interact_block", coords))
-    for _ in range(15):
-        raw = _data(client.transport.dispatch("get_screen", {}))
-        if raw.get("sync_id") != 0:
-            break
-        time.sleep(0.1)
-    screen = ws.inspect(client, kind)
+    try:
+        _data(client.transport.dispatch("interact_block", coords))
+        for _ in range(15):
+            raw = _data(client.transport.dispatch("get_screen", {}))
+            if raw.get("sync_id") != 0:
+                break
+            time.sleep(0.1)
+        screen = ws.inspect(client, kind)
+    except Exception:
+        remember_access(client, pos, False)
+        raise
+    remember_access(client, pos, True)
     require(screen.get("cursor_empty") is True, "occupied_cursor")
     try:
         require(not any(s["count"] for s in screen["slots"][:-36]), "occupied_station")

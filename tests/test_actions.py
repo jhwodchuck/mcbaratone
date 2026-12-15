@@ -569,14 +569,24 @@ class TestStoneCollectionPhase:
 class TestBedPreparationPhase:
     """Tests for BedPreparationPhase action."""
 
-    def test_bed_preparation_with_wool(self, mock_context):
-        """Test bed preparation succeeds with wool available."""
+    def test_bed_preparation_with_wool(self, mock_context, monkeypatch):
+        """Test bed preparation succeeds with wool and planks available."""
         from baritone_client.actions.initial_gathering import BedPreparationPhase
+        from baritone_client.common import harness_ops
+
         action = BedPreparationPhase()
+        transport = mock_context.client.transport
+        transport.add_inventory_item("minecraft:white_wool", 3, slot=0)
+        transport.add_inventory_item("minecraft:oak_planks", 3, slot=1)
+        transport.add_inventory_item("minecraft:crafting_table", 1, slot=2)
+        monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _client: True)
 
-        # Add wool to inventory
-        mock_context.client.transport.add_inventory_item("minecraft:white_wool", 3, slot=0)
+        def craft_grid(client, item, placements, crafts, output_per_recipe):
+            assert item == "minecraft:white_bed"
+            client.transport.add_inventory_item(item, crafts * output_per_recipe)
+            return True
 
+        monkeypatch.setattr(harness_ops, "craft_recipe_manual", craft_grid)
         result = action.execute(mock_context)
         assert result.success is True
 

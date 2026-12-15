@@ -488,3 +488,16 @@ def test_overflow_storage_does_not_craft_when_a_chest_is_already_carried(monkeyp
     harness_ops = SimpleNamespace(find_single_chest_spot=lambda _c: None)
 
     storage_safety.create_overflow_storage(SimpleNamespace(), harness_ops)
+
+
+@pytest.mark.parametrize("flag", [False, None, "true", 1, True])
+def test_feed_requires_explicit_plain_source_before_click(monkeypatch, flag):
+    transport = TransferTransport(4)
+    screen = transport.dispatch("get_screen", {})
+    screen["slots"][0]["plain_for_feed"] = flag
+    monkeypatch.setattr(module, "count_item", lambda *_: 0)
+    monkeypatch.setattr(module, "open_verified_container", lambda *_a, **_k: screen)
+    moved = module.withdraw_bounded_items(SimpleNamespace(transport=transport), (1, 2, 3),
+                                          ["minecraft:wheat"], target_total=4, require_plain_feed=True)
+    assert moved == (4 if flag is True else 0)
+    assert bool(transport.clicks) is (flag is True)

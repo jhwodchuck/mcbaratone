@@ -163,5 +163,7 @@ class DecisionTrace:
                 wheat_before=s.count("minecraft:wheat") if s.observed else None,
                 carrots_before=s.count("minecraft:carrot") if s.observed else None,
             )
+            from .production_status import observe
+            observe(self.state, s, clocks, now)
         except Exception:
             pass  # A telemetry problem must never change the selected work.

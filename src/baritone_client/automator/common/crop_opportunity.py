@@ -74,11 +74,15 @@ def _run_crop_opportunity(
     location = opportunity.location
     if location is None or not farm_goto(client, *location, traveler=traveler, timeout=90, tolerance=5.0):
         return False, "crop patch was unreachable", 0, 0
+    from ..farm_plot import bed_size
+    walled = bed_size(state, location)
+    radius = walled // 2 if walled else 8
+    options = {"size": walled} if walled else {}
     before_inventory = inventory_reader(client)
     initial = dict(before_inventory)
     before = sum(int(before_inventory.get(item, 0) or 0) for item in CROP_ITEMS)
     before_plantable = sum(int(before_inventory.get(item, 0) or 0) for item in PLANTABLE_ITEMS)
-    client.transport.dispatch("farm", {"range": 8, "x": location[0], "y": location[1], "z": location[2], "replant": True})
+    client.transport.dispatch("farm", {"range": radius, "x": location[0], "y": location[1], "z": location[2], "replant": True})
     deadline = time.monotonic() + max(1.0, float(timeout))
     after = before
     current = None
@@ -110,7 +114,7 @@ def _run_crop_opportunity(
             from ..food_recovery_state import checkpointed_wheat_farm_origin
             if checkpointed_wheat_farm_origin(state) == tuple(location):
                 from ...common.farming import replant_empty_wheat_tiles
-                replant_empty_wheat_tiles(client, *location)
+                replant_empty_wheat_tiles(client, *location, **options)
 
     # If the farm command didn't change inventories but crop blocks are present
     # in the world, the patch is already planted and waiting to mature. Accept
@@ -129,18 +133,16 @@ def _run_crop_opportunity(
     )
 
     # Check if the farm is already established and working
-    if harvest_wheat_farm(client, location[0], location[1], location[2], range_=8):
+    if harvest_wheat_farm(client, location[0], location[1], location[2], range_=radius):
         return True, "farm is already producing", before, after
 
-    from ..farm_plot import BED, is_plot_center
-    walled = is_plot_center(state, location)  # the walled plot is replanted whole, never moved
-    rebuilt = establish_wheat_farm(client, *location, state=state, **({"size": BED} if walled else {}))
+    rebuilt = establish_wheat_farm(client, *location, state=state, **options)
     if rebuilt is not None:
         return True, "no mature crop; re-tilled and replanted the patch", before, after
     # A farm harvested down to bare ground has zero tillable tiles, so
     # establish_wheat_farm declines. Re-till the same site in place (soil
     # reverted to dirt/grass, water still beside it) before abandoning it.
-    reestablished = reestablish_wheat_farm(client, *location, state=state, **({"size": BED} if walled else {}))
+    reestablished = reestablish_wheat_farm(client, *location, state=state, **options)
     if reestablished is not None:
         return True, "bare-ground farm was re-tilled and replanted in place", before, after
     if walled:

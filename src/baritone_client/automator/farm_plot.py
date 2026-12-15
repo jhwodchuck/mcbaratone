@@ -19,6 +19,7 @@ steps down onto farmland and tramples it.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import time
 from typing import Any, Optional, Tuple
 
@@ -51,11 +52,11 @@ MAX_RISE = 6
 VIEW_RADIUS = 32
 
 
-def _blocks():
-    edge = SIZE - 1
+def _blocks(size=SIZE):
+    edge = size - 1
     cells = []
-    for dx in range(SIZE):
-        for dz in range(SIZE):
+    for dx in range(size):
+        for dz in range(size):
             ring = dx in (0, edge) or dz in (0, edge)
             cells.append((dx, 0, dz, COBBLESTONE if ring else SOIL))
     for dx in (0, edge):
@@ -82,6 +83,18 @@ PLOT = blueprint.register(Blueprint(
 ))
 
 
+# The same wall, approach and protected-site rules apply to smaller beds.
+SMALL_PLOTS = tuple(replace(PLOT, width=n, depth=n, approach_dx=n // 2, blocks=_blocks(n))
+                    for n in (9, 7))
+
+
+def _design(state: Any) -> Optional[Blueprint]:
+    record = blueprint._custom(state).get(KEY)
+    if not isinstance(record, dict) or "footprint" not in record:
+        return PLOT  # existing full-size sites predate recorded dimensions
+    return next((b for b in (PLOT, *SMALL_PLOTS) if record["footprint"] == [b.width, b.depth]), None)
+
+
 def _record(state: Any) -> dict:
     return blueprint.record_of(state, KEY)
 
@@ -90,20 +103,27 @@ def built(state: Any) -> bool:
     return blueprint.origin_of(state, KEY) is not None and bool(_record(state).get("finished"))
 
 
-def center(origin) -> Tuple[int, int, int]:
+def center(origin, width=SIZE) -> Tuple[int, int, int]:
     """The bed centre at soil level: the water source and the farm origin."""
-    return origin[0] + SIZE // 2, origin[1], origin[2] + SIZE // 2
+    return origin[0] + width // 2, origin[1], origin[2] + width // 2
+
+
+def bed_size(state: Any, location) -> Optional[int]:
+    origin = blueprint.origin_of(state, KEY)
+    design = _design(state)
+    if origin and location and design and tuple(location) == center(origin, design.width):
+        return design.width - 2
+    return None
 
 
 def is_plot_center(state: Any, location) -> bool:
-    origin = blueprint.origin_of(state, KEY)
-    return origin is not None and location is not None and tuple(location) == center(origin)
+    return bed_size(state, location) is not None
 
 
 def _adopt(state: Any, middle) -> None:
     """Make the plot the home wheat farm the crop job tends."""
     custom = state.custom_data
-    custom["wheat_farm"] = {"origin": list(middle), "size": BED, "source": KEY}
+    custom["wheat_farm"] = {"origin": list(middle), "size": bed_size(state, middle), "source": KEY}
     custom["farm_location"] = list(middle)
 
 
@@ -113,8 +133,11 @@ def plant(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool
 
     current = time.time() if now is None else float(now)
     record = _record(state)
-    middle = center(blueprint.origin_of(state, KEY))
-    planted = establish_wheat_farm(client, *middle, size=BED, state=state)
+    design = _design(state)
+    if design is None:
+        return False, "unknown farm footprint", 0, 0
+    middle = center(blueprint.origin_of(state, KEY), design.width)
+    planted = establish_wheat_farm(client, *middle, size=design.width - 2, state=state)
     if planted is None:
         record["next_check"] = current + PLANT_RETRY_SECONDS
         return False, f"farm plot at {middle}: could not water or plant the bed", 0, 0
@@ -126,8 +149,12 @@ def plant(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool
 def run_farm_plot(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
     """Build (or repair) the plot, then plant it once the structure is whole."""
     current = time.time() if now is None else float(now)
-    ok, detail, before, after = blueprint.run(client, state, PLOT, now=current)
-    if not built(state):
+    design = _design(state)
+    if design is None:
+        return False, "unknown farm footprint", 0, 0
+    _record(state)["tried_compact"] = True
+    ok, detail, before, after = blueprint.run(client, state, design, now=current, alternatives=SMALL_PLOTS)
+    if not built(state) or _record(state).get("last_run") != current:
         return ok, detail, before, after
     planted, plant_detail, _b, _a = plant(client, state, now=current)
     return ok or planted, f"{detail}; {plant_detail}", before, after + int(planted)
@@ -142,11 +169,15 @@ def select_farm_plot(state: Any, signals: Any, cooldown_ready: bool, *, now: Opt
     house = _house_origin(state)
     if not cooldown_ready or house is None or not getattr(signals, "safe_for_local_work", False):
         return None
-    if not blueprint.due(state, KEY, now=current):
+    # Retry a legacy no-site hold once with the new smaller designs.
+    record = blueprint._custom(state).get(KEY)
+    legacy = (blueprint.origin_of(state, KEY) is None and isinstance(record, dict)
+              and not record.get("tried_compact"))
+    if not legacy and not blueprint.due(state, KEY, now=current):
         return None
     reason = "check and replant the farm plot" if built(state) else "build a walled farm plot at home"
     return LocalOpportunity(OpportunityKind.FARM_PLOT, SCORE, reason, location=house)
 
 
-__all__ = ["BED", "KEY", "PLOT", "SIZE", "built", "center", "is_plot_center", "plant", "run_farm_plot",
+__all__ = ["BED", "KEY", "PLOT", "SIZE", "bed_size", "built", "center", "is_plot_center", "plant", "run_farm_plot",
            "select_farm_plot"]

@@ -161,7 +161,8 @@ public class AdvancedCraftCommandHandler extends AsyncCommandHandler {
                 return;
             }
             if (result.isDone()) return;
-            var child = PlaceRecipeCommandHandler.craftKnownRecipe(client, step.item(), step.quantity(), "item");
+            var child = PlaceRecipeCommandHandler.craftKnownRecipe(client, step.item(), step.quantity(), "item",
+                    PlaceRecipeCommandHandler.MAX_CRAFTS_PER_REQUEST);
             active.set(child);
             if (result.isCancelled()) child.cancel(false);
             child.whenComplete((outcome, error) -> {

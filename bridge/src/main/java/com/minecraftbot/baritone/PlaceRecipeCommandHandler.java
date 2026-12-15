@@ -102,6 +102,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         final String expectedOutput;
         int expectedCount;
         final int requested;
+        final int maxCrafts;
         final CompletableFuture<CommandResult> future;
         final CraftingRecipes.Recipe knownRecipe;
         final String itemField;
@@ -109,11 +110,13 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         int itemsCompleted;
         int outputPolls;
         int collectionPolls;
+        int collectionMatches;
+        boolean collecting;
         int inventoryBefore;
 
         RecipeExecution(Minecraft client, AbstractContainerMenu handler,
                         int gridEnd, int invStart, List<Placement> placements,
-                        String expectedOutput, int expectedCount, int crafts,
+                        String expectedOutput, int expectedCount, int requested, int maxCrafts,
                         CompletableFuture<CommandResult> future,
                         CraftingRecipes.Recipe knownRecipe, String itemField) {
             this.client = client;
@@ -126,7 +129,8 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             this.placements = placements;
             this.expectedOutput = expectedOutput;
             this.expectedCount = expectedCount;
-            this.requested = crafts;
+            this.requested = requested;
+            this.maxCrafts = maxCrafts;
             this.future = future;
             this.knownRecipe = knownRecipe;
             this.itemField = itemField;
@@ -191,11 +195,16 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                                     + "; split larger recipe jobs into bounded requests"));
         }
 
-        return executeRecipe(client, placements, expectedOutput, expectedCount, crafts, null, null);
+        return executeRecipe(client, placements, expectedOutput, expectedCount, crafts, crafts, null, null);
     }
 
     static CompletableFuture<CommandResult> craftKnownRecipe(
             Minecraft client, String item, int quantity, String itemField) {
+        return craftKnownRecipe(client, item, quantity, itemField, Integer.MAX_VALUE);
+    }
+
+    static CompletableFuture<CommandResult> craftKnownRecipe(
+            Minecraft client, String item, int quantity, String itemField, int maxCrafts) {
         CraftingRecipes.Recipe recipe = CraftingRecipes.get(item);
         if (recipe == null) {
             return CompletableFuture.completedFuture(CommandResult.error(
@@ -204,12 +213,12 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         if (quantity <= 0) {
             return CompletableFuture.completedFuture(CommandResult.error("Crafting quantity must be positive"));
         }
-        return executeRecipe(client, List.of(), recipe.item(), 0, quantity, recipe, itemField);
+        return executeRecipe(client, List.of(), recipe.item(), 0, quantity, maxCrafts, recipe, itemField);
     }
 
     private static CompletableFuture<CommandResult> executeRecipe(
             Minecraft client, List<Placement> placements, String expectedOutput, int expectedCount,
-            int crafts, CraftingRecipes.Recipe knownRecipe, String itemField) {
+            int requested, int maxCrafts, CraftingRecipes.Recipe knownRecipe, String itemField) {
         // Yield the client thread so multiplayer slot updates can be applied.
         CompletableFuture<CommandResult> result = new CompletableFuture<>();
         client.execute(() -> {
@@ -252,7 +261,8 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                         placements,
                         expectedOutput,
                         expectedCount,
-                        crafts,
+                        requested,
+                        maxCrafts,
                         result,
                         knownRecipe,
                         itemField);
@@ -272,6 +282,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             return;
         }
 
+        List<Placement> placements = execution.placements;
         if (execution.knownRecipe != null) {
             if (execution.gridEnd == 5 && execution.knownRecipe.variants().stream()
                     .allMatch(CraftingRecipes.Variant::requiresTable)) {
@@ -280,6 +291,14 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             }
             if (!execution.handler.getCarried().isEmpty()) {
                 completeFailure(execution, "Crafting requires an empty cursor");
+                return;
+            }
+        }
+
+        if (execution.knownRecipe != null) {
+            placements = selectPlacements(execution);
+            if (placements == null) {
+                completeFailure(execution, "Missing ingredients for " + execution.expectedOutput);
                 return;
             }
         }
@@ -293,19 +312,12 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             }
         }
 
-        List<Placement> placements = execution.placements;
         if (execution.knownRecipe != null) {
             for (int slot = execution.gridStart; slot < execution.gridEnd; slot++) {
                 if (!execution.handler.getSlot(slot).getItem().isEmpty()) {
                     completeFailure(execution, "Could not clear crafting grid");
                     return;
                 }
-            }
-
-            placements = selectPlacements(execution);
-            if (placements == null) {
-                completeFailure(execution, "Missing ingredients for " + execution.expectedOutput);
-                return;
             }
         }
 
@@ -343,6 +355,8 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
     private static List<Placement> selectPlacements(RecipeExecution execution) {
         Map<String, Integer> inventory = inventoryCounts(
                 execution.handler, execution.invStart, execution.invEnd);
+        inventoryCounts(execution.handler, execution.gridStart, execution.gridEnd)
+                .forEach((item, count) -> inventory.merge(item, count, Integer::sum));
         int menuWidth = execution.gridEnd == 10 ? 3 : 2;
         var selection = execution.knownRecipe.select(inventory, menuWidth == 3);
         if (selection == null) {
@@ -408,10 +422,12 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                             : actualOutputCount == execution.expectedCount)));
 
         if (outputReady && execution.outputPolls >= OUTPUT_SETTLE_POLL_MIN) {
+            execution.collecting = true;
             execution.client.gameMode.handleContainerInput(
                     execution.syncId, 0, 0, ContainerInput.QUICK_MOVE,
                     execution.client.player);
             execution.collectionPolls = 0;
+            execution.collectionMatches = 0;
             scheduleOnMainThread(execution, () -> verifyCollection(execution),
                     CRAFT_ITER_DELAY_MS);
             return;
@@ -465,15 +481,20 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                 ? outputCleared
                 : actualInventoryCount >= expectedInventoryCount;
 
-        if (outputCleared && inventoryAdvanced) {
+        execution.collectionMatches = outputCleared && inventoryAdvanced
+                ? execution.collectionMatches + 1 : 0;
+        if (execution.collectionMatches >= 2) {
+            execution.collecting = false;
             execution.craftsCompleted++;
             execution.itemsCompleted += execution.expectedCount;
             int completed = execution.knownRecipe == null ? execution.craftsCompleted : execution.itemsCompleted;
-            if (completed < execution.requested) {
+            if (completed >= execution.requested) {
+                completeSuccess(execution);
+            } else if (execution.craftsCompleted >= execution.maxCrafts) {
+                completeFailure(execution, "Crafting reached its batch limit");
+            } else {
                 scheduleOnMainThread(execution, () -> startCraft(execution),
                         CRAFT_ITER_DELAY_MS);
-            } else {
-                completeSuccess(execution);
             }
             return;
         }
@@ -497,6 +518,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         data.addProperty("expected_inventory_count", expectedInventoryCount);
         data.addProperty("actual_inventory_count", actualInventoryCount);
         data.addProperty("output_slot_empty", outputCleared);
+        data.addProperty("retry_safe", false);
         data.addProperty("crafts_completed", execution.craftsCompleted);
         LOGGER.warn(
                 "place_recipe: output could not enter inventory: expected {} count {}, got {}; output empty={}",
@@ -508,13 +530,16 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
     }
 
     private static void completeFailure(RecipeExecution execution, String error) {
-        if (execution.knownRecipe == null || execution.itemsCompleted == 0) {
+        if (execution.knownRecipe == null) {
             execution.future.complete(CommandResult.error(error));
             return;
         }
+
         JsonObject data = knownRecipeResult(execution);
         data.addProperty("error", error);
-        execution.future.complete(CommandResult.success(data));
+        data.addProperty("retry_safe", !execution.collecting && execution.itemsCompleted == 0);
+        execution.future.complete(execution.itemsCompleted == 0
+                ? new CommandResult(false, data, error) : CommandResult.success(data));
     }
 
     private static JsonObject knownRecipeResult(RecipeExecution execution) {
@@ -522,7 +547,8 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         data.addProperty("crafted", execution.itemsCompleted > 0);
         data.addProperty(execution.itemField, execution.expectedOutput);
         data.addProperty("count", execution.itemsCompleted);
-        if (execution.itemField.equals("recipe")) {
+        data.addProperty("crafts_completed", execution.craftsCompleted);
+        if (execution.itemsCompleted >= execution.requested && execution.itemField.equals("recipe")) {
             data.addProperty("status", "ok");
         }
         return data;
