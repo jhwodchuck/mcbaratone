@@ -46,6 +46,11 @@ FOLLOW_GAP = 3.5
 FOLLOW_WAIT = 10.0
 STEP = 4.0
 MAX_LEAD_STEPS = 60
+#: The walk out ends near where the animal stood when it was chosen; it wanders
+#: meanwhile. Live A1 2026-12-15: 13 leads in a night ended 9-16 m short of the
+#: animal before the first step. Close in on where it is now, a few times over.
+CATCH_UP = 6.0
+APPROACH_TRIES = 4
 #: Room in a 5x5 yard: no kind is bred past FAMILY_CAP, nor the pen past PEN_CAP.
 FAMILY_CAP = 6
 #: A full kind is culled down to this many adults: a breeding pair and a spare.
@@ -280,9 +285,20 @@ def lure(client: Any, origin: Position, size: int, gate: Position, food: str, an
     start = _pos(animal)
     if start is None or not _hold(client, food):
         return False, f"could not hold {food.split(':')[-1]} up to the {kind}"
-    goto(client, int(round(start[0])), int(round(start[1])), int(round(start[2])), timeout=45, tolerance=3.0)
+    spot = start
+    for _try in range(APPROACH_TRIES):
+        goto(client, int(round(spot[0])), int(round(spot[1])), int(round(spot[2])), timeout=45, tolerance=2.0)
+        me, current = _me(client), _find(client, animal.get("id"))
+        spot = None if current is None else _pos(current)
+        if me is None or spot is None:
+            return False, f"lost sight of the {kind}"
+        if _gap(me, spot) <= CATCH_UP:
+            break
+    else:
+        return False, f"could not catch up with the {kind} ({_gap(me, spot):.0f} m off)"
 
     def following(limit: float) -> Tuple[Optional[dict], str]:
+        _hold(client, food)  # Baritone may have swapped the held slot while walking
         waited = 0.0
         while True:
             me, current = _me(client), _find(client, animal.get("id"))
@@ -301,7 +317,7 @@ def lure(client: Any, origin: Position, size: int, gate: Position, food: str, an
     for _step in range(MAX_LEAD_STEPS):
         current, why = following(FOLLOW_GAP)
         if current is None:
-            return False, why
+            return False, f"{why} after {_step} step(s)"
         me = _me(client)
         left = math.hypot(outside[0] + 0.5 - me[0], outside[2] + 0.5 - me[2])
         if left <= 1.5:
