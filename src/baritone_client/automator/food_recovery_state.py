@@ -66,7 +66,11 @@ def checkpointed_wheat_farm_origin(state: Any) -> Optional[tuple[int, int, int]]
     worker = custom.get("food_worker", {})
     plots = worker.get("farm_plots", []) if isinstance(worker, Mapping) else []
     candidates = [p.get("origin") for p in plots if isinstance(p, Mapping)]
-    candidates.extend([canonical, custom.get("farm_location")])
+    if isinstance(wheat_farm, Mapping) and wheat_farm.get("source") == "farm_plot":
+        candidates.insert(0, canonical)
+    else:
+        candidates.append(canonical)
+    candidates.append(custom.get("farm_location"))
     holds = custom.get("crop_site_cooldowns", {})
 
     structures = custom.get("structures", {})

@@ -214,6 +214,10 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     record["next_check"] = max(current + MIN_TEND_GAP, min(waiting)) if waiting else current + IDLE_TEND_SECONDS
     record["last_tended"] = current
     record["stalled_until"] = 0.0 if loaded else current + STALLED_SECONDS
+    if collected:
+        from ..observability import emit_diagnostic
+
+        emit_diagnostic("production_yield", source="furnace_bank", items=dict(collected))
     if collected.get("minecraft:iron_ingot"):
         from .iron_stockpile import _bank
 

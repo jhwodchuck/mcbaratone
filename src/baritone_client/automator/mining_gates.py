@@ -57,3 +57,78 @@ def departure_stock(client, state, signals) -> tuple[int | None, str]:
         raise
     except Exception:
         return None, failed
+
+
+def refill_target(state):
+    """Reserve iron for active machine builds, without moving the gold threshold."""
+    from ..common.material_needs import iron_goal
+    from .iron_stockpile import LOW_STOCK, TARGET_STOCK
+
+    return max(LOW_STOCK, min(iron_goal(state), TARGET_STOCK))
+
+
+def pending_iron(state, now):
+    """Only defer a refill for a recent, bounded batch. Never spend predicted ingots."""
+    from . import blueprint, furnace_bank
+    from .iron_stockpile import RAW_IRON
+
+    if not furnace_bank.built(state):
+        return 0
+    bank = state.custom_data[furnace_bank.KEY]
+    seen = bank.get("last_tended")
+    slots = bank.get("furnaces")
+    if not isinstance(slots, dict) or type(seen) not in (int, float) or not 0 <= now - seen <= 900:
+        return 0
+    origin = blueprint.origin_of(state, furnace_bank.KEY)
+    pending = 0
+    for pos in furnace_bank.furnaces(origin):
+        row = slots.get(",".join(map(str, pos)))
+        if not isinstance(row, dict) or row.get("item") != RAW_IRON:
+            continue
+        n, ready = row.get("count"), row.get("ready_at")
+        # One stack takes at most 640 seconds. Exclude unfuelled backoff
+        # and let collection run for a minute before resuming mining.
+        if (type(n) is int and 0 < n <= 64 and type(ready) in (float, int)
+                and seen <= ready <= seen + 640 and now <= ready + 60):
+            pending += n
+    return pending
+
+
+def mining_offer(client, state, current, cooldown_ready, stock, reasons):
+    """Choose once from the same policy at selection and dispatch."""
+    from . import iron_stockpile as trips
+    from .local_opportunity import LocalOpportunity, OpportunityKind
+
+    rec = trips._record(state)
+    iron = OpportunityKind.IRON_REFILL
+    gold = OpportunityKind.GOLD_TRIP
+    iron_ready = current >= float(rec.get("next_trip", 0) or 0) and (
+        cooldown_ready is None or cooldown_ready(iron, current))
+    gold_ready = current >= trips._gold_not_before(rec) and (
+        cooldown_ready is None or cooldown_ready(gold, current))
+    if not iron_ready:
+        reasons[iron.value] = "cooldown"
+    if not gold_ready:
+        reasons[gold.value] = "cooldown"
+    if stock is None:
+        return None
+    target = refill_target(state)
+    if iron_ready and stock >= target:
+        reasons[iron.value] = "stock_met"
+    if gold_ready:
+        blocker = ("iron_refill_required" if stock < trips.IRON_PICKAXE_MIN_INGOTS else
+                   trips._gold_blocker(client, state, reserve=stock < trips.LOW_STOCK))
+        if not blocker:
+            if iron_ready and stock < target:
+                reasons[iron.value] = "gold_kit_ready"
+            return LocalOpportunity(gold, trips.GOLD_TRIP_SCORE, trips.GOLD_TRIP_REASON,
+                                    target_item="minecraft:raw_gold")
+        reasons[gold.value] = blocker
+    if iron_ready and stock < target:
+        pending = pending_iron(state, current)
+        if stock + pending >= target:
+            reasons[iron.value] = "iron_processing"
+            return None
+        return LocalOpportunity(iron, trips.IRON_REFILL_SCORE, f"iron stock {stock} is below {target}",
+                                target_item=trips.RAW_IRON)
+    return None

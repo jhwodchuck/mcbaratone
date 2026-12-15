@@ -5,9 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from baritone_client.automator import blueprint, composting, furnace_bank, home_works
+from baritone_client.automator import blueprint, composting, furnace_bank, home_works, machine_materials
 from baritone_client.automator.local_opportunity import OpportunityKind
-from baritone_client.common import inventory, navigation, resources, utility_processing, utility_production
+from baritone_client.common import inventory, navigation, utility_processing, utility_production
+from tests.test_machine_materials import STATE, home as crafting_home
 from tests.test_furnace_bank import COBBLE, Site, _signals, _state
 
 SEEDS, CARROT, OAK_SAPLING = "minecraft:wheat_seeds", "minecraft:carrot", "minecraft:oak_sapling"
@@ -81,11 +82,14 @@ class Bin:
 
 
 def test_surplus_seeds_become_bone_meal_and_the_keep_is_left(monkeypatch):
-    bin_ = Bin(monkeypatch, pack={SEEDS: 64 + 21})
+    events = []
+    monkeypatch.setattr(composting, "emit_diagnostic", lambda event, **kw: events.append((event, kw)))
+    bin_ = Bin(monkeypatch, pack={SEEDS: 64 + 21, MEAL: 2})
     state = _state(**BUILT)
     ok, detail, *_ = composting.tend(bin_.client, state, now=1000.0)
     assert ok and bin_.pack[SEEDS] == 64 and bin_.composted == [SEEDS] * 21
-    assert bin_.pack[MEAL] == 3 and "bone meal +3" in detail
+    assert events == [("production_yield", {"source": "composting", "items": {MEAL: 3}})]
+    assert bin_.pack[MEAL] == 5 and "bone meal +3" in detail
     assert bin_.stood == composting.stand(BIN_ORIGIN)
 
 
@@ -124,26 +128,60 @@ def test_the_bin_is_built_with_a_composter_crafted_from_slabs(monkeypatch):
     site = Site(monkeypatch, pack={COBBLE: 10, OAK_PLANKS: 6}, home={COBBLE: 100})
     crafted = []
 
-    def craft(_c, item, qty, **_k):
-        crafted.append(item)
-        if item == OAK_SLAB and site.pack.get(OAK_PLANKS, 0) >= 6:
-            site.pack[OAK_PLANKS] -= 6
-            site.pack[OAK_SLAB] = 12
-        if item == COMPOSTER and site.pack.get(OAK_SLAB, 0) >= 7:
-            site.pack[OAK_SLAB] -= 7
-            site.pack[COMPOSTER] = 1
-        return site.pack.get(item, 0) >= qty
+    def supply(_client, _state, needed):
+        from collections import Counter
 
-    monkeypatch.setattr(resources, "_craft_with_table", craft)
-    monkeypatch.setattr(inventory, "_ensure_raw_planks", lambda *_a: True)
+        pulls, plan = machine_materials._plan(Counter(site.pack), needed, {})
+        assert not pulls
+        for item, cells, qty in plan:
+            crafted.append(item)
+            for ingredient, _ in cells:
+                site.pack[ingredient] -= 1
+                assert site.pack[ingredient] >= 0
+            site.pack[item] = site.pack.get(item, 0) + qty
+        return site.pack.get(COMPOSTER) == 1
+
+    monkeypatch.setattr(machine_materials, "supply", supply)
     state = _state()
     for _ in range(3):
         composting.run_composting(site.client, state)
         if composting.built(state):
             break
     origin = blueprint.origin_of(state, composting.KEY)
-    assert composting.built(state) and crafted == [OAK_SLAB, COMPOSTER]
+    assert composting.built(state) and crafted == [OAK_SLAB, OAK_SLAB, COMPOSTER]
+    assert site.pack[OAK_SLAB] == 5
     assert site.block(composting.bin_cell(origin)) == COMPOSTER
+
+
+@pytest.mark.parametrize("issue", [None, "false_success", "locked"])
+def test_composter_uses_verified_birch_slab_batches(monkeypatch, crafting_home, issue):
+    client = crafting_home
+    planks, slab = "minecraft:birch_planks", "minecraft:birch_slab"
+    client.add(planks, 6)
+    client.issue = issue
+    dispatch = client.dispatch
+
+    def observe(route, params, **kwargs):
+        if route == "place_recipe":
+            is_slab = params["expected_output"] == slab
+            assert params["expected_count"] == (6 if is_slab else 1)
+            assert params["placements"] == [
+                {"selector": planks if is_slab else slab, "grid_slot": i}
+                for i in ([1, 2, 3] if is_slab else [1, 3, 4, 6, 7, 8, 9])
+            ]
+        return dispatch(route, params, **kwargs)
+
+    monkeypatch.setattr(client, "dispatch", observe)
+    monkeypatch.setattr(inventory, "count_item", lambda c, item: machine_materials._counts(c.pack)[item])
+    result = composting.supply_composter(client, STATE, COMPOSTER, 1)
+    assert not client.sync
+    if issue:
+        assert result == 0 and client.actions == [slab]
+    else:
+        assert result == 1 and client.actions == [slab, slab, COMPOSTER]
+        assert inventory.count_item(client, slab) == 5
+        assert composting.supply_composter(client, STATE, COMPOSTER, 1) == 1
+        assert client.actions == [slab, slab, COMPOSTER]
 
 
 # --- choosing a pass -----------------------------------------------------------------

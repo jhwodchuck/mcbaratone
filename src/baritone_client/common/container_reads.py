@@ -284,6 +284,22 @@ def _walk_to_stand(client, stand, distance):
         client._below_home_egress_after = egress
 
 
+def remember_access(client, position, verified):
+    """Only rank freshly validated stands. Never replay a failed interaction."""
+    attempt = getattr(client, "_container_stand", None)
+    if not isinstance(attempt, tuple) or attempt[0] != tuple(position):
+        return
+    client._container_stand = None
+    history = getattr(client, "_container_access", None)
+    if not isinstance(history, dict):
+        history = client._container_access = {}
+    target, stand = attempt
+    history.pop(target, None)
+    history[target] = (stand, verified)
+    if len(history) > 128:
+        history.pop(next(iter(history)))
+
+
 def approach_container(client, position, *, allow_recovery_access=False) -> bool:
     """Find a safe adjacent stand without cutting through a compact base."""
     from .chest_pairs import _data
@@ -294,11 +310,17 @@ def approach_container(client, position, *, allow_recovery_access=False) -> bool
     def read():
         return _data(client.transport.dispatch("get_state", {}))
 
+    def ready(stand):
+        # Keep only the selected cell until a verified screen proves access.
+        client._container_stand = (tuple(position), stand)
+        return True
+
     def standing(state):
         pos = state.get("block_position") or state.get("position")
         return tuple(math.floor(float(pos[axis])) for axis in "xyz") if pos else None
 
     try:
+        client._container_stand = None
         state = _verified_navigation_state(read())
         if state.get("is_pathing") is not False:
             return False
@@ -310,11 +332,15 @@ def approach_container(client, position, *, allow_recovery_access=False) -> bool
         if here is None:
             return False
         candidates = list(_stand_candidates(client, position))
-        if here in candidates:
-            return True
         if not candidates:
             return nearby
-        candidates.sort(key=lambda stand: (stand[1], math.dist(here, stand)))
+        history = getattr(client, "_container_access", {})
+        prior, verified = history.get(tuple(position), (None, False)) if isinstance(history, dict) else (None, False)
+        if not verified and prior in candidates and len(candidates) > 1:
+            candidates.remove(prior)
+        candidates.sort(key=lambda stand: (stand != prior, stand != here, stand[1], math.dist(here, stand)))
+        if candidates[0] == here:
+            return ready(here)
         for stand in candidates[:2]:
             arrived = _walk_to_stand(client, stand, math.dist(here, stand))
             after = _verified_navigation_state(read())
@@ -325,7 +351,8 @@ def approach_container(client, position, *, allow_recovery_access=False) -> bool
             if arrived:
                 x, y, z = position
                 return (standing(after) == stand and _safe_stand(client, stand)
-                        and (stand[1] == y or _stand_block(client, x, y + 1, z) in _OPEN_AIR))
+                        and (stand[1] == y or _stand_block(client, x, y + 1, z) in _OPEN_AIR)
+                        and ready(stand))
             if getattr(client, "_last_navigation_outcome", None) not in ("stalled", "timeout"):
                 return False
     except (KeyError, TypeError, ValueError, OverflowError, _UnsafeNavigationTelemetry, CommandError, TransportError):
@@ -349,7 +376,11 @@ def open_verified_container(
     started = time.monotonic()
 
     def report(outcome):
+        selected = getattr(client, "_container_stand", None)
+        if outcome in ("open_refused", "screen_not_verified", "screen_verified", "partner_verified"):
+            remember_access(client, target, outcome in ("screen_verified", "partner_verified"))
         emit_diagnostic("storage_access", chest=position, outcome=outcome,
+                   access_stand=selected[1] if isinstance(selected, tuple) else None,
                    recovery_allowed=allow_recovery_access,
                    duration_ms=round((time.monotonic() - started) * 1000))
 

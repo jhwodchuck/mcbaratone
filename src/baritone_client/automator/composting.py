@@ -18,6 +18,7 @@ from __future__ import annotations
 import time
 from typing import Any, Dict, Optional, Tuple
 
+from ..observability import emit_diagnostic
 from . import blueprint
 from .blueprint import Blueprint
 
@@ -41,8 +42,6 @@ CHECK_SECONDS = 6 * 3600.0
 #: When more surplus is left after a visit, come back soon.
 AGAIN_SECONDS = 600.0
 RIPEN_SECONDS = 1.5
-SLABS = 7
-PLANKS_FOR_SLABS = 6
 
 
 def _count(client: Any, item: str) -> int:
@@ -58,23 +57,13 @@ def _stored(state: Any, item: str) -> int:
 
 
 def supply_composter(client: Any, state: Any, block: str, wanted: int) -> int:
-    """Carry a composter: from home storage, else crafted from seven wooden slabs."""
-    from ..common.inventory import _ensure_raw_planks
-    from ..common.resources import LOG_TO_PLANKS, _craft_with_table
+    """Supply the bin through the verified machine grid, including slab batches."""
+    from .machine_materials import supply
 
-    carried = blueprint.stock(client, state, block, wanted, "COMPOSTER")
-    if block != COMPOSTER or carried >= wanted:
-        return carried
-    _ensure_raw_planks(client, PLANKS_FOR_SLABS)
-    planks = max(LOG_TO_PLANKS.values(), key=lambda plank: _count(client, plank))
-    if _count(client, planks) < PLANKS_FOR_SLABS:
-        return carried
-    slab = planks.replace("_planks", "_slab")
-    try:
-        if _craft_with_table(client, slab, SLABS):
-            _craft_with_table(client, COMPOSTER, wanted)
-    except Exception as exc:
-        print(f"COMPOSTER: could not craft a composter ({exc})")
+    if block != COMPOSTER:
+        return blueprint.stock(client, state, block, wanted, "COMPOSTER")
+    if not supply(client, state, {COMPOSTER: wanted}):
+        return 0
     return _count(client, COMPOSTER)
 
 
@@ -159,6 +148,8 @@ def tend(client: Any, state: Any, *, now: Optional[float] = None) -> Tuple[bool,
         if problem or used >= MAX_ITEMS:
             break
     meal = _count(client, BONE_MEAL) - meal_before
+    if 0 < meal <= emptied:
+        emit_diagnostic("production_yield", source="composting", items={BONE_MEAL: meal})
     left = sum(surplus(client, state).values())
     record.update(last_run=current, composted=int(record.get("composted", 0)) + used,
                   next_check=current + (AGAIN_SECONDS if left >= MIN_SURPLUS and used and not problem

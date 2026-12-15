@@ -55,7 +55,7 @@ _HISTORY_FIELDS = {
     "session_start": "source_revision",
     "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target gates",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
-    "storage_access": "chest outcome duration_ms recovery_allowed",
+    "storage_access": "chest outcome duration_ms recovery_allowed access_stand",
     "mining_capacity": "free_after required spare_picks items",
     "pack_space": "free_before free_after required eligible attempted outcome",
     "storage_transfer": "chest outcome items direction free_before free_after capacity",
@@ -69,13 +69,17 @@ _HISTORY_FIELDS = {
     "gear_recycling": "item outcome before after reason",
     "cane_machine": "origin placed output gain step error",
     "crafter_machine": "success detail recipe queued pending",
-    "machine_materials": "outcome reason",
+    "machine_materials": "outcome reason shortages suppliers consumer",
+    "production_yield": "source items",
+    "workstation_access": "station access_stand verified",
+    "production_status": "kind status target unit observed not_before action",
+    "blueprint_site_search": "key width depth rejected selected",
     "xp_farm": "reason xp_before xp_after gain next_check",
     "iron_farm_visit": "adults zombies iron_collected poppies_cleared observed_iron replenished_iron blocker",
     "tunnel_defense_start": "defense_id entity_type distance_m position deviation_m",
     "tunnel_defense_end": "defense_id entity_type position deviation_m abort_reason",
     "farm_plot_rejected": "origin reason check water farmland crops unread",
-    "food_cycle_observed": "source reserve_before reserve_after reserve_target wheat_harvested bread_crafted",
+    "food_cycle_observed": "source reserve_before reserve_after reserve_target wheat_harvested carrots_harvested bread_crafted",
 }
 
 
@@ -161,9 +165,13 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
             elif key == "detail" and re.match(r"^[\w.]+: ", value):
                 value = value.partition(":")[0]  # Do not retain exception messages.
             value = value[:200]
-        elif key in ("items", "delta") and isinstance(value, dict):
+        elif key in ("items", "delta", "shortages", "rejected") and isinstance(value, dict):
             value = {k[:96]: v for k, v in value.items() if type(v) is int}
-        elif key in ("chest", "position", "origin", "target", "beyond") and isinstance(value, list):
+        elif key == "suppliers" and isinstance(value, dict):
+            value = {k: v for k, v in value.items() if re.fullmatch(r"minecraft:[a-z_]{1,64}", k)
+                     and v in ("forestry", "iron_refill", "incidental_mining", "nether",
+                               "smelting", "mining", "external_supply")}
+        elif key in ("station", "access_stand", "chest", "position", "origin", "target", "beyond") and isinstance(value, list):
             if len(value) != 3 or any(type(n) not in (int, float) for n in value):
                 continue
         elif value is not None and not isinstance(value, (bool, int, float)):

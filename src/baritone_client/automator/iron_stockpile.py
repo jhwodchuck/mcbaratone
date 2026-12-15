@@ -2,7 +2,7 @@
 
 Unlike the fleet supplier, a solo miner can refill below LOW_STOCK even
 after the initial iron phase is complete. Gold trips run independently
-when iron is stocked and the piglin ward needs gold. Both jobs reuse a
+when the kit and replacement reserve are ready. Both jobs reuse a
 bounded tunnel, retrace the route and verify the raw yield on return.
 """
 
@@ -145,7 +145,7 @@ def _night(live) -> bool:
 
 def select_mining_job(client, state, signals, current, cooldown_ready=None, trace=None):
     """Choose by stock and verify the selected job's own clocks and departure gates."""
-    from .mining_gates import departure_stock
+    from .mining_gates import departure_stock, mining_offer
 
     reasons = trace.mining_reasons if trace is not None else {}
     if state is None:
@@ -157,7 +157,7 @@ def select_mining_job(client, state, signals, current, cooldown_ready=None, trac
         trace.mining_blocker = blocker
     if blocker:
         reasons.update(iron_refill=blocker, gold_trip=blocker)
-    return _mining_offer(client, state, current, cooldown_ready, stock, reasons)
+    return mining_offer(client, state, current, cooldown_ready, stock, reasons)
 
 
 def legacy_gold_failure(rec) -> bool:
@@ -174,52 +174,20 @@ def _gold_not_before(rec):
     return max(rest, float(rec.get("gold_retry") or 0))
 
 
-def _mining_offer(client, state, current, cooldown_ready, stock, reasons):
-    rec = _record(state)
-    iron = OpportunityKind.IRON_REFILL
-    gold = OpportunityKind.GOLD_TRIP
-    iron_ready = current >= float(rec.get("next_trip", 0) or 0) and (
-        cooldown_ready is None or cooldown_ready(iron, current))
-    gold_ready = current >= _gold_not_before(rec) and (
-        cooldown_ready is None or cooldown_ready(gold, current))
-    if not iron_ready:
-        reasons[iron.value] = "cooldown"
-    if not gold_ready:
-        reasons[gold.value] = "cooldown"
-    if stock is None:
-        return None
-    if stock < LOW_STOCK:
-        if gold_ready:
-            reasons[gold.value] = "iron_refill_required"
-        if iron_ready:
-            return LocalOpportunity(iron, IRON_REFILL_SCORE, f"iron stock {stock} is below {LOW_STOCK}",
-                                    target_item=RAW_IRON)
-    else:
-        if iron_ready:
-            reasons[iron.value] = "stock_met"
-        if gold_ready:
-            blocker = _gold_blocker(client, state)
-            if blocker:
-                reasons[gold.value] = blocker
-            else:
-                return LocalOpportunity(gold, GOLD_TRIP_SCORE, GOLD_TRIP_REASON, target_item="minecraft:raw_gold")
-    return None
-
-
 def supply_due(client: Any, state: Any, signals: Any = None, *, now: Optional[float] = None) -> bool:
     return select_mining_job(client, state, signals, time.time() if now is None else now) is not None
 
 
 def run_mining_job(client, state, kind, cooldown_ready):
     """Recheck the same job at dispatch. Never redirect one job into another."""
-    from .mining_gates import departure_stock
+    from .mining_gates import departure_stock, mining_offer
 
     now = time.time()
     stock, blocker = departure_stock(client, state, None)
     if stock is None:
         return False, f"mining departure unsafe or unverified ({blocker})", 0, 0
     reasons = {}
-    offer = _mining_offer(client, state, now, cooldown_ready, stock, reasons)
+    offer = mining_offer(client, state, now, cooldown_ready, stock, reasons)
     if offer is None or offer.kind is not kind:
         return False, f"mining job is no longer eligible ({reasons.get(kind.value, 'job_changed')})", 0, 0
     return run_supply_trip(client, state, expected=kind, stock=stock)
@@ -234,14 +202,16 @@ def gold_trip_due(client: Any, state: Any, *, now: Optional[float] = None) -> bo
     return not _gold_blocker(client, state)
 
 
-def _gold_blocker(client, state):
+def _gold_blocker(client, state, *, reserve=False):
     from ..common.piglin_ward import gold_wanted
     from .armor_recovery import _home
 
-    ready = _gold_pickaxe_ready(client)
+    ready = _gold_pickaxe_ready(client, reserve=reserve)
     if ready is None:
         return "iron_pickaxe_unverified"
     if not ready:
+        if reserve:
+            return "iron_refill_required"
         if _home(state) is None:
             return "home_unknown"
         if not _has_stick_wood(client):
@@ -251,7 +221,7 @@ def _gold_blocker(client, state):
     return "" if gold_wanted(client, state) else "gold_not_requested"
 
 
-def _gold_pickaxe_ready(client: Any) -> Optional[bool]:
+def _gold_pickaxe_ready(client: Any, *, reserve=False) -> Optional[bool]:
     """Unknown durability cannot authorize a trip or a speculative duplicate."""
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..common.tunnel_miner import IRON_TIER_PICKAXES, PICKAXE_RETURN_RESERVE
@@ -265,6 +235,8 @@ def _gold_pickaxe_ready(client: Any) -> Optional[bool]:
         return None
     if not slots:
         return None
+    if reserve and sum(i["count"] for i in slots if i["id"] == IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS:
+        return False
     unknown = False
     for item in slots:
         if item["id"] not in IRON_TIER_PICKAXES or not item["count"]:
@@ -634,13 +606,19 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     from .armor_recovery import _home, _smelt_raw_iron
     from .gold_branch import GOLD_MIN_Y, MiningRoute
     from .mining_checkpoint import checkpoint_progress
+    from .mining_gates import refill_target
 
     current = time.time() if now is None else float(now)
     rec = _record(state)
     before = iron_stock(client, state) if stock is None else stock
-    if trip.kind is not None and (trip.kind == "gold") != (before >= LOW_STOCK):
+
+    if trip.kind == "iron" and before >= refill_target(state):
         return False, "stock changed before departure", 0, 0
-    trip.kind = "gold" if before >= LOW_STOCK else "iron"
+    if trip.kind is None:  # Legacy callers have no scheduler selection.
+        trip.kind = "gold" if before >= LOW_STOCK else "iron"
+    early_gold = trip.kind == "gold" and before < LOW_STOCK
+    if early_gold and _gold_blocker(client, state, reserve=True):
+        return False, "gold departure reserve changed", 0, 0
     if legacy_gold_failure(rec):
         del rec["gold_next"]  # Clear before either job replaces the shared timestamp.
     rec["last_attempt"] = current
@@ -676,8 +654,11 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
             raise
         except Exception as exc:
             print(f"IRON SUPPLY: could not make torches ({exc})")
-    if trip.kind == "gold" and not _gold_pickaxe_ready(client):
-        return done(False, "gold requires a durable iron-tier pickaxe", retry_after=600.0)
+    if trip.kind == "gold" and not _gold_pickaxe_ready(client, reserve=early_gold):
+        reason = "gold requires a durable iron-tier pickaxe"
+        if early_gold:
+            reason += f" and {IRON_PICKAXE_MIN_INGOTS} carried iron ingots"
+        return done(False, reason, retry_after=600.0)
     lit = _count(client, TORCH) >= MIN_TORCHES
     saved_spine = rec.get("spine", [])
     if not lit and saved_spine and min(c[1] for c in saved_spine) < saved_spine[0][1] - 12:

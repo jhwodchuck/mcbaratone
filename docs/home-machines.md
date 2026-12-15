@@ -160,3 +160,41 @@ Other controllers must not share those inventories. Use an explicitly
 authorized test world for physical acceptance. Confirm orientation,
 growth, collection, a restart between visits and recovery from a blocked
 site. Offline tests and a successful JAR build cannot prove these steps.
+
+## Production report
+
+Run `python -m baritone_client.production_report telemetry --hours 24` from
+the controller run directory with the package installed. This reads only
+retained job history segments. Check the first and last Unix timestamps
+for coverage. Each job shows attempts, consecutive deferrals, last verified
+work, last measured output and positive deltas by item. Empty output means
+no positive observation in that window. An interrupted job or rotated log
+can leave gaps. Never sum raw ore and its smelted products as separate ore.
+
+Every five minutes of observed scheduling, `production_status` samples
+assembly, permission, targets, next action and the earliest known retry.
+Safety checks, cooldowns and higher priority work can delay a visit.
+Crafter inputs reflect carried surplus after reserves. A managed chest
+can cover up to one recipe's shortfall. A missing world-bound permission
+leaves the relevant machine disabled. A structure or stocked chest alone
+does not demonstrate production.
+
+* `machine_materials` lists missing quantities and supply routes. Unfinished
+  authorized machines raise the iron refill target and request redstone on
+  eligible iron-tier trips. This does not launch a separate redstone trip.
+  Starter cane and quartz still need a source. The shared grid planner
+  also makes wood slabs and composters with verified slot changes.
+* `blueprint_site_search` explains rejected footprints by width. The farm
+  tries 11, 9 and 7 blocks including the border and preserves the selected
+  width for planting and repairs. An unsuccessful search retries hourly.
+* `workstation_access` records furnace positions, chosen stands and verified
+  access. Storage visits also include their stand. Failed stands lose
+  priority on subsequent visits when another safe stand exists.
+* `production_yield` counts confirmed furnace collections and bone meal.
+  The report uses confirmed net gains for other machines, food and returned
+  ore. A pen census is separate from gate completion. Inventory increases
+  are observations, not proof of exclusive attribution in a shared world.
+
+Gold work below the usual iron threshold requires a usable iron-tier pick
+and the emergency ingot reserve in the pack. A recent, fuelled iron batch
+can briefly defer redundant iron mining. Pending ingots are never spendable.

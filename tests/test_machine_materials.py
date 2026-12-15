@@ -122,3 +122,14 @@ def test_catalog_excludes_player_or_unrelated_stock(tmp_path, monkeypatch, reaso
         catalog.register_container((4, 65, 4) if reason == "adjacent" else pos, dimension=MC + "overworld",
                                    metadata={"category": "food"} if reason == "category" else {"player_owned": True})
     assert not m._sources(state, HOME)
+
+
+@pytest.mark.parametrize("opened", [True, False])
+def test_remember_table_access_after_verified_screen(home, monkeypatch, opened):
+    home.add(MC + "oak_planks", 8)
+    recorded = []
+    if not opened:
+        monkeypatch.setattr(m, "open_container", lambda *_a, **_kw: False)
+    monkeypatch.setattr(m.container_reads, "remember_access", lambda c, t, ok: recorded.append(ok))
+    assert m.supply(home, STATE, items(chest=1)) is opened
+    assert recorded == [opened]

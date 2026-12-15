@@ -177,7 +177,7 @@ def reclaim_drop_tier(
     named tiers matched only cobblestone and cobbled_deepslate, and both sat
     under their retain floors. Whole-stack-only disposal
     (``inventory_disposal.drop_items``) then skipped both, freeing zero slots
-    and failing every ~6s indefinitely. amethyst_shard, redstone, string and
+    and failing every ~6s indefinitely. amethyst_shard, string and
     sand -- none of which has a consumer in any phase -- were sitting right
     there, unprotected and unfloored.
 
@@ -191,7 +191,9 @@ def reclaim_drop_tier(
     floors = dict(SPACE_RECLAIM_RETAIN_COUNTS)
     floors.update(equipment_floors)
     floors.update(retain_counts or {})
-    reclaim = sorted(space_reclaim_deposit_items(carried))
+    # Machine supplies can be banked, but must not be discarded as clutter.
+    supplies = {"minecraft:redstone", "minecraft:quartz", "minecraft:sugar_cane", "minecraft:gold_nugget"}
+    reclaim = sorted(space_reclaim_deposit_items(carried) - supplies)
     while reclaim and free_inventory_slots(client) < required:
         needed = required - free_inventory_slots(client)
         if drop_items(client, reclaim, max_stacks=needed, retain_counts=floors) <= 0:

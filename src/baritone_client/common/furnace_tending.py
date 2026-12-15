@@ -107,29 +107,55 @@ def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -
 def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[str] = None,
                  output: Optional[str] = None, fuel: Optional[str] = None) -> FurnaceVisit:
     """One visit: collect, load, fuel, close. Never waits for smelting."""
-    from . import harness_ops
+    from . import container_reads, harness_ops
+    from ..observability import emit_diagnostic
 
     visit = FurnaceVisit()
-    if not harness_ops.open_container(client, position):
+    if (not container_reads.approach_container(client, position)
+            or container_reads._stand_block(client, *position) != "minecraft:furnace"):
+        visit.problem = f"could not open the furnace at {position}: approach or target unverified"
+        return visit
+
+    def report(verified):
+        selected = getattr(client, "_container_stand", None)
+        container_reads.remember_access(client, position, verified)
+        emit_diagnostic("workstation_access", station=position, verified=verified,
+                        access_stand=selected[1] if isinstance(selected, tuple) else None)
+
+    if not harness_ops.open_container(client, position, attempts=1, allow_reposition=False):
+        report(False)
         visit.problem = f"could not open the furnace at {position}"
         return visit
     try:
         sync_id, slots = _read(client)
-        if sync_id is None:
+        report(sync_id is not None and sync_id > 0)
+        if sync_id is None or sync_id <= 0:
             visit.problem = "no furnace screen"
             return visit
         visit.opened = True
         made = _count(slots[2])
         if made:
             item = str(slots[2]["id"])
+
+            def carried(view):
+                return sum(_count(v) for k, v in view.items() if k >= 3 and v.get("id") == item)
+
+            before = carried(slots)
+            expected_sync = sync_id
             client.transport.dispatch("inventory_click", {"slot": 2, "type": "QUICK_MOVE", "button": 0,
                                                           "sync_id": sync_id})
             sync_id, slots = _read(client)
-            if sync_id is None:
-                visit.problem = "the furnace screen closed"
+            if sync_id != expected_sync:
+                visit.opened = False
+                visit.problem = "the furnace screen changed"
                 return visit
-            if made - _count(slots[2]) > 0:
-                visit.collected[item] = made - _count(slots[2])
+            taken = made - _count(slots[2])
+            if taken != carried(slots) - before:
+                visit.opened = False
+                visit.problem = "the furnace output transfer was not verified"
+                return visit
+            if taken > 0:
+                visit.collected[item] = taken
             if _count(slots[2]):
                 visit.problem = "no room in the pack for all the output"
         burn = FUEL_SMELTS.get(fuel or "", 0)

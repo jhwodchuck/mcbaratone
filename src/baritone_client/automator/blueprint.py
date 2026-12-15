@@ -22,6 +22,7 @@ controlled: blueprints use only blocks that work facing any way.
 
 from __future__ import annotations
 
+from collections import Counter
 import math
 import time
 from dataclasses import dataclass, field
@@ -174,7 +175,7 @@ def _within(rect: Rect, wall: Rect) -> bool:
 
 def find_site(blueprint: Blueprint, voxels: Iterable[Mapping[str, Any]], center: Position, *,
               anchor: Position, keep_out: Sequence[Rect] = (), keep_clear: Sequence[Position] = (),
-              inside: Optional[Rect] = None):
+              inside: Optional[Rect] = None, rejected=None):
     """The best site in one view: ``(origin, low, high)``, or None.
 
     ``low`` and ``high`` list ``(x, z, ground y)`` for footprint columns
@@ -196,27 +197,36 @@ def find_site(blueprint: Blueprint, voxels: Iterable[Mapping[str, Any]], center:
     w, d = blueprint.width, blueprint.depth
     cx, _cy, cz = center
     candidates = []
+    if rejected is None:
+        rejected = Counter()
     reach = blueprint.view_radius
     for ox in range(cx - reach + 1, cx + reach - w):
         for oz in range(cz - reach + 3, cz + reach - d):
             rect = (ox, oz, ox + w - 1, oz + d - 1)
             mid = (ox + (w - 1) / 2, oz + (d - 1) / 2)
             if math.hypot(mid[0] - anchor[0], mid[1] - anchor[2]) > blueprint.max_from_home:
+                rejected["distance"] += 1
                 continue
             if inside is not None and not _within(rect, inside):
+                rejected["wall"] += 1
                 continue
             if any(_rect_gap(other, *rect) < FEATURE_CLEARANCE for other in keep_out) or any(
                     _rect_gap(rect, p[0], p[2], p[0], p[2]) < FEATURE_CLEARANCE for p in keep_clear):
+                rejected["protected"] += 1
                 continue
             columns = [(ox + dx, oz + dz) for dx in range(w) for dz in range(d)]
             approach = [(ox + blueprint.approach_dx, oz - 1), (ox + blueprint.approach_dx, oz - 2)]
             if any(c not in ground or wet.get(c, -64) >= ground[c] for c in columns + approach):
+                rejected["wet_or_unread"] += 1
                 continue
             if any(y in (ground[c] + 1, ground[c] + 2) for c in approach for y in hard.get(c, ())):
+                rejected["approach_blocked"] += 1
                 continue  # head room to walk up
             level = _level(blueprint, columns, approach, ground, hard, anchor[1])
             if level is not None:
                 candidates.append((level[0], math.hypot(mid[0] - anchor[0], mid[1] - anchor[2]), ox, level[1], oz))
+            else:
+                rejected["level_or_clearance"] += 1
     if not candidates:
         return None
     _work, _distance, ox, y0, oz = min(candidates)
@@ -240,7 +250,11 @@ def keep_out_of(state: Any, house: Position, own_key: str) -> List[Rect]:
     for blueprint in REGISTRY.values():
         origin = origin_of(state, blueprint.key)
         if own_key not in (blueprint.key, blueprint.owner) and origin is not None:
-            rects.append((origin[0], origin[2], origin[0] + blueprint.width - 1, origin[2] + blueprint.depth - 1))
+            width, depth = blueprint.width, blueprint.depth
+            size = _custom(state)[blueprint.key].get("footprint")
+            if size in ([9, 9], [7, 7]) and blueprint.key == "farm_plot":
+                width, depth = size
+            rects.append((origin[0], origin[2], origin[0] + width - 1, origin[2] + depth - 1))
     return rects
 
 
@@ -253,7 +267,9 @@ def register(blueprint: Blueprint) -> Blueprint:
     return blueprint
 
 
-def _choose_site(client: Any, state: Any, blueprint: Blueprint, house: Position, anchor: Position):
+def _choose_site(client: Any, state: Any, blueprint: Blueprint, house: Position, anchor: Position,
+                 alternatives=()):
+    from ..observability import emit_diagnostic
     from . import base_wall
     from .base_lighting import base_points
     from .storehouse import _standing, _view
@@ -268,8 +284,17 @@ def _choose_site(client: Any, state: Any, blueprint: Blueprint, house: Position,
     except (TypeError, ValueError):
         inside = None
     keep_out = keep_out_of(state, house, blueprint.key) + list(blueprint.avoid(state) if blueprint.avoid else ())
-    return find_site(blueprint, _view(client, blueprint.view_radius), center, anchor=anchor,
-                     keep_out=keep_out, keep_clear=base_points(state), inside=inside)
+    voxels = _view(client, blueprint.view_radius)
+    points = base_points(state)
+    for design in (blueprint, *alternatives):
+        rejected = Counter()
+        site = find_site(design, voxels, center, anchor=anchor, keep_out=keep_out,
+                         keep_clear=points, inside=inside, rejected=rejected)
+        emit_diagnostic("blueprint_site_search", key=design.key, width=design.width,
+                        depth=design.depth, rejected=dict(rejected), selected=site is not None)
+        if site is not None:
+            return design, site
+    return None
 
 
 # --- plan and build ---------------------------------------------------------------
@@ -314,11 +339,13 @@ def survey(client: Any, cells: List[Cell], accepts: Mapping[str, frozenset] = {}
     from .storehouse import _block
 
     missing, done = [], 0
+    placed = {cell: want for cell, role, want in cells if role == "block"}
     for cell, role, want in cells:
         block = _block(client, cell)
         if not block or block == "minecraft:void_air":
             return missing, done, f"unverified cell at {cell}"
-        if matches(block, role, want, accepts):
+        # A corner post can overlap a cut column. Preserve it on the next pass.
+        if (role == "dig" and placed.get(cell) == block) or matches(block, role, want, accepts):
             done += 1
         else:
             missing.append((cell, role, want))
@@ -430,7 +457,8 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
     return done, ""
 
 
-def run(client: Any, state: Any, blueprint: Blueprint, *, now: Optional[float] = None) -> Tuple[bool, str, int, int]:
+def run(client: Any, state: Any, blueprint: Blueprint, *, now: Optional[float] = None,
+        alternatives: Sequence[Blueprint] = ()) -> Tuple[bool, str, int, int]:
     """One bounded build pass: choose a site, then earthwork and blocks."""
     from ..common.food_supply import _base_anchor
     from ..common.navigation import goto
@@ -446,14 +474,17 @@ def run(client: Any, state: Any, blueprint: Blueprint, *, now: Optional[float] =
     if origin is None:
         anchor = _base_anchor(state) or house
         goto(client, *anchor, timeout=60, tolerance=2.0)  # the view is a cube round the player
-        site = _choose_site(client, state, blueprint, house, anchor)
-        if site is None:
-            record["next_check"] = current + NO_SITE_RETRY_SECONDS
-            detail = (f"no level {blueprint.width}x{blueprint.depth} site for the {blueprint.name}"
+        choice = _choose_site(client, state, blueprint, house, anchor, alternatives)
+        if choice is None:
+            record["next_check"] = current + (FAIL_RETRY_SECONDS if alternatives else NO_SITE_RETRY_SECONDS)
+            sizes = "/".join(f"{b.width}x{b.depth}" for b in (blueprint, *alternatives))
+            detail = (f"no level {sizes} site for the {blueprint.name}"
                       f" within {blueprint.max_from_home:.0f} m of home")
             print(f"{label}: {detail}")
             return False, detail, 0, 0
-        origin, low, high = site
+        blueprint, (origin, low, high) = choice
+        if alternatives:
+            record["footprint"] = [blueprint.width, blueprint.depth]
         record.update(origin=list(origin), low=[list(c) for c in low], high=[list(c) for c in high],
                       finished=False, started_at=current)
         print(f"{label}: site chosen at {origin} ({len(high)} column(s) to cut, {len(low)} to fill)")
