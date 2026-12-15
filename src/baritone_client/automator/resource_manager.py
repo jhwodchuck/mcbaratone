@@ -106,7 +106,7 @@ class ResourceRequirementValidator:
             yield_count = recipe.get("yield", 1)
 
             # Calculate how many crafts we need
-            crafts_needed = (required_quantity + yield_count - 1) // yield_count  # Ceiling division
+            crafts_needed = (required_quantity - current + yield_count - 1) // yield_count  # Ceiling division
 
             # Check if we have all ingredients (recursive check)
             if all(self.has_requirement(ing_id, ing_count * crafts_needed, inventory, visiting | {item_id}) for ing_id, ing_count in ingredients):

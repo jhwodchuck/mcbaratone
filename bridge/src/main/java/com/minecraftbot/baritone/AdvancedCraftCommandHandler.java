@@ -182,6 +182,10 @@ public class AdvancedCraftCommandHandler extends AsyncCommandHandler {
         }
     }
 
+    private boolean isWorkbenchOpen(Minecraft client) {
+        return client.player != null && client.player.containerMenu instanceof net.minecraft.world.inventory.CraftingMenu;
+    }
+
     private boolean ensureWorkbenchAccess(Minecraft client, boolean useWorkbench) {
         if (isWorkbenchOpen(client)) {
             return true;

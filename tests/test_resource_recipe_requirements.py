@@ -51,3 +51,9 @@ def test_composter_can_use_crafted_birch_slabs():
     validator = ResourceRequirementValidator(ResourceManager.DEFAULT_RECIPES, ResourceManager.EQUIVALENCIES)
     assert validator.has_requirement("minecraft:composter", 1, {"minecraft:birch_planks": 6})
     assert not validator.has_requirement("minecraft:composter", 1, {"minecraft:birch_planks": 5})
+
+
+def test_existing_slab_reduces_the_required_batches():
+    validator = ResourceRequirementValidator(ResourceManager.DEFAULT_RECIPES, ResourceManager.EQUIVALENCIES)
+    pack = {"minecraft:birch_slab": 1, "minecraft:birch_planks": 3}
+    assert validator.has_requirement("minecraft:composter", 1, pack)

@@ -2441,3 +2441,17 @@ def test_partial_native_craft_stops_without_replaying_through_another_route(monk
 
     assert not inventory.craft(DummyClient(transport), stick, 8)
     assert transport.calls == [("craft", {"item": stick, "count": 8})]
+
+
+def test_unverified_collection_never_replays_even_with_zero_confirmed(monkeypatch):
+    from baritone_client.common.recipe_bridge import try_place_recipe
+
+    failure = {"data": {"error": "output_not_collected", "retry_safe": False, "crafts_completed": 0}}
+    transport = DummyTransport({"craft": failure, "place_recipe": failure})
+    client = DummyClient(transport)
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
+    assert not inventory.craft(client, "minecraft:stick", 4)
+    assert [route for route, _ in transport.calls] == ["craft"]
+    with pytest.raises(RuntimeError, match="refusing duplicate"):
+        try_place_recipe(client, "minecraft:stick", [("minecraft:oak_planks", 1)])

@@ -24,11 +24,13 @@ class AdvancedCraftCommandHandlerTest {
 
     @Test void plansUsingAvailableBirchPlanks() {
         var stock = new HashMap<String, Integer>();
-        stock.put("minecraft:birch_planks", 9);
+        stock.put("minecraft:birch_planks", 6);
         var steps = new ArrayList<AdvancedCraftCommandHandler.Step>();
         AdvancedCraftCommandHandler.plan("minecraft:composter", 1, stock, steps, new HashSet<>());
         assertEquals("minecraft:composter", steps.getLast().item());
-        assertTrue(steps.stream().anyMatch(s -> s.item().equals("minecraft:birch_slab")));
+        assertEquals(2, steps.stream().filter(s -> s.item().equals("minecraft:birch_slab")).count());
+        assertEquals(5, stock.get("minecraft:birch_slab"));
+        assertEquals(0, stock.get("minecraft:birch_planks"));
         assertTrue(stock.values().stream().allMatch(n -> n >= 0));
     }
 

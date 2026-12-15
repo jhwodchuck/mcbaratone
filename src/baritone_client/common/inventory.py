@@ -724,6 +724,8 @@ def _craft_via_bridge(client, item_id: str, count: int, target: int) -> bool:
             continue
         if isinstance(response, dict):
             data = response.get("data", response)
+            if isinstance(data, dict) and data.get("retry_safe") is False:
+                raise RuntimeError(f"{route} outcome is uncertain for {item_id}, refusing replay")
             if isinstance(data, dict) and data.get("error") and data.get("crafts_completed"):
                 raise RuntimeError(f"{route} partially completed for {item_id}: {data['error']}")
             if response.get("error") or (isinstance(data, dict) and data.get("error")):

@@ -58,6 +58,8 @@ def try_place_recipe(
 
         data = response.get("data", response) if isinstance(response, dict) else {}
         completed = int(data.get("crafts_completed", 0) or 0)
+        if data.get("retry_safe") is False:
+            raise RuntimeError(f"Unverified collection for {result_id}, refusing duplicate fallback")
         if data.get("crafted") and completed == chunk:
             crafts_completed += completed
             crafts_remaining -= completed

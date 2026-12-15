@@ -531,14 +531,23 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
 
     private static void completeFailure(RecipeExecution execution, String error) {
         if (execution.knownRecipe == null) {
-            execution.future.complete(CommandResult.error(error));
+            if (execution.collecting || execution.craftsCompleted > 0) {
+                JsonObject failure = new JsonObject();
+                failure.addProperty("error", error);
+                failure.addProperty("crafted", false);
+                failure.addProperty("retry_safe", false);
+                failure.addProperty("crafts_completed", execution.craftsCompleted);
+                execution.future.complete(CommandResult.success(failure));
+            } else {
+                execution.future.complete(CommandResult.error(error));
+            }
             return;
         }
 
         JsonObject data = knownRecipeResult(execution);
         data.addProperty("error", error);
         data.addProperty("retry_safe", !execution.collecting && execution.itemsCompleted == 0);
-        execution.future.complete(execution.itemsCompleted == 0
+        execution.future.complete(execution.itemsCompleted == 0 && !execution.collecting
                 ? new CommandResult(false, data, error) : CommandResult.success(data));
     }
 
@@ -604,7 +613,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                     try {
                         task.run();
                     } catch (Exception e) {
-                        execution.future.completeExceptionally(e);
+                        completeFailure(execution, "Crafting interrupted: " + e.getMessage());
                     }
                 }));
     }
