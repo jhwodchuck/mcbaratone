@@ -216,6 +216,57 @@ def test_with_no_food_anywhere_nothing_is_led(monkeypatch):
     assert not progress and "nothing to lead them with: pig (no carrot)" in detail
 
 
+SEEDS = "minecraft:wheat_seeds"
+
+
+def _grass(monkeypatch, paddock, drops):
+    """Breaking grass yields ``drops`` seeds; records each gathering call."""
+    from baritone_client.common import farming
+
+    calls = []
+
+    def gather(_c, needed, timeout):
+        calls.append((needed, timeout))
+        paddock.pack[SEEDS] = paddock.pack.get(SEEDS, 0) + drops
+        return paddock.pack[SEEDS] >= needed
+
+    monkeypatch.setattr(farming, "_gather_seeds", gather)
+    return calls
+
+
+def test_seeds_missing_from_storage_are_gathered_from_grass_to_lead_a_chicken(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={CARROT: 0})
+    calls = _grass(monkeypatch, paddock, drops=2)
+    chicken = paddock.add("chicken", 103.5, 80.5)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert progress and "led a chicken" in detail and chicken in [a["id"] for a in paddock.penned("chicken")]
+    assert calls == [(1, pen_herd.SEED_GATHER_SECONDS)]
+
+
+def test_stored_seeds_are_used_before_any_grass_is_broken(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={CARROT: 0}, home={SEEDS: 30})
+    calls = _grass(monkeypatch, paddock, drops=2)
+    paddock.add("chicken", 103.5, 80.5)
+    (progress, _detail, _b, _a), _record = _tend(paddock)
+    assert progress and calls == [] and paddock.home[SEEDS] == 30 - pen_herd.FOOD_CARRY
+
+
+def test_grass_that_drops_nothing_still_reports_the_missing_seeds(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={CARROT: 0})
+    calls = _grass(monkeypatch, paddock, drops=0)
+    paddock.add("chicken", 103.5, 80.5)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and "nothing to lead them with: chicken (no wheat_seeds)" in detail and calls
+
+
+def test_grass_is_never_broken_for_carrots_or_wheat(monkeypatch):
+    paddock = Paddock(monkeypatch, pack={CARROT: 0})
+    calls = _grass(monkeypatch, paddock, drops=2)
+    paddock.add("pig", 103.5, 80.5), paddock.add("cow", 104.5, 80.5)
+    (progress, detail, _b, _a), _record = _tend(paddock)
+    assert not progress and "pig (no carrot)" in detail and "cow (no wheat)" in detail and calls == []
+
+
 def test_animals_far_from_the_pen_or_on_a_cliff_are_left_wild(monkeypatch):
     paddock = Paddock(monkeypatch)
     paddock.add("pig", 103.5, 103.5 - pen_herd.LURE_RADIUS - 2)
