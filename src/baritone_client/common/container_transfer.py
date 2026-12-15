@@ -254,6 +254,7 @@ def withdraw_bounded_items(
     target_total: int,
     open_attempts: int = 3,
     allow_recovery_access: bool = True,
+    require_plain_feed: bool = False,
 ) -> int:
     """Withdraw only enough accepted items to reach ``target_total``.
 
@@ -286,6 +287,7 @@ def withdraw_bounded_items(
                     for candidate in slots
                     if 0 <= int(candidate.get("slot", -1)) < container_slots
                     and str(candidate.get("id", "")) in accepted
+                    and (not require_plain_feed or candidate.get("plain_for_feed") is True)
                     and int(candidate.get("count", 0) or 0) > 0
                 ),
                 None,

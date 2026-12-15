@@ -24,7 +24,7 @@ from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ..common.utility_circuits import _select
 from ..common.utility_interactions import _pos, place_on_face
 from ..observability import emit_diagnostic
-from . import blueprint
+from . import blueprint, machine_materials
 from .house_upkeep import _house_origin
 from .local_opportunity import LocalOpportunity, OpportunityKind
 from .spent_gear import reserved_home_cells
@@ -86,8 +86,10 @@ def select(state, signals, cooldown_ready, now=None):
     try:
         origin, recipe, record = _site(state)
         item, reserve = RECIPES[recipe]
-        if record["queued"] < 9 and signals.count(item) < reserve + 9 - record["queued"]:
-            return None
+        if record["queued"] < 9:
+            missing = reserve + 9 - record["queued"] - signals.count(item)
+            if missing > 0 and machine_materials.feed_source(state, item, missing) is None:
+                return None
     except (AttributeError, ValueError, TypeError, OverflowError):
         return None
     return LocalOpportunity(OpportunityKind.CRAFTER_MACHINE, 101, f"craft {recipe} at home",
@@ -365,7 +367,15 @@ def run(client, state):
         _guard(client, origin)
         _, slots = _screen(client)
         if record["queued"] < 9:
-            _source(slots[9:45], *RECIPES[recipe], record["queued"])
+            item, reserve = RECIPES[recipe]
+            held = sum(s["count"] for s in slots[9:45] if _plain(s, item))
+            missing = reserve + 9 - record["queued"] - held
+            if missing > 0:
+                _need(not any(s["count"] for s in slots[:5]), "occupied crafting grid")
+                machine_materials.restock_feed(client, state, slots[9:45], item, missing)
+                _guard(client, origin)
+                _, slots = _screen(client)
+            _source(slots[9:45], item, reserve, record["queued"])
         state.custom_data[RUNTIME] = record
         _build(client, state, origin, record)
         detail = _operate(client, origin, recipe, record)

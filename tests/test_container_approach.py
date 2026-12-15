@@ -286,3 +286,42 @@ def test_stand_walk_budget_scales_but_is_bounded(monkeypatch, x, expected):
     monkeypatch.setattr(navigation, "goto", walk)
     assert reads.approach_container(room, CHEST)
     assert budgets == [expected]
+
+
+def test_furnace_repositions_only_on_next_visit_and_rechecks_saved_stand(monkeypatch):
+    from baritone_client.common import furnace_tending
+
+    room = Room()
+    room.blocks[CHEST] = "furnace"
+    first, second = (0, 64, 1), (-1, 64, 0)
+    room.position = first
+    room.blocks[0, 63, 1] = room.blocks[-1, 63, 0] = "stone"
+    attempts = []
+
+    def walk(client, *pos, **kwargs):
+        client.moves.append(pos)
+        client.position = pos
+        return True
+
+    def open_once(client, pos, **kwargs):
+        assert kwargs == {"attempts": 1, "allow_reposition": False}
+        attempts.append(client.position)
+        return len(attempts) > 1
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    monkeypatch.setattr(harness_ops, "open_container", open_once)
+    monkeypatch.setattr(furnace_tending, "_read", lambda c: (3, {i: {} for i in range(3)}))
+    assert not furnace_tending.tend_furnace(room, CHEST).opened
+    assert attempts == [first] and not room.moves
+    assert furnace_tending.tend_furnace(room, CHEST).opened
+    assert attempts == [first, second]
+    room.position = first
+    assert furnace_tending.tend_furnace(room, CHEST).opened
+    assert attempts[-1] == second
+    room.blocks[second] = "lava"
+    room.position = first
+    assert furnace_tending.tend_furnace(room, CHEST).opened
+    assert attempts[-1] == first
+    room.blocks[CHEST] = "chest"
+    assert not furnace_tending.tend_furnace(room, CHEST).opened
+    assert len(attempts) == 4

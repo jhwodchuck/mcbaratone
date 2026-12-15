@@ -273,3 +273,66 @@ def test_other_patches_keep_the_old_size_and_may_still_move(monkeypatch):
     state = _state(**{farm_plot.KEY: {"origin": [0, 64, 0], "finished": True}})
     result = _crop_run(monkeypatch, state, (40, 64, 40), relocate_wheat_farm=lambda *_a, **_k: (20, 64, 20))
     assert result.success and result.detail == "unusable crop patch was relocated and replanted"
+
+
+def test_compact_bed_fits_one_scan_and_keeps_its_size_for_repairs(monkeypatch):
+    from baritone_client import observability
+
+    farm = Farm(monkeypatch)
+    state = _state(farm_plot={"next_check": 99999})
+    scans, events = [], []
+    assert farm_plot.select_farm_plot(state, _signals(), True, now=100)
+    ground = [v for v in _voxels() if 112 <= v["x"] <= 118 and 91 <= v["z"] <= 99]
+    monkeypatch.setattr(storehouse, "_view", lambda *_: scans.append(True) or ground)
+    monkeypatch.setattr(observability, "emit_diagnostic", lambda event, **kw: events.append((event, kw)))
+    _until_built(farm, state)
+    assert farm_plot.built(state)
+    assert len(scans) == 1
+    searches = [data for event, data in events if event == "blueprint_site_search"]
+    assert [r["width"] for r in searches] == [11, 9, 7]
+    assert searches[0]["rejected"]["wet_or_unread"] > 0 and searches[-1]["selected"]
+    middle = (115, 64, 96)
+    assert farm.planted == [(middle, 5)]
+    assert state.custom_data["wheat_farm"]["size"] == 5
+    assert (112, 93, 118, 99) in blueprint.keep_out_of(state, HOUSE, "other")
+    farm.blocks[112, 64, 93] = AIR
+    farm_plot.run_farm_plot(farm.client, state)
+    assert farm.block((112, 64, 93)) == COBBLE
+    assert farm.planted[-1] == (middle, 5) and len(scans) == 1
+
+
+def test_unusable_ground_does_not_trigger_unbounded_retries(monkeypatch):
+    farm = Farm(monkeypatch)
+    state = _state()
+    monkeypatch.setattr(storehouse, "_view", lambda *_: [])
+    ok, detail, *_ = farm_plot.run_farm_plot(farm.client, state, now=100)
+    assert not ok and "11x11/9x9/7x7" in detail and not farm.placed
+    assert not farm_plot.select_farm_plot(state, _signals(), True, now=101)
+    assert farm_plot.select_farm_plot(state, _signals(), True, now=3700)
+
+
+def test_crop_job_replants_compact_bed_without_widening(monkeypatch):
+    state = _state(farm_plot={"origin": [0, 64, 0], "footprint": [9, 9], "finished": True})
+    sizes = []
+    result = _crop_run(monkeypatch, state, (4, 64, 4),
+                       reestablish_wheat_farm=lambda *a, size=5, **_k: sizes.append(size) or a[1:4])
+    assert result.success and sizes == [7]
+
+
+def test_adopted_walled_farm_precedes_legacy_sites_but_respects_cooldown():
+    from baritone_client.automator.food_recovery_state import checkpointed_wheat_farm_origin
+
+    state = _state(wheat_farm={"source": "farm_plot", "origin": [8, 64, 4]},
+                   food_worker={"farm_plots": [{"origin": [20, 64, 20]}]})
+    assert checkpointed_wheat_farm_origin(state) == (8, 64, 4)
+    state.custom_data["crop_site_cooldowns"] = {"8,64,4": time.time() + 600}
+    assert checkpointed_wheat_farm_origin(state) == (20, 64, 20)
+
+
+def test_repair_keeps_completed_posts_in_old_cut_columns(monkeypatch):
+    plot = farm_plot.SMALL_PLOTS[-1]
+    cells = blueprint.plan(plot, (0, 64, 0), low=[], high=[(0, 0, 66)])
+    world = {cell: block for cell, role, block in cells if role == "block"}
+    monkeypatch.setattr(storehouse, "_block", lambda _, cell: world[cell])
+    missing, _, error = blueprint.survey(None, cells, plot.accepts)
+    assert not error and not missing

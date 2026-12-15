@@ -8,7 +8,7 @@ obsidian, not both. So trips also dig the ores below that are in view and
 safe, while carried plus banked-near-home stock is under the cap.
 
 Copper for equipment is capped across raw ore and ingots. Each kind kept costs
-pack space, which already ends trips early. Diamond, emerald and gold drop
+pack space, which already ends trips early. Diamond, emerald, redstone and gold drop
 nothing to a stone pickaxe: they are only sought with an iron-tier one
 carried, only ever dug with one, and routes go around any the trip is not
 taking, so a diamond is never broken with stone.
@@ -19,6 +19,7 @@ from __future__ import annotations
 from typing import Any, Dict, FrozenSet, NamedTuple
 
 from .copper import COPPER, RAW_COPPER, STOCK_CAP
+from .material_needs import build_costs
 
 
 class OreWant(NamedTuple):
@@ -37,6 +38,8 @@ WANTS: Dict[str, OreWant] = {
     "diamond": OreWant("minecraft:diamond", _ores("diamond"), 16, True),
     # Villager trades.
     "emerald": OreWant("minecraft:emerald", _ores("emerald"), 16, True),
+    # Only when an enabled build needs dust. One cane collector plus one crafter.
+    "redstone": OreWant("minecraft:redstone", _ores("redstone"), 7, True),
     # Three per level-30 enchanting roll.
     "lapis": OreWant("minecraft:lapis_lazuli", _ores("lapis"), 64, False),
     "copper": OreWant(RAW_COPPER, _ores("copper"), STOCK_CAP, False),
@@ -50,7 +53,7 @@ IRON_TIER_ORES: FrozenSet[str] = frozenset(
 
 
 def precious_ores() -> FrozenSet[str]:
-    """Ores that drop nothing to a stone pickaxe and are worth keeping: gold, diamond, emerald."""
+    """Ores that drop nothing to a stone pickaxe and are worth keeping: gold, diamond, emerald and redstone."""
     from .piglin_ward import GOLD_ORES
 
     return GOLD_ORES | IRON_TIER_ORES
@@ -69,14 +72,23 @@ def _wanted(client: Any, state: Any, want: OreWant) -> bool:
     from .inventory import count_item
     from .piglin_ward import _banked_near_home
 
+    cap = want.cap
+    if want.drop == "minecraft:redstone":
+        cap = min(cap, build_costs(state)["redstone"])
+        if not cap:
+            return False
     items = (RAW_COPPER, COPPER) if want.drop == RAW_COPPER else (want.drop,)
     try:
         carried = sum(count_item(client, item) for item in items)
     except Exception:
         return False  # a detour, never a reason to fail
-    if carried >= want.cap:
+    if carried >= cap:
         return False
-    return carried + _banked_near_home(state, items) < want.cap
+    if want.drop == "minecraft:redstone":
+        from ..automator.machine_materials import managed_count
+
+        return carried + managed_count(state, want.drop) < cap
+    return carried + _banked_near_home(state, items) < cap
 
 
 def wanted_ores(client: Any, state: Any, *, iron_tier: bool) -> FrozenSet[str]:

@@ -1,11 +1,14 @@
 """Bounded provisioning of small home machines from the pack and managed chests."""
 
 from collections import Counter
+import sqlite3
 
+from ..common import container_reads
 from ..common.chest_pairs import _data, _valid_slot
 from ..common.container_transfer import withdraw_bounded_items
 from ..common.food_supply import _base_anchor
 from ..common.harness_ops import open_container
+from ..common.material_needs import supplier
 from ..common.recipe_bridge import try_place_recipe
 from ..common.resources import LOG_TO_PLANKS
 from ..common.storage_access import unavailable
@@ -22,16 +25,17 @@ MC = "minecraft:"
 IRON = MC + "iron_ingot"
 LIMITS = {MC + name: 1 for name in (
     "chest", "hopper", "observer", "piston", "redstone", "sugar_cane",
-    "crafter", "barrel", "stone_button",
+    "crafter", "barrel", "stone_button", "composter",
 )}
 LIMITS[MC + "cobblestone"] = 4
 GRID = {
     "hopper": "I IIHI I ", "observer": "CCCRRQCCC", "piston": "PPPCICCRC",
     "chest": "PPPP PPPP", "barrel": "PSPP PPSP", "crafter": "IIIITIRDR",
-    "crafting_table": "PP PP", "dropper": "CCCC CCRC", "stone_button": "B",
+    "crafting_table": "PP PP", "dropper": "CCCC CCRC", "stone_button": "B", "composter": "S SS SSSS",
 }
 KEY = dict(I="iron_ingot", C="cobblestone", R="redstone", Q="quartz",
            T="crafting_table", D="dropper", B="stone", H="chest")
+FEED = {MC + "gold_nugget", MC + "iron_nugget", MC + "wheat"}
 MAX_PULLS = 8
 MAX_CRAFTS = 14
 SUPPLIES = (set(LIMITS) | {MC + i for i in KEY.values()} | set(LOG_TO_PLANKS)
@@ -48,9 +52,20 @@ def _counts(pack):
 
 def _sources(state, anchor, only=None):
     catalog = _Stock(state)
+    feed = catalog.find_item(only) if only in FEED else None
+    if feed == []:
+        return {}
     allowed = {pos for pos, row, _ in _home_rows(catalog, anchor)
                if row.get("container_type") == MC + "chest" and row.get("capacity_slots") in (27, 54)
                and _fleet_managed(row)} - unavailable(state)
+    if only in FEED:
+        # Selection uses one world-scoped lookup, never a chest tour.
+        eligible = allowed - reserved_home_cells(catalog, [only])
+        for row in feed:
+            pos = tuple(row[k] for k in "xyz")
+            if row["dimension"] == MC + "overworld" and pos in eligible:
+                return {only: (row["count"], pos)}
+        return {}
     stock = {}
     reserved = {}
     for pos in sorted(allowed)[:64]:
@@ -64,7 +79,49 @@ def _sources(state, anchor, only=None):
     return stock
 
 
-def _plan(pack, needed, stock):
+def managed_count(state, item):
+    """Count one eligible source, matching the bounded withdrawal planner."""
+    try:
+        anchor = _base_anchor(state)
+        if anchor:
+            return _sources(state, anchor, item).get(item, (0, None))[0]
+    except (ValueError, TypeError, AttributeError, OSError, KeyError, sqlite3.Error):
+        pass
+    return 0
+
+
+def feed_source(state, item, amount):
+    """Retrieve at most one recipe's worth from one managed home chest."""
+    if item not in FEED or type(amount) is not int or not 1 <= amount <= 9:
+        return None
+    try:
+        anchor = _base_anchor(state)
+        if anchor:
+            count, pos = _sources(state, anchor, item).get(item, (0, None))
+            if count >= amount:
+                return pos
+    except (ValueError, TypeError, AttributeError, OSError, KeyError, sqlite3.Error):
+        return None
+    return None
+
+
+def restock_feed(client, state, pack, item, amount):
+    """Never repeat an uncertain transfer or handle a customized input."""
+    pos = feed_source(state, item, amount)
+    require(pos is not None, "no_managed_feed")
+    require(any(not s["count"] for s in pack), "no_feed_space")
+    require(all(s.get("plain_for_feed") is True for s in pack if s["id"] == item), "custom_feed")
+    expected = _counts(pack)
+    expected[item] += amount
+    jobs.safe(client, _base_anchor(state))
+    require(feed_source(state, item, amount) == pos, "changed_feed_source")
+    require(withdraw_bounded_items(client, pos, [item], target_total=expected[item],
+                                   open_attempts=1, allow_recovery_access=False, require_plain_feed=True) == amount,
+            "feed_withdrawal_unverified")
+    require(_counts(bench.available_pack(client)) == expected, "feed_inventory_delta")
+
+
+def _plan(pack, needed, stock, *, shortages=None):
     """Simulate the entire bill, reserving finished components before their ingredients."""
     pulls, crafts = Counter(), []
     available = pack.copy()
@@ -86,6 +143,12 @@ def _plan(pack, needed, stock):
             pulls[item] += take
             available[item] += take
         while available[item] < amount:
+            if item not in recipes and shortages is not None:
+                # Finish the dry run to expose every shortfall. Never execute
+                # a plan with simulated inputs, even if some crafts fit.
+                shortages[item] += amount - available[item]
+                available[item] = amount
+                break
             require(item in recipes, "missing_" + item.removeprefix(MC))
             grid, output = recipes[item]
             placements = [(keys[k], i) for i, k in enumerate(grid, 1) if k != " "]
@@ -100,6 +163,8 @@ def _plan(pack, needed, stock):
         use(item, n)
     if any(ingredient == IRON for _, cells, _ in crafts for ingredient, _ in cells):
         use(IRON, LOW_STOCK)
+    if shortages:
+        raise ValueError("missing_" + next(iter(shortages)).removeprefix(MC))
     require(len(pulls) <= MAX_PULLS, "withdrawal_limit")
     return pulls, crafts
 
@@ -109,8 +174,7 @@ def _craft(client, anchor, table, expected, item, placements, output):
         require(acquired, "controls_busy")
         jobs.safe(client, anchor)
         require(_counts(bench.available_pack(client)) == expected, "changed_pack")
-        require(jobs._stand_block(client, *table) == bench.TABLE and open_container(
-            client, table, attempts=1, allow_reposition=False), "table_unavailable")
+        require(jobs._stand_block(client, *table) == bench.TABLE, "table_unavailable")
 
         def screen():
             data = _data(client.transport.dispatch("get_screen", {}))
@@ -118,7 +182,12 @@ def _craft(client, anchor, table, expected, item, placements, output):
                     and type(data["sync_id"]) is int and data["sync_id"] > 0, "wrong_menu")
             return data
 
-        sync = screen()["sync_id"]
+        try:
+            require(open_container(client, table, attempts=1, allow_reposition=False), "table_unavailable")
+            sync = screen()["sync_id"]
+        except Exception:
+            container_reads.remember_access(client, table, False)
+            raise
 
         def verify():
             current = screen()
@@ -129,7 +198,12 @@ def _craft(client, anchor, table, expected, item, placements, output):
                     and _counts(slots[10:]) == expected, "unexpected_crafting_inventory")
 
         try:
-            verify()
+            try:
+                verify()
+            except Exception:
+                container_reads.remember_access(client, table, False)
+                raise
+            container_reads.remember_access(client, table, True)
             jobs.safe(client, anchor)
             costs = Counter(k for k, _ in placements)
             require(costs <= expected and (not costs[IRON] or expected[IRON] >= LOW_STOCK + costs[IRON]),
@@ -146,7 +220,11 @@ def _craft(client, anchor, table, expected, item, placements, output):
 
 def supply(client, state, needed) -> bool:
     """Prepare one machine. Never gather, retry a craft, or spend the iron reserve."""
+    shortages = Counter()
+    consumer = "unknown"
     try:
+        consumer = "composter" if MC + "composter" in needed else (
+            "cane_machine" if MC + "sugar_cane" in needed else "crafter_machine")
         require(all(type(n) is int and 0 < n <= LIMITS.get(k, 0) for k, n in needed.items()),
                 "unsupported_requirements")
         pack = bench.available_pack(client)
@@ -161,7 +239,7 @@ def supply(client, state, needed) -> bool:
             pulls, crafts = _plan(expected, needed, stock)
         except ValueError:
             stock = _sources(state, anchor)
-            pulls, crafts = _plan(expected, needed, stock)
+            pulls, crafts = _plan(expected, needed, stock, shortages=shortages)
         # Do not rely on an ingredient stack being exhausted to fit its output.
         outputs = {item for item, _, _ in crafts}
         require(sum(not s["count"] for s in pack) >= len(pulls) + len(outputs), "insufficient_space")
@@ -189,5 +267,6 @@ def supply(client, state, needed) -> bool:
         raise
     except Exception as exc:
         reason = str(exc) if type(exc) is ValueError else type(exc).__name__
-        emit_diagnostic("machine_materials", outcome="blocked", reason=reason[:100])
+        emit_diagnostic("machine_materials", outcome="blocked", reason=reason[:100], consumer=consumer,
+                        shortages=dict(shortages), suppliers={k: supplier(k) for k in shortages})
         return False
