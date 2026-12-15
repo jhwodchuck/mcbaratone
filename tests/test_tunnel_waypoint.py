@@ -114,8 +114,10 @@ def test_airborne_recenter_is_not_an_arrival(world, monkeypatch):
 
 
 @pytest.mark.parametrize("failure", [None, "no_floor", "blocked_head", "no_motion", "ore_floor", "lava_floor"])
-def test_turn_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure):
-    _open_spine(world, STAIRS)
+@pytest.mark.parametrize("terminal", [False, True])
+def test_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure, terminal):
+    route = STAIRS[:3] if terminal else STAIRS
+    _open_spine(world, route)
     for y in range(67, 70):
         world.blocks.pop((-3, y, 0), None)
     if failure == "ore_floor":  # rolled on level, standing on ore (A1 2026-12-15)
@@ -127,7 +129,7 @@ def test_turn_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure)
         world.blocks.pop((-3, 66, 0))
     if failure == "blocked_head":
         world.blocks[-3, 69, 0] = "minecraft:stone"
-    miner = make_miner(world, spine=STAIRS)
+    miner = make_miner(world, spine=route)
     goals, visits, events = [], [], []
     monkeypatch.setattr(miner, "_record_passage", lambda live, _: visits.append(live["cell"]))
     monkeypatch.setattr(tunnel_waypoint.observability, "emit_diagnostic",
@@ -138,7 +140,7 @@ def test_turn_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure)
         goals.append(target)
         if target == STAIRS[2] and (len(goals) == 2 or failure == "no_motion"):
             world.pos = (-3, 68, 0)
-            world.state_extra = dict(lip(), position=dict(x=-2.17, y=68, z=0.5))
+            world.state_extra = dict(lip(), position=dict(x=-2.27, y=68, z=0.5))
             return True
         x, y, z = target
         world.state_extra = dict(lip(), position=dict(x=x + 0.5, y=y, z=z + 0.5))
@@ -147,12 +149,13 @@ def test_turn_overrun_only_recenters_on_saved_tread(world, monkeypatch, failure)
     monkeypatch.setattr(navigation, "goto", walk)
     if failure:
         with pytest.raises(tunnel_miner.MineAbort):
-            miner.descend(STAIRS)
+            miner.descend(route)
         assert goals == STAIRS[1:3] + ([STAIRS[2]] if failure == "no_motion" else [])
         assert visits == [STAIRS[1]]
     else:
-        miner.descend(STAIRS)
-        assert goals == [STAIRS[1], STAIRS[2], STAIRS[2], STAIRS[3]]
-        assert visits == STAIRS[1:]
-        assert events[-1]["reason"] == "recenter_turn" and events[-1]["outcome"] == "verified"
+        miner.descend(route)
+        assert goals == [STAIRS[1], STAIRS[2], *route[2:]]
+        assert visits == route[1:]
+        assert events[-1]["reason"] == ("recenter_end" if terminal else "recenter_turn")
+        assert events[-1]["outcome"] == "verified"
     assert not world.dug and world.allow_break == "true"

@@ -55,6 +55,11 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
         # Momentum follows the incoming stair even when the route turns.
         # Prove a safe one-block drop there, but never walk into it.
         turned = None if retry or origin is None else turn_landing(origin, target, beyond)
+        if (beyond is None and not retry and _valid_step(origin, target)
+                and origin[1] == target[1] + 1):
+            # At the last stair, probe the forward cell for support only.
+            # It is never a navigation goal or a recorded waypoint.
+            turned = (2 * target[0] - origin[0], target[1] - 1, 2 * target[2] - origin[2])
         if turned is not None:
             landing = turned
         if not _on_lip(arrival, target, landing):
@@ -83,7 +88,7 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
         raise MineAbort("return route time limit" if returning else "time")
     action = "continue_down" if retry else "recenter"
     if landing != beyond:
-        action = "recenter_turn"
+        action = "recenter_end" if beyond is None else "recenter_turn"
     _report(live, target, beyond, returning, "stair_lip", action)
     result = None
     try:
