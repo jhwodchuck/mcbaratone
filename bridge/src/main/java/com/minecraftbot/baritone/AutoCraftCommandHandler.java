@@ -141,24 +141,39 @@ public class AutoCraftCommandHandler extends AsyncCommandHandler {
         }
 
         var cost = directCost(recipe, needed, inventory);
-        if (cost == null) {
-            data.addProperty("optimized", false);
-            data.addProperty("error", "Could not create crafting plan from available ingredients");
-            return CommandResult.success(data);
-        }
-
         JsonArray steps = new JsonArray();
-        if (cost.output() > 0) {
+        int totalCost = 0;
+        if (cost == null) {
+            // Use the same dependency plan as craft_advanced without issuing clicks.
+            var plan = new ArrayList<AdvancedCraftCommandHandler.Step>();
+            try {
+                AdvancedCraftCommandHandler.plan(target, needed, new HashMap<>(inventory),
+                        plan, new java.util.HashSet<>());
+            } catch (IllegalArgumentException | IllegalStateException e) {
+                data.addProperty("optimized", false);
+                data.addProperty("error", e.getMessage());
+                return CommandResult.success(data);
+            }
+            for (var operation : plan) {
+                JsonObject step = new JsonObject();
+                step.addProperty("item", operation.item());
+                step.addProperty("quantity", operation.quantity());
+                step.addProperty("cost", operation.cost());
+                totalCost += operation.cost();
+                steps.add(step);
+            }
+        } else if (cost.output() > 0) {
             JsonObject step = new JsonObject();
             step.addProperty("item", target);
             step.addProperty("quantity", cost.output());
-            step.addProperty("cost", cost.ingredients());
+            totalCost = cost.ingredients();
+            step.addProperty("cost", totalCost);
             steps.add(step);
         }
         data.addProperty("optimized", true);
         data.addProperty("target_item", target);
         data.addProperty("target_quantity", quantity);
-        data.addProperty("total_cost", cost.ingredients());
+        data.addProperty("total_cost", totalCost);
         data.addProperty("steps", steps.size());
         data.add("crafting_steps", steps);
         return CommandResult.success(data);

@@ -577,7 +577,7 @@ def test_manual_plank_craft_reserves_output_slot_before_atomic_recipe(monkeypatc
     calls = []
 
     class Transport:
-        def dispatch(self, route, payload):
+        def dispatch(self, route, payload, **kwargs):
             calls.append((route, payload))
             if route == "get_screen":
                 return {"type": "PlayerScreenHandler", "slots": slots}
@@ -593,7 +593,7 @@ def test_manual_plank_craft_reserves_output_slot_before_atomic_recipe(monkeypatc
                     "id": "minecraft:dark_oak_planks",
                     "count": 4,
                 }
-                return {"crafted": True}
+                return {"crafted": True, "crafts_completed": 1}
             return {}
 
     class Context:

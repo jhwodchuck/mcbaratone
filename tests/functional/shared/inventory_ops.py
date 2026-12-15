@@ -2382,36 +2382,28 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
     Tries the bridge-native ``place_recipe`` command first. Falls back
     to manual grid clicks if unavailable or fails.
     """
-    log_id = plank_id.replace("_planks", "_log")
-    if not log_id.startswith("minecraft:"):
-        log_id = "minecraft:" + log_id
+    from baritone_client.common.crafting_engine import RECIPES
+    from baritone_client.common.recipe_bridge import try_place_recipe
+
+    recipe = RECIPES.get(plank_id)
+    if not recipe or not plank_id.endswith("_planks"):
+        return False
+    inputs = [cell for cell in recipe["grid"] if cell]
+    if len(inputs) != 1:
+        return False
+    materials = inputs[0].split("|")
+    output = recipe["output"]
     before = ctx.count_item(plank_id)
     target = before + max(1, int(output_count))
-    crafts_needed = (max(1, int(output_count)) + 3) // 4
-
-    # ``place_recipe`` can report ``crafted=true`` after consuming a log even
-    # when a full inventory has nowhere to put the planks. Reserve a verified
-    # destination before either the atomic bridge route or the click fallback
-    # so a successful response also means the output can be retained.
+    crafts_needed = (target - before + output - 1) // output
     if not ensure_crafting_output_space(ctx):
         return False
 
-    # --- Bridge-native fast path ---
-    try:
-        payload = {
-            "placements": [
-                {"selector": log_id, "grid_slot": 1}
-            ],
-            "expected_output": plank_id,
-            "expected_count": 4,
-            "crafts": crafts_needed,
-        }
-        resp = ctx.client.transport.dispatch("place_recipe", payload)
-        data = resp.get("data", resp) if isinstance(resp, dict) else {}
-        if data.get("crafted"):
-            return ctx.count_item(plank_id) >= target
-    except Exception:
-        pass
+    # Use an exact single-material batch when possible. Mixed log variants
+    # can still share the click fallback below.
+    log_id = next((item for item in materials if ctx.count_item(item) >= crafts_needed), None)
+    if log_id and try_place_recipe(ctx.client, plank_id, [(log_id, 1)], crafts_needed, output):
+        return ctx.count_item(plank_id) >= target
 
     # --- Python fallback per-click sequence ---
     for _ in range(crafts_needed):
@@ -2443,11 +2435,11 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
         slots = data.get("slots", [])
         log_slot = None
         for slot in slots:
-            if slot.get("slot", -1) >= 9 and slot.get("id") == log_id and slot.get("count", 0) > 0:
+            if slot.get("slot", -1) >= 9 and slot.get("id") in materials and slot.get("count", 0) > 0:
                 log_slot = slot.get("slot")
                 break
         if log_slot is None:
-            ctx.log_event(f"Manual plank craft: no logs found for {log_id}")
+            ctx.log_event(f"Manual plank craft: no input for {plank_id}")
             return False
 
         # Click log slot to pick up, click grid slot 1 (right click to place 1), put log back to source
@@ -2464,7 +2456,7 @@ def craft_planks_manual(ctx, plank_id: str, output_count: int = 4) -> bool:
             screen = ctx.client.transport.dispatch("get_screen", {})
             data = screen.get("data", screen)
             output = next((s for s in data.get("slots", []) if s.get("slot") == 0), None)
-            if output and output.get("id") == plank_id and output.get("count", 0) >= 4:
+            if output and output.get("id") == plank_id and output.get("count", 0) == recipe["output"]:
                 output_ready = True
                 break
             time.sleep(0.05)

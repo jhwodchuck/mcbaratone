@@ -14,6 +14,7 @@ import time
 
 from ..common import directional_placement as placement
 from ..common.chest_pairs import _data, _valid_slot
+from ..common.crafting_engine import RECIPES as CATALOG
 from ..common.combat import scan_for_threats
 from ..common.combat_action import exclusive_combat_action
 from ..common.food_supply import _base_anchor, _plots
@@ -31,9 +32,21 @@ from .spent_gear import reserved_home_cells
 
 KEY = "crafter_machine"
 RUNTIME = KEY + "_runtime"
-RECIPES = {"gold_ingot": ("minecraft:gold_nugget", 0),
-           "iron_ingot": ("minecraft:iron_nugget", 0),
-           "hay_block": ("minecraft:wheat", 64)}
+
+
+def _feed_item(product):
+    """This machine accepts a single plain item filling all nine cells."""
+    primary = CATALOG["minecraft:" + product]
+    for recipe in (primary, *primary.get("variants", ())):
+        grid = recipe["grid"]
+        if (recipe["output"] == 1 and len(grid) == 9 and len(set(grid)) == 1
+                and grid[0] and "|" not in grid[0]):
+            return grid[0]
+    raise ValueError(f"No compatible feed recipe for {product}")
+
+
+RECIPES = {name: (_feed_item(name), reserve) for name, reserve in
+           (("gold_ingot", 0), ("iron_ingot", 0), ("hay_block", 64))}
 CRAFTER, BARREL = "minecraft:crafter", "minecraft:barrel"
 HOPPER, BUTTON = "minecraft:hopper", "minecraft:stone_button"
 # Block offset, approach offset (x,z), facing and resting properties.

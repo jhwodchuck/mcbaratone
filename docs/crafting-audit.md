@@ -97,3 +97,24 @@ Compare output IDs, yields, ingredient alternatives and grid positions across
 catalogs. Test with public-safe fixtures offline, including wrong wood family,
 missing preview, partial completion and timeout. Live verification requires
 separate authorization for the exact world and driver.
+
+## Integration notes
+
+PR #182 moved composter provisioning to the bounded machine planner after
+the initial audit. This change keeps that route. The planner resolves grid
+cells from the catalog, reserves finished components, simulates withdrawals
+and intermediate batches, and checks inventory after each operation.
+The dedicated redstone crafter still accepts only its three approved feed
+products. The catalog supplies their nine-cell recipes.
+
+The Java commands `craft`, `auto_craft` and `craft_advanced` share the
+placement and collection executor. The first two request additional output.
+Advanced crafting can plan intermediate steps. The optimizer uses an absolute
+target, checks direct recipes first, then tries the bounded dependency planner.
+The legacy queue records requests and does not launch them. Python uses
+`place_recipe` for resolved table grids with a click fallback for safe failures.
+A partial batch or uncertain collection must stop the operation before retry.
+
+The resource manager estimates requirements for a limited progression set
+and unlocked displays. It does not reserve inventory across independent
+goals. A successful estimate is insufficient evidence of a completed craft.

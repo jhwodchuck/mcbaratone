@@ -22,7 +22,7 @@ public class AdvancedCraftCommandHandler extends AsyncCommandHandler {
     private static final long WORKBENCH_OPEN_POLL_MS = 50L;
     private static final int MAX_STEPS = 64;
 
-    record Step(String item, int quantity, boolean requiresTable) {}
+    record Step(String item, int quantity, boolean requiresTable, int cost) {}
 
     @Override public boolean requiresPlayer() { return true; }
     @Override public String getCommandName() { return "craft_advanced"; }
@@ -125,7 +125,8 @@ public class AdvancedCraftCommandHandler extends AsyncCommandHandler {
                     }
                     for (int remaining = quantity; remaining > 0;) {
                         int amount = Math.min(remaining, perRequest);
-                        pending.add(new Step(item, amount, variant.requiresTable()));
+                        int cells = (int) variant.grid().stream().filter(cell -> !cell.isEmpty()).count();
+                        pending.add(new Step(item, amount, variant.requiresTable(), cells * variant.craftsFor(amount)));
                         remaining -= amount;
                     }
                     inventory.clear();

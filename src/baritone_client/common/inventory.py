@@ -457,9 +457,7 @@ _PLANK_WOODS = [
 
 
 def _craft_family_count(client, item_id: str) -> int:
-    """Plank requests count all wood types: the bridge crafts from whatever
-    logs are in inventory (asking for oak_planks with birch logs yields
-    birch_planks)."""
+    """Aggregate interchangeable planks only for generic supply preparation."""
     if item_id.split(":")[-1].endswith("_planks"):
         counts = get_inventory(client)
         return sum(count for item, count in counts.items() if item.endswith("_planks"))
@@ -535,20 +533,10 @@ def _ensure_planks_for_sticks(client, required_sticks: int) -> bool:
     not need.
     """
     required_sticks = max(0, required_sticks)
-    batches = (required_sticks + 3) // 4  # 4 sticks per craft batch
-    required_planks = batches * 2
+    recipe = RECIPES["minecraft:stick"]
+    batches = (required_sticks + recipe["output"] - 1) // recipe["output"]
+    required_planks = batches * sum(bool(cell) for cell in recipe["grid"])
     return _ensure_raw_planks(client, required_planks)
-
-
-# Planks consumed directly as a wooden tool's head material (mirrors the
-# manual-grid recipe table in tests/functional/shared/inventory_ops.py).
-_WOODEN_TOOL_MAT_PLANKS = {
-    "pickaxe": 3,
-    "axe": 3,
-    "shovel": 1,
-    "sword": 2,
-    "hoe": 2,
-}
 
 
 def _ensure_wooden_tool_ingredients(client, item_id: str, count: int) -> bool:
@@ -569,25 +557,27 @@ def _ensure_wooden_tool_ingredients(client, item_id: str, count: int) -> bool:
     parsed = harness_ops.parse_tool_id(item_id)
     if not parsed:
         return True
-    material, tool_type = parsed
-    if material != "_planks":
+    material, _ = parsed
+    if material != "_planks" or item_id not in RECIPES:
         return True
 
     count = max(1, count)
-    mat_planks = _WOODEN_TOOL_MAT_PLANKS.get(tool_type, 3) * count
-    sticks_per_tool = 1 if tool_type == "sword" else 2
+    grid = RECIPES[item_id]["grid"]
+    mat_planks = sum(bool(cell) and cell.endswith("_planks") for cell in grid) * count
+    sticks_per_tool = grid.count("minecraft:stick")
     required_sticks = sticks_per_tool * count
     current_sticks = count_item(client, "minecraft:stick")
     missing_sticks = max(0, required_sticks - current_sticks)
-    stick_batches = (missing_sticks + 3) // 4
-    stick_planks = stick_batches * 2
+    recipe = RECIPES["minecraft:stick"]
+    stick_batches = (missing_sticks + recipe["output"] - 1) // recipe["output"]
+    stick_planks = stick_batches * sum(bool(cell) for cell in recipe["grid"])
     return _ensure_raw_planks(client, mat_planks + stick_planks)
 
 
 def _wait_craft_result(client, item_id: str, target: int, timeout: float = 6.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if _craft_family_count(client, item_id) >= target:
+        if count_item(client, item_id) >= target:
             return True
         time.sleep(0.5)
     return False
@@ -607,8 +597,10 @@ def ensure_tool_sticks(client, item_id: str, count: int = 1) -> bool:
     if not parsed:
         return True
 
-    _material, tool_type = parsed
-    sticks_per_tool = 1 if tool_type == "sword" else 2
+    recipe = RECIPES.get(item_id if ":" in item_id else f"minecraft:{item_id}")
+    if not recipe:
+        return True
+    sticks_per_tool = recipe["grid"].count("minecraft:stick")
     required = sticks_per_tool * max(1, count)
     current = count_item(client, "minecraft:stick")
     if current >= required:
@@ -621,7 +613,7 @@ def ensure_tool_sticks(client, item_id: str, count: int = 1) -> bool:
         print(f"  [Craft Debug] failed to prepare planks for {item_id}")
         return False
     print(f"  [Craft Debug] preparing sticks for {item_id} ({current}/{required})...")
-    if not craft(client, "minecraft:stick", max(4, missing)):
+    if not craft(client, "minecraft:stick", max(RECIPES["minecraft:stick"]["output"], missing)):
         return False
     return count_item(client, "minecraft:stick") >= required
 
@@ -712,7 +704,7 @@ def _specialized_table_driver(client, item_id: str):
 def _craft_via_bridge(client, item_id: str, count: int, target: int) -> bool:
     """Try the bridge commands used by older transports and player-grid recipes."""
     for route, size_key, timeout in (("craft", "count", 6.0), ("auto_craft", "quantity", 8.0)):
-        remaining = min(count, target - _craft_family_count(client, item_id))
+        remaining = min(count, target - count_item(client, item_id))
         if remaining <= 0:
             return True
         try:
@@ -758,7 +750,7 @@ def craft(client, item_id: str, count: int = 1) -> bool:
         print(f"  [Craft Debug] could not prepare stick dependency for {item_id}")
         return False
 
-    before = _craft_family_count(client, item_id)
+    before = count_item(client, item_id)
     target = before + count
     has_harness = harness_ops.available()
     is_table = item_id == "minecraft:crafting_table"
@@ -795,7 +787,7 @@ def craft(client, item_id: str, count: int = 1) -> bool:
             return _craft_known_grid(client, item_id, target)
 
         if manual:
-            while (current := _craft_family_count(client, item_id)) < target:
+            while (current := count_item(client, item_id)) < target:
                 # Specialized drivers take one recipe's output at a time.
                 if not _open_manual_crafting_table(client) or not manual():
                     return False
@@ -806,7 +798,7 @@ def craft(client, item_id: str, count: int = 1) -> bool:
         print(f"  [Craft Debug] crafting failed for {item_id}: {exc}")
         return False
 
-    print(f"  [Craft Debug] all methods failed for {item_id} (have {_craft_family_count(client, item_id)}, wanted {target})")
+    print(f"  [Craft Debug] all methods failed for {item_id} (have {count_item(client, item_id)}, wanted {target})")
     return False
 
 

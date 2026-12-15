@@ -2455,3 +2455,32 @@ def test_unverified_collection_never_replays_even_with_zero_confirmed(monkeypatc
     assert [route for route, _ in transport.calls] == ["craft"]
     with pytest.raises(RuntimeError, match="refusing duplicate"):
         try_place_recipe(client, "minecraft:stick", [("minecraft:oak_planks", 1)])
+
+
+def test_specific_plank_request_does_not_accept_other_wood(monkeypatch):
+    transport = FoodAndIronTransport()
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+
+    def wrong_wood(*args):
+        transport.items["minecraft:oak_planks"] = 4
+        return True
+
+    monkeypatch.setattr(harness_ops, "craft_planks_manual", wrong_wood)
+    monkeypatch.setattr(inventory, "_wait_craft_result",
+                        lambda client, item, target: inventory.count_item(client, item) >= target)
+    assert not inventory.craft(DummyClient(transport), "minecraft:birch_planks", 4)
+
+
+def test_player_grid_uses_bamboo_block_yield_and_stops_on_unknown_collection(monkeypatch):
+    from tests.functional.shared import inventory_ops
+
+    transport = DummyTransport({"place_recipe": {"retry_safe": False, "error": "unverified"}})
+    ctx = SimpleNamespace(client=DummyClient(transport),
+                          count_item=lambda item: 2 if item == "minecraft:bamboo_block" else 0)
+    monkeypatch.setattr(inventory_ops, "ensure_crafting_output_space", lambda _: True)
+    with pytest.raises(RuntimeError, match="refusing duplicate"):
+        inventory_ops.craft_planks_manual(ctx, "minecraft:bamboo_planks", 3)
+    assert transport.calls == [("place_recipe", {
+        "expected_output": "minecraft:bamboo_planks", "expected_count": 2, "crafts": 2,
+        "placements": [{"selector": "minecraft:bamboo_block", "grid_slot": 1}],
+    })]
