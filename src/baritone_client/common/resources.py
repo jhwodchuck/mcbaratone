@@ -2343,7 +2343,7 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:bucket": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:bucket", qty),
     "minecraft:water_bucket": lambda client, qty: gather_water(client, count=qty),
     # Craft-from-carried-ingredients handlers for the progression recipes the
-    # manual grid can drive (see _MANUAL_GRID_RECIPES). Without an entry,
+    # recipe engine can drive. Without an entry,
     # ensure_supplies logs "No handler ... skipping" and burns its whole
     # timeout: end_game's ensure_supplies({"minecraft:ender_eye": 12}) would
     # have dead-ended exactly that way. Ingredient ACQUISITION (rods, pearls,
@@ -2359,16 +2359,26 @@ DEFAULT_REQUIREMENT_STRATEGIES: Dict[str, Callable[[Any, int], bool]] = {
     "minecraft:ladder": lambda client, qty: _craft_shortfall_with_table(client, "minecraft:ladder", qty),
 }
 
-# A manual-grid recipe is, by definition, a supported ensure_supplies target.
-# Keep hand-tuned acquisition strategies above, then fill the mechanical craft
-# route for every remaining recipe. This prevents newly added progression
-# recipes from silently entering the "No handler ... skipping" timeout loop.
-for _manual_item_id in inventory._MANUAL_GRID_RECIPES:
-    DEFAULT_REQUIREMENT_STRATEGIES.setdefault(
-        _manual_item_id,
-        lambda client, qty, item_id=_manual_item_id: _craft_shortfall_with_table(
-            client, item_id, qty
-        ),
+# Progression recipes that use carried ingredients and have no special
+# preparation or acquisition strategy.
+_PROGRESSION_CRAFT_ITEMS = (
+    "minecraft:bread",
+    "minecraft:diamond_axe",
+    "minecraft:diamond_shovel",
+    "minecraft:iron_hoe",
+    "minecraft:stone_hoe",
+    "minecraft:torch",
+    "minecraft:white_bed",
+    "minecraft:wooden_hoe",
+    *(
+        f"minecraft:{wood}_{item}"
+        for wood in ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo")
+        for item in ("door", "fence", "fence_gate")
+    ),
+)
+for _item_id in _PROGRESSION_CRAFT_ITEMS:
+    DEFAULT_REQUIREMENT_STRATEGIES[_item_id] = (
+        lambda client, qty, item_id=_item_id: _craft_shortfall_with_table(client, item_id, qty)
     )
 
 

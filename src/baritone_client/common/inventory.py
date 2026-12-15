@@ -1,9 +1,12 @@
 """Inventory management - Item counting, crafting, and organization."""
 
+from collections import Counter
 from typing import Dict, Optional, List, Tuple
 import logging
 import time
-from .copper import COPPER, COPPER_RECIPES, RAW_COPPER
+from .copper import COPPER, RAW_COPPER
+from .crafting_engine import RECIPES, manual_spec
+from ..core.exceptions import BridgeResponseTimeout
 from .armor_swap import swap_armor_in
 from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
@@ -458,7 +461,8 @@ def _craft_family_count(client, item_id: str) -> int:
     logs are in inventory (asking for oak_planks with birch logs yields
     birch_planks)."""
     if item_id.split(":")[-1].endswith("_planks"):
-        return sum(count_item(client, f"minecraft:{w}_planks") for w in _PLANK_WOODS)
+        counts = get_inventory(client)
+        return sum(count for item, count in counts.items() if item.endswith("_planks"))
     return count_item(client, item_id)
 
 
@@ -580,327 +584,6 @@ def _ensure_wooden_tool_ingredients(client, item_id: str, count: int) -> bool:
     return _ensure_raw_planks(client, mat_planks + stick_planks)
 
 
-_RECIPE_WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "bamboo")
-
-
-def _wood_recipe(wood: str, plank_slots, stick_slots, output: int) -> Dict:
-    """One wood's shaped recipe: literal planks (never another wood) and sticks."""
-    return {"placements": [*((f"minecraft:{wood}_planks", slot) for slot in plank_slots),
-                           *(("minecraft:stick", slot) for slot in stick_slots)], "output": output}
-
-
-# Progression recipes the bridge cannot craft: native `craft` depends on
-# recipe listing (broken on the live 1.21.x client) and `auto_craft` only
-# knows a hardcoded slice (planks, sticks, stone/wood tools, iron
-# pickaxe/sword, torch, chest, furnace, crafting table). Everything else on
-# the road to the Dragon must be drivable through the verified manual grid
-# (slots are 1-9 row-major; "#planks" matches any plank family). The bucket
-# entry replaced the first live dead-end ("Prepare deep-mining tools +
-# bucket"); the rest are the recipes the progression plan is known to need
-# ahead of time: shield (iron defense), enchanting line (paper, book,
-# bookshelf, enchanting table), nether line (flint and steel, blaze powder,
-# eye of ender), and dragon-fight ranged gear (bow, arrow) plus ladders.
-_MANUAL_GRID_RECIPES: Dict[str, Dict] = {
-    **{item: {"placements": slots} for item, slots in COPPER_RECIPES.items()},
-    # Two planks stacked vertically -> four sticks. Sticks are otherwise
-    # auto_craft-only, so a dirty/left-open crafting-table grid (e.g. right
-    # after a manual bucket craft) made "all methods failed for minecraft:stick"
-    # dead-end FOOD_AND_IRON's iron-pickaxe preparation. The manual driver
-    # clears the grid before placing, so this fallback recovers cleanly.
-    "minecraft:stick": {
-        "placements": [
-            ("#planks", 1),
-            ("#planks", 4),
-        ],
-        "output": 4,
-    },
-    # Fuel above a stick -> four torches. There was no manual fallback for
-    # torches at all, so when the bridge's craft reported "Missing
-    # ingredients" (it wants literal coal) and auto_craft reported "Recipe
-    # not found", every method failed. Live 2026-07-31: Bot16 sat on 6
-    # charcoal and 4 sticks failing torch_supply 50 times, the last step
-    # standing between the fleet and its first BOOT_SEQUENCE completion.
-    "minecraft:torch": {
-        "placements": [
-            ("#coals", 1),
-            ("minecraft:stick", 4),
-        ],
-        "output": 4,
-    },
-    # BOOT_SEQUENCE / BASE_CONSTRUCTION infrastructure. Planks and the
-    # crafting table intentionally stay on their dedicated 2x2 bootstrap
-    # drivers: requiring an open table to craft the table would deadlock a
-    # fresh or post-death inventory.
-    "minecraft:furnace": {
-        "placements": [
-            ("minecraft:cobblestone", 1),
-            ("minecraft:cobblestone", 2),
-            ("minecraft:cobblestone", 3),
-            ("minecraft:cobblestone", 4),
-            ("minecraft:cobblestone", 6),
-            ("minecraft:cobblestone", 7),
-            ("minecraft:cobblestone", 8),
-            ("minecraft:cobblestone", 9),
-        ],
-    },
-    "minecraft:chest": {
-        "placements": [
-            ("#planks", 1),
-            ("#planks", 2),
-            ("#planks", 3),
-            ("#planks", 4),
-            ("#planks", 6),
-            ("#planks", 7),
-            ("#planks", 8),
-            ("#planks", 9),
-        ],
-    },
-    "minecraft:white_bed": {
-        "placements": [
-            ("minecraft:white_wool", 1),
-            ("minecraft:white_wool", 2),
-            ("minecraft:white_wool", 3),
-            ("#planks", 4),
-            ("#planks", 5),
-            ("#planks", 6),
-        ],
-    },
-    # Villager breeding requires six bread. The live client cannot list this
-    # recipe, and its three-wide shape does not fit the player 2x2 grid.
-    "minecraft:bread": {
-        "placements": [
-            ("minecraft:wheat", 4),
-            ("minecraft:wheat", 5),
-            ("minecraft:wheat", 6),
-        ],
-    },
-    # The starter-house repair path derives the door id from the carried
-    # plank family. Keep these selectors literal so mixed planks cannot craft
-    # a different door from the expected output. Fences and gates (the animal
-    # pen) are not in the bridge's slice either: live A1 2026-12-13 failed
-    # "Recipe not found" for oak_fence with 45 oak planks and 27 sticks carried.
-    **{f"minecraft:{wood}_door": _wood_recipe(wood, (1, 2, 4, 5, 7, 8), (), 3) for wood in _RECIPE_WOODS},
-    **{f"minecraft:{wood}_fence": _wood_recipe(wood, (4, 6, 7, 9), (5, 8), 3) for wood in _RECIPE_WOODS},
-    **{f"minecraft:{wood}_fence_gate": _wood_recipe(wood, (5, 8), (4, 6, 7, 9), 1) for wood in _RECIPE_WOODS},
-    # BOOT_SEQUENCE tools and farm equipment.
-    "minecraft:wooden_hoe": {
-        "placements": [
-            ("#planks", 1),
-            ("#planks", 2),
-            ("minecraft:stick", 5),
-            ("minecraft:stick", 8),
-        ],
-    },
-    **{
-        f"minecraft:stone_{tool}": {
-            "placements": [
-                *(("minecraft:cobblestone", slot) for slot in head_slots),
-                *(("minecraft:stick", slot) for slot in stick_slots),
-            ],
-        }
-        for tool, head_slots, stick_slots in (
-            ("pickaxe", (1, 2, 3), (5, 8)),
-            ("axe", (1, 2, 4), (5, 8)),
-            ("shovel", (2,), (5, 8)),
-            ("sword", (2, 5), (8,)),
-        )
-    },
-    # FOOD_AND_IRON completion and deep-mining preparation can demand the
-    # complete iron loadout, not only the pickaxe and sword in the verifier.
-    **{
-        f"minecraft:iron_{tool}": {
-            "placements": [
-                *(("minecraft:iron_ingot", slot) for slot in head_slots),
-                *(("minecraft:stick", slot) for slot in stick_slots),
-            ],
-        }
-        for tool, head_slots, stick_slots in (
-            ("pickaxe", (1, 2, 3), (5, 8)),
-            ("axe", (1, 2, 4), (5, 8)),
-            ("shovel", (2,), (5, 8)),
-            ("sword", (2, 5), (8,)),
-        )
-    },
-    # Diamond tier. The harness carries craft_diamond_pickaxe_manual and
-    # craft_diamond_axe_manual, but neither had a grid recipe here, so a bot
-    # that mined diamonds could not turn them into tools. That is a hard stop
-    # rather than an inefficiency: obsidian for the nether portal can only be
-    # mined with a diamond pickaxe, so NETHER_AND_BLAZE is unreachable
-    # without this.
-    **{
-        f"minecraft:diamond_{tool}": {
-            "placements": [
-                *(("minecraft:diamond", slot) for slot in head_slots),
-                *(("minecraft:stick", slot) for slot in stick_slots),
-            ],
-        }
-        for tool, head_slots, stick_slots in (
-            ("pickaxe", (1, 2, 3), (5, 8)),
-            ("axe", (1, 2, 4), (5, 8)),
-            ("shovel", (2,), (5, 8)),
-            ("sword", (2, 5), (8,)),
-        )
-    },
-    # Wooden tier: the bootstrap loadout after a death that loses everything.
-    **{
-        f"minecraft:wooden_{tool}": {
-            "placements": [
-                *(("#planks", slot) for slot in head_slots),
-                *(("minecraft:stick", slot) for slot in stick_slots),
-            ],
-        }
-        for tool, head_slots, stick_slots in (
-            ("pickaxe", (1, 2, 3), (5, 8)),
-            ("axe", (1, 2, 4), (5, 8)),
-            ("shovel", (2,), (5, 8)),
-            ("sword", (2, 5), (8,)),
-        )
-    },
-    # Hoe variants beyond the wooden one already present; the micro-farm and
-    # the FOOD_AND_IRON farm both till with whatever hoe is carried.
-    "minecraft:stone_hoe": {
-        "placements": [
-            ("minecraft:cobblestone", 1),
-            ("minecraft:cobblestone", 2),
-            ("minecraft:stick", 5),
-            ("minecraft:stick", 8),
-        ],
-    },
-    "minecraft:iron_hoe": {
-        "placements": [
-            ("minecraft:iron_ingot", 1),
-            ("minecraft:iron_ingot", 2),
-            ("minecraft:stick", 5),
-            ("minecraft:stick", 8),
-        ],
-    },
-    **{
-        f"minecraft:iron_{piece}": {
-            "placements": [("minecraft:iron_ingot", slot) for slot in slots],
-        }
-        for piece, slots in (
-            ("helmet", (1, 2, 3, 4, 6)),
-            ("chestplate", (1, 3, 4, 5, 6, 7, 8, 9)),
-            ("leggings", (1, 2, 3, 4, 6, 7, 9)),
-            ("boots", (4, 6, 7, 9)),
-        )
-    },
-    # Avoid the legacy armor driver's unconditional click on an empty output.
-    "minecraft:golden_helmet": {"placements": [("minecraft:gold_ingot", s) for s in (1, 2, 3, 4, 6)]},
-    "minecraft:bucket": {
-        "placements": [
-            ("minecraft:iron_ingot", 1),
-            ("minecraft:iron_ingot", 3),
-            ("minecraft:iron_ingot", 5),
-        ],
-    },
-    "minecraft:shield": {
-        "placements": [
-            ("#planks", 1),
-            ("minecraft:iron_ingot", 2),
-            ("#planks", 3),
-            ("#planks", 4),
-            ("#planks", 5),
-            ("#planks", 6),
-            ("#planks", 8),
-        ],
-    },
-    "minecraft:flint_and_steel": {
-        "placements": [
-            ("minecraft:iron_ingot", 1),
-            ("minecraft:flint", 2),
-        ],
-    },
-    "minecraft:paper": {
-        "placements": [
-            ("minecraft:sugar_cane", 1),
-            ("minecraft:sugar_cane", 2),
-            ("minecraft:sugar_cane", 3),
-        ],
-        "output": 3,
-    },
-    "minecraft:book": {
-        "placements": [
-            ("minecraft:paper", 1),
-            ("minecraft:paper", 2),
-            ("minecraft:paper", 3),
-            ("minecraft:leather", 4),
-        ],
-    },
-    "minecraft:bookshelf": {
-        "placements": [
-            ("#planks", 1),
-            ("#planks", 2),
-            ("#planks", 3),
-            ("minecraft:book", 4),
-            ("minecraft:book", 5),
-            ("minecraft:book", 6),
-            ("#planks", 7),
-            ("#planks", 8),
-            ("#planks", 9),
-        ],
-    },
-    "minecraft:enchanting_table": {
-        "placements": [
-            ("minecraft:book", 2),
-            ("minecraft:diamond", 4),
-            ("minecraft:obsidian", 5),
-            ("minecraft:diamond", 6),
-            ("minecraft:obsidian", 7),
-            ("minecraft:obsidian", 8),
-            ("minecraft:obsidian", 9),
-        ],
-    },
-    "minecraft:blaze_powder": {
-        "placements": [("minecraft:blaze_rod", 1)],
-        "output": 2,
-    },
-    "minecraft:ender_eye": {
-        "placements": [
-            ("minecraft:blaze_powder", 1),
-            ("minecraft:ender_pearl", 2),
-        ],
-    },
-    "minecraft:shulker_box": {
-        "placements": [
-            ("minecraft:shulker_shell", 2),
-            ("minecraft:chest", 5),
-            ("minecraft:shulker_shell", 8),
-        ],
-    },
-    "minecraft:bow": {
-        "placements": [
-            ("minecraft:stick", 2),
-            ("minecraft:string", 3),
-            ("minecraft:stick", 4),
-            ("minecraft:string", 6),
-            ("minecraft:stick", 8),
-            ("minecraft:string", 9),
-        ],
-    },
-    "minecraft:arrow": {
-        "placements": [
-            ("minecraft:flint", 2),
-            ("minecraft:stick", 5),
-            ("minecraft:feather", 8),
-        ],
-        "output": 4,
-    },
-    "minecraft:ladder": {
-        "placements": [
-            ("minecraft:stick", 1),
-            ("minecraft:stick", 3),
-            ("minecraft:stick", 4),
-            ("minecraft:stick", 5),
-            ("minecraft:stick", 6),
-            ("minecraft:stick", 7),
-            ("minecraft:stick", 9),
-        ],
-        "output": 3,
-    },
-}
-
-
 def _wait_craft_result(client, item_id: str, target: int, timeout: float = 6.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -949,169 +632,177 @@ def _nearest_local_crafting_table(client, found_tables, *, maximum_distance: flo
     return nearest_local_crafting_table(client, found_tables, maximum_distance=maximum_distance)
 
 
-def craft(client, item_id: str, count: int = 1) -> bool:
-    """
-    Craft an item, verified by inventory delta (a status=ok reply does not
-    mean anything appeared - the 1.21.4 client has no recipe listing, so
-    crafting silently no-ops in several situations).
+def _open_manual_crafting_table(client) -> bool:
+    from . import harness_ops
+    from .crafting_workstation import open_local_table
 
-    Fallback chain: bridge "craft" -> "auto_craft" -> manual grid clicks via
-    the functional-harness library for recipes it knows (tools, beds, doors,
-    chests).
+    try:
+        screen = client.transport.dispatch("get_screen", {})
+    except Exception:
+        screen = None
+    if isinstance(screen, dict):
+        data = screen.get("data", screen)
+        if isinstance(data, dict) and data.get("type") in {
+            "CraftingMenu", "CraftingScreenHandler", "class_1714",
+        } and len(data.get("slots", ())) >= 46:
+            return True
 
-    Args:
-        item_id: Item to craft
-        count: Number to craft
+    if count_item(client, "minecraft:crafting_table") > 0:
+        return harness_ops.ensure_crafting_table_open(client)
 
-    Returns:
-        True if the items verifiably appeared in inventory
-    """
+    nearby = client.transport.dispatch(
+        "find_blocks", {"blocks": ["minecraft:crafting_table"], "radius": 8, "limit": 16}
+    )
+    data = nearby.get("data", nearby)
+    found_tables = data.get("found")
+    if found_tables and open_local_table(client, found_tables):
+        return True
+    if found_tables is None and harness_ops.ensure_crafting_table_open(client):
+        return True
+
+    _safe_close_screen(client, "prepare crafting table")
+    return craft(client, "minecraft:crafting_table") and harness_ops.ensure_crafting_table_open(client)
+
+
+def _craft_known_grid(client, item_id: str, target: int) -> bool:
+    """Use a batch for identical placements and plan again when stock changes."""
     from . import harness_ops
 
+    counts = get_inventory(client)
+    current = counts.get(item_id, 0)
+    while current < target:
+        spec = manual_spec(item_id, counts)
+        if spec is None:
+            return False
+
+        placements, output = spec["placements"], spec["output"]
+        needed = (target - current + output - 1) // output
+        costs = Counter(item for item, _slot in placements)
+        crafts = min(needed, min(counts[item] // cost for item, cost in costs.items()))
+        if not harness_ops.craft_recipe_manual(
+            client, item_id, placements, crafts=crafts, output_per_recipe=output
+        ):
+            return False
+        if not _wait_craft_result(client, item_id, current + crafts * output):
+            return False
+        if crafts == needed:
+            return True
+        counts = get_inventory(client)
+        current = counts.get(item_id, 0)
+        if current < target and not _open_manual_crafting_table(client):
+            return False
+    return True
+
+
+def _specialized_table_driver(client, item_id: str):
+    from . import harness_ops
+
+    name = item_id.split(":")[-1]
+    if harness_ops.parse_tool_id(item_id):
+        return lambda: harness_ops.craft_tool_manual(client, item_id)
+    if harness_ops.parse_armor_id(item_id):
+        return lambda: harness_ops.craft_armor_manual(client, item_id)
+    if name.endswith("_bed"):
+        return lambda: harness_ops.craft_bed_manual(client, item_id)
+    if name.endswith("_door"):
+        return lambda: harness_ops.craft_door_manual(client, item_id)
+    return None
+
+
+def _craft_via_bridge(client, item_id: str, count: int, target: int) -> bool:
+    """Try the bridge commands used by older transports and player-grid recipes."""
+    for route, size_key, timeout in (("craft", "count", 6.0), ("auto_craft", "quantity", 8.0)):
+        remaining = min(count, target - _craft_family_count(client, item_id))
+        if remaining <= 0:
+            return True
+        try:
+            response = client.transport.dispatch(route, {"item": item_id, size_key: remaining})
+        except BridgeResponseTimeout:
+            raise
+        except Exception as exc:
+            print(f"  [Craft Debug] {route} dispatch failed for {item_id}: {exc}")
+            continue
+        if isinstance(response, dict):
+            data = response.get("data", response)
+            if isinstance(data, dict) and data.get("error") and data.get("crafts_completed"):
+                raise RuntimeError(f"{route} partially completed for {item_id}: {data['error']}")
+            if response.get("error") or (isinstance(data, dict) and data.get("error")):
+                continue
+        if _wait_craft_result(client, item_id, target, timeout=timeout):
+            return True
+    return False
+
+
+def craft(client, item_id: str, count: int = 1) -> bool:
+    """Produce additional items and confirm the requested inventory delta."""
+    from . import harness_ops
+
+    if count <= 0:
+        return True
+    if ":" not in item_id:
+        item_id = f"minecraft:{item_id}"
     if item_id == "minecraft:bread":
         from .enclosed_workstation import prepare_sheltered_bread_craft
+
         if not prepare_sheltered_bread_craft(client, harness_ops.ensure_crafting_table_open):
             return False
-    # A table is a four-plank player-grid bootstrap, not a 3x3-grid recipe.
-    if item_id == "minecraft:crafting_table" and not _ensure_raw_planks(
-        client, 4 * max(1, count)
-    ):
+    if item_id == "minecraft:crafting_table" and not _ensure_raw_planks(client, 4 * count):
         print("  [Craft Debug] could not prepare planks for minecraft:crafting_table")
         return False
-
     if not _ensure_wooden_tool_ingredients(client, item_id, count):
         print(f"  [Craft Debug] could not prepare wooden tool ingredients for {item_id}")
         return False
-
     if not ensure_tool_sticks(client, item_id, count):
         print(f"  [Craft Debug] could not prepare stick dependency for {item_id}")
         return False
 
     before = _craft_family_count(client, item_id)
     target = before + count
+    has_harness = harness_ops.available()
+    is_table = item_id == "minecraft:crafting_table"
+    is_planks = item_id.split(":")[-1].endswith("_planks")
+    has_grid = item_id in RECIPES
+    manual = _specialized_table_driver(client, item_id) if has_harness else None
 
-    # Recipe lookup is unavailable on this client, and the native recipe
-    # handler can leave unrelated ingredients arranged in the player grid.
-    # Planks are a one-cell 2x2 recipe, so drive that deterministic path first.
-    if item_id.split(":")[-1].endswith("_planks") and harness_ops.available():
-        try:
-            if harness_ops.craft_planks_manual(client, item_id, count):
-                return _craft_family_count(client, item_id) >= target
-        except Exception as exc:
-            print(f"  [Craft Debug] manual plank craft failed for {item_id}: {exc}")
-
-    # Native 1.21.8 tool crafting can leave an invalid recipe in the 3x3
-    # table.  Tool recipes have a verified manual implementation below, so
-    # skip both corrupting native attempts and go straight to that path.
-    manual_tool = (
-        harness_ops.available()
-        and harness_ops.parse_tool_id(item_id) is not None
-    )
-    # Sticks remain on the bridge's small reliable auto-craft slice and are
-    # needed before a table is open. Other explicit progression recipes should
-    # skip the known-broken native lookup and go straight to the verified grid.
-    manual_recipe = manual_tool or item_id == "minecraft:crafting_table" or (
-        item_id in _MANUAL_GRID_RECIPES and item_id != "minecraft:stick"
-    )
-
-    if not manual_recipe:
-        try:
-            client.transport.dispatch("craft", {"item": item_id, "count": count})
-        except Exception as e:
-            print(f"  [Craft Debug] craft dispatch failed for {item_id}: {e}")
-        if _wait_craft_result(client, item_id, target):
+    try:
+        if has_harness and is_table:
+            _safe_close_screen(client, "craft crafting table")
+            for expected in range(before + 1, target + 1):
+                if not harness_ops.craft_crafting_table_manual(client):
+                    return False
+                if not _wait_craft_result(client, item_id, expected):
+                    return False
             return True
 
-        try:
-            client.transport.dispatch("auto_craft", {"item": item_id, "quantity": count})
-        except Exception as e:
-            print(f"  [Craft Debug] auto_craft dispatch failed for {item_id}: {e}")
-        if _wait_craft_result(client, item_id, target, timeout=8.0):
+        if has_harness and is_planks and harness_ops.craft_planks_manual(client, item_id, count):
+            return _wait_craft_result(client, item_id, target)
+
+        # Stick preparation starts in the player's 2x2 grid. Its table recipe
+        # also recovers when the bridge leaves that grid dirty.
+        use_bridge = (
+            not has_harness or is_planks or item_id == "minecraft:stick"
+            or (not has_grid and not harness_ops.parse_tool_id(item_id))
+        )
+        if use_bridge and _craft_via_bridge(client, item_id, count, target):
             return True
 
-    if harness_ops.available():
-        name = item_id.split(":")[-1]
-        manual = None
-        if item_id in _MANUAL_GRID_RECIPES and item_id != "minecraft:stick":
-            spec = _MANUAL_GRID_RECIPES[item_id]
-            output_per_recipe = spec.get("output", 1)
-            crafts = max(1, (count + output_per_recipe - 1) // output_per_recipe)
-            manual = lambda: harness_ops.craft_recipe_manual(
-                client,
-                item_id,
-                spec["placements"],
-                crafts=crafts,
-                output_per_recipe=output_per_recipe,
-            )
-        elif harness_ops.parse_tool_id(item_id):
-            manual = lambda: harness_ops.craft_tool_manual(client, item_id)
-        elif harness_ops.parse_armor_id(item_id):
-            manual = lambda: harness_ops.craft_armor_manual(client, item_id)
-        elif name.endswith("_bed"):
-            manual = lambda: harness_ops.craft_bed_manual(client, item_id)
-        elif name.endswith("_door"):
-            manual = lambda: harness_ops.craft_door_manual(client, item_id)
-        elif name == "chest":
-            manual = lambda: harness_ops.craft_chest_manual(client)
-        elif name == "furnace":
-            manual = lambda: harness_ops.craft_furnace_manual(client)
-        elif name == "crafting_table":
-            manual = lambda: harness_ops.craft_crafting_table_manual(client)
-        elif item_id in _MANUAL_GRID_RECIPES:
-            spec = _MANUAL_GRID_RECIPES[item_id]
-            output_per_recipe = spec.get("output", 1)
-            crafts = max(1, (count + output_per_recipe - 1) // output_per_recipe)
-            manual = lambda: harness_ops.craft_recipe_manual(
-                client,
-                item_id,
-                spec["placements"],
-                crafts=crafts,
-                output_per_recipe=output_per_recipe,
-            )
+        if has_harness and has_grid:
+            if not _open_manual_crafting_table(client):
+                print(f"  [Craft Debug] no verified crafting table for {item_id}")
+                return False
+            return _craft_known_grid(client, item_id, target)
 
-        if manual is not None:
-            print(f"  [Craft Debug] falling back to manual grid crafting for {item_id}...")
-            try:
-                if name == "crafting_table":
-                    client.transport.dispatch("close_screen", {})
-                else:
-                    # A generic open GUI is not proof that the 3x3 crafting
-                    # table is open (the player 2x2 screen also has slots).
-                    # When no table is carried, make one before asking the
-                    # placement harness to enumerate candidates. The old
-                    # order spent tens of seconds trying to place a missing
-                    # item at every candidate before reaching this recovery.
-                    table_open = False
-                    if count_item(client, "minecraft:crafting_table") == 0:
-                        nearby = client.transport.dispatch(
-                            "find_blocks",
-                            {
-                                "blocks": ["minecraft:crafting_table"],
-                                "radius": 8,
-                                "limit": 16,
-                            },
-                        )
-                        found_tables = nearby.get("found")
-                        if found_tables:
-                            from .crafting_workstation import open_local_table
-                            table_open = open_local_table(client, found_tables)
-                        elif found_tables is None:
-                            # Compatibility for transports without block search.
-                            table_open = harness_ops.ensure_crafting_table_open(client)
-
-                        if not table_open:
-                            client.transport.dispatch("close_screen", {})
-                            if craft(client, "minecraft:crafting_table", 1):
-                                table_open = harness_ops.ensure_crafting_table_open(client)
-                    else:
-                        table_open = harness_ops.ensure_crafting_table_open(client)
-                    if not table_open:
-                        print(f"  [Craft Debug] no verified crafting table for {item_id}")
-                        return False
-                if manual():
-                    return _wait_craft_result(client, item_id, target)
-            except Exception as e:
-                print(f"  [Craft Debug] manual grid craft failed for {item_id}: {e}")
+        if manual:
+            while (current := _craft_family_count(client, item_id)) < target:
+                # Specialized drivers take one recipe's output at a time.
+                if not _open_manual_crafting_table(client) or not manual():
+                    return False
+                if not _wait_craft_result(client, item_id, current + 1):
+                    return False
+            return True
+    except Exception as exc:
+        print(f"  [Craft Debug] crafting failed for {item_id}: {exc}")
+        return False
 
     print(f"  [Craft Debug] all methods failed for {item_id} (have {_craft_family_count(client, item_id)}, wanted {target})")
     return False

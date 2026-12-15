@@ -4,10 +4,10 @@ from collections import Counter
 
 from ..common.chest_pairs import _data, _valid_slot
 from ..common.container_transfer import withdraw_bounded_items
+from ..common.crafting_engine import RECIPES, manual_spec, table_slots
 from ..common.food_supply import _base_anchor
 from ..common.harness_ops import open_container
 from ..common.recipe_bridge import try_place_recipe
-from ..common.resources import LOG_TO_PLANKS
 from ..common.storage_access import unavailable
 from ..common.storage_organizer import _fleet_managed
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
@@ -25,17 +25,32 @@ LIMITS = {MC + name: 1 for name in (
     "crafter", "barrel", "stone_button",
 )}
 LIMITS[MC + "cobblestone"] = 4
-GRID = {
-    "hopper": "I IIHI I ", "observer": "CCCRRQCCC", "piston": "PPPCICCRC",
-    "chest": "PPPP PPPP", "barrel": "PSPP PPSP", "crafter": "IIIITIRDR",
-    "crafting_table": "PP PP", "dropper": "CCCC CCRC", "stone_button": "B",
-}
-KEY = dict(I="iron_ingot", C="cobblestone", R="redstone", Q="quartz",
-           T="crafting_table", D="dropper", B="stone", H="chest")
+COMPONENTS = {MC + name for name in (
+    "hopper", "observer", "piston", "chest", "barrel", "crafter", "crafting_table",
+    "dropper", "stone_button",
+)}
 MAX_PULLS = 8
 MAX_CRAFTS = 14
-SUPPLIES = (set(LIMITS) | {MC + i for i in KEY.values()} | set(LOG_TO_PLANKS)
-            | set(LOG_TO_PLANKS.values()) | {p.replace("_planks", "_slab") for p in LOG_TO_PLANKS.values()})
+
+
+def _ingredient_choices(item):
+    if item not in RECIPES or (item not in COMPONENTS and not item.endswith(("_planks", "_slab"))):
+        return ()
+    return tuple(choices for _, choices in table_slots(RECIPES[item]))
+
+
+def _supplies():
+    supplies = set(LIMITS)
+    pending = list(supplies)
+    while pending:
+        for choices in _ingredient_choices(pending.pop()):
+            new = set(choices) - supplies
+            pending.extend(new)
+            supplies.update(new)
+    return supplies
+
+
+SUPPLIES = _supplies()
 
 
 def _counts(pack):
@@ -68,32 +83,51 @@ def _plan(pack, needed, stock):
     """Simulate the entire bill, reserving finished components before their ingredients."""
     pulls, crafts = Counter(), []
     available = pack.copy()
-    # One wood family keeps slab outputs and exact slot selectors predictable.
-    def total(item):
-        return pack[item] + stock.get(item, (0,))[0]
 
-    log = max(LOG_TO_PLANKS, key=lambda i: total(LOG_TO_PLANKS[i]) + 4 * total(i))
-    plank = LOG_TO_PLANKS[log]
-    slab = plank.replace("_planks", "_slab")
-    keys = {key: MC + name for key, name in KEY.items()}
-    keys.update(P=plank, S=slab, L=log)
-    recipes = {MC + name: (pattern, 1) for name, pattern in GRID.items()}
-    recipes.update({slab: ("PPP", 6), plank: ("L", 4)})
+    def in_storage(item):
+        return stock.get(item, (0,))[0] - pulls[item]
+
+    def use_one(choices):
+        if len(choices) == 1:
+            use(choices[0], 1)
+            return choices[0]
+        for item in sorted(choices, key=lambda key: (available[key], in_storage(key)), reverse=True):
+            if available[item] or in_storage(item):
+                use(item, 1)
+                return item
+        for item in choices:
+            if not _ingredient_choices(item):
+                continue
+            saved_available, saved_pulls, saved_crafts = available.copy(), pulls.copy(), len(crafts)
+            try:
+                use(item, 1)
+            except ValueError:
+                available.clear()
+                available.update(saved_available)
+                pulls.clear()
+                pulls.update(saved_pulls)
+                del crafts[saved_crafts:]
+            else:
+                return item
+        raise ValueError("missing_" + choices[0].removeprefix(MC))
 
     def use(item, amount):
         if available[item] < amount and item in stock:
-            take = min(amount - available[item], stock[item][0] - pulls[item])
-            pulls[item] += take
-            available[item] += take
+            take = min(amount - available[item], in_storage(item))
+            if take:
+                pulls[item] += take
+                available[item] += take
         while available[item] < amount:
-            require(item in recipes, "missing_" + item.removeprefix(MC))
-            grid, output = recipes[item]
-            placements = [(keys[k], i) for i, k in enumerate(grid, 1) if k != " "]
-            for ingredient, n in Counter(key for key, _ in placements).items():
-                use(ingredient, n)
+            ingredients = _ingredient_choices(item)
+            require(ingredients, "missing_" + item.removeprefix(MC))
+            # Reserve wood subcomponents before taking interchangeable planks from their supply.
+            ordered = sorted(ingredients, key=lambda choices: choices[0].endswith("_planks"))
+            reserved = Counter(use_one(choices) for choices in ordered)
+            spec = manual_spec(item, reserved)
+            require(spec, "invalid_recipe_" + item.removeprefix(MC))
             require(len(crafts) < MAX_CRAFTS, "craft_limit")
-            crafts.append((item, placements, output))
-            available[item] += output
+            crafts.append((item, spec["placements"], spec["output"]))
+            available[item] += spec["output"]
         available[item] -= amount
 
     for item, n in needed.items():

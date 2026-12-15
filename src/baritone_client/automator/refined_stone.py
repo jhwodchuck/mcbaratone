@@ -6,9 +6,8 @@ to avoid breaking exactly what the bot built and nothing else: protecting
 plain cobblestone made every route anywhere avoid breaking it.
 
 Each polished block is a 2x2 crafting recipe of its raw stone, four in, four
-out, with no fuel: cobbled deepslate, andesite, diorite and granite. The
-bridge's ``craft`` command has no recipe for them, so they are clicked into
-the crafting-table grid by the shared harness. Cobblestone would need
+out, with no fuel: cobbled deepslate, andesite, diorite and granite. The shared harness
+crafts them at a crafting table. Cobblestone would need
 smelting into stone first and is left out.
 """
 
@@ -17,6 +16,7 @@ from __future__ import annotations
 import math
 from typing import Any, Dict, Mapping
 
+from ..common.crafting_engine import manual_spec
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 #: (polished block, the raw stone it is crafted from), in using order.
@@ -28,8 +28,6 @@ RECIPES = (
 )
 REFINED = tuple(polished for polished, _raw in RECIPES)
 RAW = tuple(raw for _polished, raw in RECIPES)
-#: The 2x2 top-left corner of the crafting-table grid.
-GRID = (1, 2, 4, 5)
 PER_CRAFT = 4
 
 
@@ -109,15 +107,18 @@ def refine(client: Any, wanted: int) -> int:
         short = wanted - have
         if short <= 0:
             break
-        crafts = min(_carried(_inventory(client), raw) // PER_CRAFT, math.ceil(short / PER_CRAFT))
-        if crafts <= 0:
+        counts = _inventory(client)
+        crafts = min(_carried(counts, raw) // PER_CRAFT, math.ceil(short / PER_CRAFT))
+        spec = manual_spec(polished, counts)
+        if crafts <= 0 or spec is None:
             continue
         try:
             if harness_ops.ensure_crafting_table_open(client):
-                harness_ops.craft_recipe_manual(
-                    client, polished, [(raw, slot) for slot in GRID],
-                    crafts=crafts, output_per_recipe=PER_CRAFT,
-                )
+                if not harness_ops.craft_recipe_manual(
+                    client, polished, spec["placements"],
+                    crafts=crafts, output_per_recipe=spec["output"],
+                ):
+                    return sum(refined_counts(_inventory(client)).values())
             else:
                 print("REFINED STONE: no crafting table to refine stone at")
                 break
@@ -125,6 +126,7 @@ def refine(client: Any, wanted: int) -> int:
             raise
         except Exception as exc:
             print(f"REFINED STONE: crafting {polished} failed ({exc})")
+            break
         finally:
             try:  # a screen left open swallows the next use_item click
                 client.transport.dispatch("close_screen", {})

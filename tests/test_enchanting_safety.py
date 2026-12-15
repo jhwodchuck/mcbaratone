@@ -806,7 +806,7 @@ def test_leather_expedition_rotation_persists_across_handler_restart():
     assert state.custom_data["expeditions"]["leather_sector_index"] == 2
 
 
-def test_paper_falls_back_to_explicit_manual_recipe(monkeypatch):
+def test_paper_crafts_one_batch_from_the_shared_catalog(monkeypatch):
     client = SimpleNamespace(
         transport=SimpleNamespace(dispatch=lambda *_args, **_kwargs: {})
     )
@@ -817,7 +817,6 @@ def test_paper_falls_back_to_explicit_manual_recipe(monkeypatch):
         "count_item",
         lambda _client, item_id: inventory.get(item_id, 0),
     )
-    monkeypatch.setattr(enchanting, "craft", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(
         enchanting.harness_ops,
         "ensure_crafting_table_open",
@@ -834,8 +833,13 @@ def test_paper_falls_back_to_explicit_manual_recipe(monkeypatch):
     assert enchanting.EnchantingPipelineHandler()._craft_available_paper(
         client, 6
     )
-    assert recipes[0][0] == "minecraft:paper"
-    assert recipes[0][2] == {"crafts": 2, "output_per_recipe": 3}
+    assert recipes == [
+        (
+            "minecraft:paper",
+            [("minecraft:sugar_cane", slot) for slot in (1, 2, 3)],
+            {"crafts": 2, "output_per_recipe": 3},
+        )
+    ]
 
 
 def test_morning_window_accepts_early_day_immediately(monkeypatch):

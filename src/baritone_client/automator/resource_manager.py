@@ -1,11 +1,20 @@
 """Resource Manager - Inventory monitoring and requirement tracking."""
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..common.copper import COPPER_INGREDIENTS
+from ..common.crafting_engine import RECIPES
 from ..common.tasks import TaskResult
 from .state_manager import Phase
+
+
+def _recipe_requirements(recipe: Dict) -> Dict:
+    """Convert a shared crafting grid into per-craft ingredient quantities."""
+    slots = [slot for slot in recipe["grid"] if slot]
+    counts = Counter("#coals" if set(slot.split("|")) == {"minecraft:coal", "minecraft:charcoal"}
+                     else slot for slot in slots)
+    return {"ingredients": list(counts.items()), "yield": recipe["output"]}
 
 
 @dataclass
@@ -48,12 +57,14 @@ class ResourceRequirementValidator:
         Returns:
             Total count available
         """
+        if "|" in item_id:
+            return sum(inventory.get(option, 0) for option in set(item_id.split("|")))
         if item_id.startswith("#"):
             group_items = self.equivalencies.get(item_id, [])
             return sum(inventory.get(specific_item, 0) for specific_item in group_items)
         return inventory.get(item_id, 0)
 
-    def has_requirement(self, item_id: str, required_quantity: int, inventory: Dict[str, int]) -> bool:
+    def has_requirement(self, item_id: str, required_quantity: int, inventory: Dict[str, int], _visiting=None) -> bool:
         """
         Check if a requirement can be satisfied from inventory, crafting, or alternatives.
 
@@ -74,6 +85,20 @@ class ResourceRequirementValidator:
         if current >= required_quantity:
             return True
 
+        visiting = frozenset() if _visiting is None else _visiting
+        if item_id in visiting:
+            return False
+
+        if "|" in item_id:
+            # A selector may be supplied by crafting any of its accepted items.
+            # Account for the units already present across the selector first.
+            deficit = required_quantity - current
+            return any(
+                self.has_requirement(option, inventory.get(option, 0) + deficit,
+                                     inventory, visiting | {item_id})
+                for option in set(item_id.split("|"))
+            )
+
         # Check if we can craft this item
         recipe = self.recipes.get(item_id)
         if recipe:
@@ -84,15 +109,8 @@ class ResourceRequirementValidator:
             crafts_needed = (required_quantity + yield_count - 1) // yield_count  # Ceiling division
 
             # Check if we have all ingredients (recursive check)
-            if all(self.has_requirement(ing_id, ing_count * crafts_needed, inventory) for ing_id, ing_count in ingredients):
+            if all(self.has_requirement(ing_id, ing_count * crafts_needed, inventory, visiting | {item_id}) for ing_id, ing_count in ingredients):
                 return True
-
-        # Check if equivalency group has enough total (proper alternative checking)
-        for group, items in self.equivalencies.items():
-            if item_id in items:
-                group_total = sum(inventory.get(alt_item, 0) for alt_item in items)
-                if group_total >= required_quantity:
-                    return True
 
         return False
 
@@ -131,102 +149,94 @@ class ResourceManager:
     - Resource counting utilities
     """
     
-    # Crafting Recipes (item_id -> ingredients)
-    # Ingredients: List of (item_id, count)
-    # This is a simplified model.
-    # Default fallback recipes
+    # Limit automatic requirement planning to historically supported items.
+    DEFAULT_RECIPE_ITEMS = frozenset({
+        "minecraft:acacia_planks",
+        "minecraft:arrow",
+        "minecraft:bed",
+        "minecraft:birch_planks",
+        "minecraft:black_bed",
+        "minecraft:black_dye",
+        "minecraft:black_wool",
+        "minecraft:blaze_powder",
+        "minecraft:blue_bed",
+        "minecraft:blue_dye",
+        "minecraft:blue_wool",
+        "minecraft:bone_meal",
+        "minecraft:bow",
+        "minecraft:bread",
+        "minecraft:bucket",
+        "minecraft:chest",
+        "minecraft:copper_axe",
+        "minecraft:copper_boots",
+        "minecraft:copper_chestplate",
+        "minecraft:copper_helmet",
+        "minecraft:copper_hoe",
+        "minecraft:copper_leggings",
+        "minecraft:copper_pickaxe",
+        "minecraft:copper_shovel",
+        "minecraft:copper_sword",
+        "minecraft:crafting_table",
+        "minecraft:dark_oak_planks",
+        "minecraft:diamond_axe",
+        "minecraft:diamond_boots",
+        "minecraft:diamond_chestplate",
+        "minecraft:diamond_helmet",
+        "minecraft:diamond_hoe",
+        "minecraft:diamond_leggings",
+        "minecraft:diamond_pickaxe",
+        "minecraft:diamond_shovel",
+        "minecraft:diamond_sword",
+        "minecraft:ender_eye",
+        "minecraft:flint_and_steel",
+        "minecraft:furnace",
+        "minecraft:golden_apple",
+        "minecraft:iron_axe",
+        "minecraft:iron_boots",
+        "minecraft:iron_chestplate",
+        "minecraft:iron_helmet",
+        "minecraft:iron_hoe",
+        "minecraft:iron_leggings",
+        "minecraft:iron_pickaxe",
+        "minecraft:iron_shovel",
+        "minecraft:iron_sword",
+        "minecraft:jungle_planks",
+        "minecraft:oak_planks",
+        "minecraft:red_bed",
+        "minecraft:red_dye",
+        "minecraft:red_wool",
+        "minecraft:shield",
+        "minecraft:spruce_planks",
+        "minecraft:stick",
+        "minecraft:stone_axe",
+        "minecraft:stone_hoe",
+        "minecraft:stone_pickaxe",
+        "minecraft:stone_shovel",
+        "minecraft:stone_sword",
+        "minecraft:sugar",
+        "minecraft:torch",
+        "minecraft:white_bed",
+        "minecraft:white_dye",
+        "minecraft:wooden_axe",
+        "minecraft:wooden_hoe",
+        "minecraft:wooden_pickaxe",
+        "minecraft:wooden_shovel",
+        "minecraft:wooden_sword",
+        "minecraft:yellow_bed",
+        "minecraft:yellow_dye",
+        "minecraft:yellow_wool",
+    })
+
     DEFAULT_RECIPES: Dict[str, Dict[str, Any]] = {
-        # Planks from logs (use equivalency groups)
-        "minecraft:oak_planks": {"ingredients": [("#logs", 1)], "yield": 4},
-        "minecraft:birch_planks": {"ingredients": [("#logs", 1)], "yield": 4},
-        "minecraft:spruce_planks": {"ingredients": [("#logs", 1)], "yield": 4},
-        "minecraft:dark_oak_planks": {"ingredients": [("#logs", 1)], "yield": 4},
-        "minecraft:acacia_planks": {"ingredients": [("#logs", 1)], "yield": 4},
-        "minecraft:jungle_planks": {"ingredients": [("#logs", 1)], "yield": 4},
-        # Sticks and basic items
-        "minecraft:stick": {"ingredients": [("#planks", 2)], "yield": 4},
-        "minecraft:crafting_table": {"ingredients": [("#planks", 4)], "yield": 1},
-        "minecraft:furnace": {"ingredients": [("minecraft:cobblestone", 8)], "yield": 1},
-        "minecraft:chest": {"ingredients": [("#planks", 8)], "yield": 1},
-        # Charcoal crafts torches exactly like coal. Requiring literal
-        # minecraft:coal made a bot that had smelted its own charcoal report
-        # "Missing ingredients for minecraft:torch" forever. Live 2026-07-31:
-        # Bot16 held 6 charcoal, 4 sticks and 0 coal, and failed torch_supply
-        # 50 times -- it was the last step blocking the fleet's first ever
-        # BOOT_SEQUENCE completion. #coals already existed in EQUIVALENCIES.
-        "minecraft:torch": {"ingredients": [("#coals", 1), ("minecraft:stick", 1)], "yield": 4},
-        # Wooden tools
-        "minecraft:wooden_pickaxe": {"ingredients": [("#planks", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:wooden_sword": {"ingredients": [("#planks", 2), ("minecraft:stick", 1)], "yield": 1},
-        "minecraft:wooden_axe": {"ingredients": [("#planks", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:wooden_shovel": {"ingredients": [("#planks", 1), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:wooden_hoe": {"ingredients": [("#planks", 2), ("minecraft:stick", 2)], "yield": 1},
-        # Stone tools
-        "minecraft:stone_pickaxe": {"ingredients": [("minecraft:cobblestone", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:stone_sword": {"ingredients": [("minecraft:cobblestone", 2), ("minecraft:stick", 1)], "yield": 1},
-        "minecraft:stone_axe": {"ingredients": [("minecraft:cobblestone", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:stone_shovel": {"ingredients": [("minecraft:cobblestone", 1), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:stone_hoe": {"ingredients": [("minecraft:cobblestone", 2), ("minecraft:stick", 2)], "yield": 1},
-        **COPPER_INGREDIENTS,
-        # Iron tools
-        "minecraft:iron_pickaxe": {"ingredients": [("minecraft:iron_ingot", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:iron_sword": {"ingredients": [("minecraft:iron_ingot", 2), ("minecraft:stick", 1)], "yield": 1},
-        "minecraft:iron_axe": {"ingredients": [("minecraft:iron_ingot", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:iron_shovel": {"ingredients": [("minecraft:iron_ingot", 1), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:iron_hoe": {"ingredients": [("minecraft:iron_ingot", 2), ("minecraft:stick", 2)], "yield": 1},
-        # Iron armor
-        "minecraft:iron_helmet": {"ingredients": [("minecraft:iron_ingot", 5)], "yield": 1},
-        "minecraft:iron_chestplate": {"ingredients": [("minecraft:iron_ingot", 8)], "yield": 1},
-        "minecraft:iron_leggings": {"ingredients": [("minecraft:iron_ingot", 7)], "yield": 1},
-        "minecraft:iron_boots": {"ingredients": [("minecraft:iron_ingot", 4)], "yield": 1},
-        # Diamond tools
-        "minecraft:diamond_pickaxe": {"ingredients": [("minecraft:diamond", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:diamond_sword": {"ingredients": [("minecraft:diamond", 2), ("minecraft:stick", 1)], "yield": 1},
-        "minecraft:diamond_axe": {"ingredients": [("minecraft:diamond", 3), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:diamond_shovel": {"ingredients": [("minecraft:diamond", 1), ("minecraft:stick", 2)], "yield": 1},
-        "minecraft:diamond_hoe": {"ingredients": [("minecraft:diamond", 2), ("minecraft:stick", 2)], "yield": 1},
-        # Diamond armor
-        "minecraft:diamond_helmet": {"ingredients": [("minecraft:diamond", 5)], "yield": 1},
-        "minecraft:diamond_chestplate": {"ingredients": [("minecraft:diamond", 8)], "yield": 1},
-        "minecraft:diamond_leggings": {"ingredients": [("minecraft:diamond", 7)], "yield": 1},
-        "minecraft:diamond_boots": {"ingredients": [("minecraft:diamond", 4)], "yield": 1},
-        # Essential items
-        "minecraft:bucket": {"ingredients": [("minecraft:iron_ingot", 3)], "yield": 1},
-        "minecraft:flint_and_steel": {"ingredients": [("minecraft:iron_ingot", 1), ("minecraft:flint", 1)], "yield": 1},
-        "minecraft:shield": {"ingredients": [("minecraft:iron_ingot", 1), ("#planks", 6)], "yield": 1},
-        "minecraft:bow": {"ingredients": [("minecraft:stick", 3), ("minecraft:string", 3)], "yield": 1},
-        "minecraft:arrow": {"ingredients": [("minecraft:flint", 1), ("minecraft:stick", 1), ("minecraft:feather", 1)], "yield": 4},
-        "minecraft:bed": {"ingredients": [("#planks", 3), ("#wool", 3)], "yield": 1},
-        # Ender items
-        "minecraft:ender_eye": {"ingredients": [("minecraft:ender_pearl", 1), ("minecraft:blaze_powder", 1)], "yield": 1},
-        "minecraft:blaze_powder": {"ingredients": [("minecraft:blaze_rod", 1)], "yield": 2},
-        
-        # Food
-        "minecraft:bread": {"ingredients": [("minecraft:wheat", 3)], "yield": 1},
-        "minecraft:sugar": {"ingredients": [("minecraft:sugar_cane", 1)], "yield": 1},
-        "minecraft:golden_apple": {"ingredients": [("minecraft:gold_ingot", 8), ("minecraft:apple", 1)], "yield": 1},
-        
-        # Dyes
-        "minecraft:bone_meal": {"ingredients": [("minecraft:bone", 1)], "yield": 3},
-        "minecraft:white_dye": {"ingredients": [("minecraft:bone_meal", 1)], "yield": 1},
-        "minecraft:red_dye": {"ingredients": [("minecraft:poppy", 1)], "yield": 1},
-        "minecraft:yellow_dye": {"ingredients": [("minecraft:dandelion", 1)], "yield": 1},
-        "minecraft:blue_dye": {"ingredients": [("minecraft:cornflower", 1)], "yield": 1},
-        "minecraft:black_dye": {"ingredients": [("minecraft:ink_sac", 1)], "yield": 1},
-        
-        # Wool Dyeing
-        "minecraft:red_wool": {"ingredients": [("minecraft:white_wool", 1), ("minecraft:red_dye", 1)], "yield": 1},
-        "minecraft:yellow_wool": {"ingredients": [("minecraft:white_wool", 1), ("minecraft:yellow_dye", 1)], "yield": 1},
-        "minecraft:blue_wool": {"ingredients": [("minecraft:white_wool", 1), ("minecraft:blue_dye", 1)], "yield": 1},
-        "minecraft:black_wool": {"ingredients": [("minecraft:white_wool", 1), ("minecraft:black_dye", 1)], "yield": 1},
-        
-        # Specific Beds (since generic bed doesn't exist)
-        "minecraft:white_bed": {"ingredients": [("#planks", 3), ("minecraft:white_wool", 3)], "yield": 1},
-        "minecraft:red_bed": {"ingredients": [("#planks", 3), ("minecraft:red_wool", 3)], "yield": 1},
-        "minecraft:yellow_bed": {"ingredients": [("#planks", 3), ("minecraft:yellow_wool", 3)], "yield": 1},
-        "minecraft:blue_bed": {"ingredients": [("#planks", 3), ("minecraft:blue_wool", 3)], "yield": 1},
-        "minecraft:black_bed": {"ingredients": [("#planks", 3), ("minecraft:black_wool", 3)], "yield": 1},
+        item: _recipe_requirements(RECIPES[item])
+        for item in DEFAULT_RECIPE_ITEMS
+        if item in RECIPES
     }
+    DEFAULT_RECIPES.update({
+        item: _recipe_requirements(recipe)
+        for item, recipe in RECIPES.items()
+        if item.endswith("_slab") or item == "minecraft:composter"
+    })
 
     # Phase requirements (item_id -> minimum count)
     PHASE_REQUIREMENTS: Dict[Phase, Dict[str, int]] = {
@@ -335,56 +345,34 @@ class ResourceManager:
     }
 
     def initialize_recipes(self) -> None:
-        """Fetch recipes from the game and merge with defaults."""
+        """Merge identified live outputs, preferring the canonical recipe."""
         try:
-            print("Fetching recipes from bridge...")
             data = self.client.transport.dispatch("get_recipes", {"limit": 2000}, timeout=5.0)
-            
-            fetched_count = 0
-            if "recipes" in data and isinstance(data["recipes"], list):
-                for r in data["recipes"]:
-                    recipe_id = r.get("id", "")
-                    recipe_type = r.get("type", "")
-                    
-                    # Only process crafting recipes (shaped/shapeless)
-                    if "crafting" not in recipe_type:
-                        continue
-                    
-                    ingredients_raw = r.get("ingredients", [])
-                    if not ingredients_raw:
-                        continue
-                    
-                    # Parse ingredients: each element is array of possible items
-                    # We take the first item from each slot for simplicity
-                    parsed_ingredients = []
-                    for slot in ingredients_raw:
-                        if isinstance(slot, list) and len(slot) > 0:
-                            # Take the first valid item
-                            item_id = slot[0] if isinstance(slot[0], str) else str(slot[0])
-                            # Increment by 1 for each slot appearing
-                            found = False
-                            for i, (existing_id, count) in enumerate(parsed_ingredients):
-                                if existing_id == item_id:
-                                    parsed_ingredients[i] = (existing_id, count + 1)
-                                    found = True
-                                    break
-                            if not found:
-                                parsed_ingredients.append((item_id, 1))
-                    
-                    if parsed_ingredients:
-                        # The output is derived from the recipe ID (e.g., "minecraft:oak_planks")
-                        output_item = recipe_id
-                        if output_item not in self.recipes:
-                            self.recipes[output_item] = {
-                                "ingredients": parsed_ingredients,
-                                "yield": max(1, int(r.get("yield", 1)))
-                            }
-                            fetched_count += 1
-            
-            print(f"Fetched {fetched_count} crafting recipes from bridge. Total recipes: {len(self.recipes)}")
-            
-        except Exception as e:
-            print(f"Failed to fetch recipes: {e}. Using defaults.")
+            for row in data.get("recipes", []):
+                if "crafting" not in row.get("type", ""):
+                    continue
+                # The bridge's id is the resolved result item ID.
+                output = row.get("output_item") or row.get("id")
+                if not isinstance(output, str) or ":" not in output:
+                    continue
+                if output in RECIPES:
+                    self.recipes[output] = _recipe_requirements(RECIPES[output])
+                    continue
+                if output in self.recipes:
+                    continue
+                slots = row.get("ingredients", [])
+                if not slots or any(not isinstance(slot, list) for slot in slots):
+                    continue
+                selectors = ["|".join(sorted(set(slot))) for slot in slots if slot
+                             and all(isinstance(item, str) for item in slot)]
+                if selectors and len(selectors) == sum(bool(slot) for slot in slots):
+                    self.recipes[output] = {
+                        "ingredients": list(Counter(selectors).items()),
+                        "yield": max(1, int(row.get("yield", 1))),
+                    }
+        except Exception as exc:
+            print(f"Could not fetch crafting recipes: {exc}")
+
 
     def request_resources(self, item_id: str, quantity: int, priority: int = 10) -> None:
         """

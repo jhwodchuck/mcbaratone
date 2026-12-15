@@ -90,10 +90,8 @@ def mine_requiring_pickaxe(
     Live on A1 2026-08-29, carrying only a stone pickaxe: NETHER_AND_BLAZE
     logged "Gathering minecraft:obsidian x14" every ~6s across three full
     180s windows per attempt, then "Could not gather portal materials".
-    Obsidian is diamond-tier, so not one of those swings could ever have
-    landed. ``inventory._MANUAL_GRID_RECIPES`` already records why this
-    matters: the portal, and therefore the whole Nether phase, is
-    unreachable without a diamond pickaxe.
+    Obsidian needs a diamond-tier pickaxe, so the Nether portal materials
+    depend on obtaining one.
     """
     if durability(client, list(pickaxes)) > 0:
         return mine(client, block_id, quantity)

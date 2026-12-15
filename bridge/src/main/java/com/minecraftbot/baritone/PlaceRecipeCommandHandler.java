@@ -9,7 +9,9 @@ import org.slf4j.LoggerFactory;
 
 import java.net.Socket;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.client.Minecraft;
@@ -27,8 +29,8 @@ import net.minecraft.world.item.ItemStack;
  * the Python side and performs all slot clicks with per-click in-process screen
  * re-reads.  Collapses ~30 TCP round-trips per craft into a single command.
  *
- * Recipe knowledge stays in Python; this handler is a dumb click executor
- * with verification.
+ * Executes caller-supplied placements and recipes from the shared catalog
+ * using the same placement and output verification.
  *
  * Parameters:
  *   placements: [{selector: "minecraft:iron_ingot", grid_slot: 1}, ...]
@@ -39,6 +41,9 @@ import net.minecraft.world.item.ItemStack;
 public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(PlaceRecipeCommandHandler.class);
+
+    // Accessed exclusively on the client thread, which also runs the slot clicks.
+    private static CompletableFuture<CommandResult> activeRecipe;
 
     /**
      * Maximum crafts per request.
@@ -95,10 +100,13 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         final int invEnd;
         final List<Placement> placements;
         final String expectedOutput;
-        final int expectedCount;
-        final int crafts;
+        int expectedCount;
+        final int requested;
         final CompletableFuture<CommandResult> future;
+        final CraftingRecipes.Recipe knownRecipe;
+        final String itemField;
         int craftsCompleted;
+        int itemsCompleted;
         int outputPolls;
         int collectionPolls;
         int inventoryBefore;
@@ -106,19 +114,22 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         RecipeExecution(Minecraft client, AbstractContainerMenu handler,
                         int gridEnd, int invStart, List<Placement> placements,
                         String expectedOutput, int expectedCount, int crafts,
-                        CompletableFuture<CommandResult> future) {
+                        CompletableFuture<CommandResult> future,
+                        CraftingRecipes.Recipe knownRecipe, String itemField) {
             this.client = client;
             this.handler = handler;
             this.syncId = handler.containerId;
             this.gridStart = 1;
             this.gridEnd = gridEnd;
             this.invStart = invStart;
-            this.invEnd = handler.slots.size();
+            this.invEnd = Math.min(handler.slots.size(), invStart + 36);
             this.placements = placements;
             this.expectedOutput = expectedOutput;
             this.expectedCount = expectedCount;
-            this.crafts = crafts;
+            this.requested = crafts;
             this.future = future;
+            this.knownRecipe = knownRecipe;
+            this.itemField = itemField;
         }
     }
 
@@ -180,10 +191,26 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                                     + "; split larger recipe jobs into bounded requests"));
         }
 
-        // Slot updates from a multiplayer server arrive on the Minecraft main
-        // thread.  Never sleep or poll while holding that thread: doing so
-        // prevents the recipe output packet from being applied and makes every
-        // otherwise-valid craft appear to produce air.
+        return executeRecipe(client, placements, expectedOutput, expectedCount, crafts, null, null);
+    }
+
+    static CompletableFuture<CommandResult> craftKnownRecipe(
+            Minecraft client, String item, int quantity, String itemField) {
+        CraftingRecipes.Recipe recipe = CraftingRecipes.get(item);
+        if (recipe == null) {
+            return CompletableFuture.completedFuture(CommandResult.error(
+                    "Unknown recipe: " + CraftingRecipes.normalize(item)));
+        }
+        if (quantity <= 0) {
+            return CompletableFuture.completedFuture(CommandResult.error("Crafting quantity must be positive"));
+        }
+        return executeRecipe(client, List.of(), recipe.item(), 0, quantity, recipe, itemField);
+    }
+
+    private static CompletableFuture<CommandResult> executeRecipe(
+            Minecraft client, List<Placement> placements, String expectedOutput, int expectedCount,
+            int crafts, CraftingRecipes.Recipe knownRecipe, String itemField) {
+        // Yield the client thread so multiplayer slot updates can be applied.
         CompletableFuture<CommandResult> result = new CompletableFuture<>();
         client.execute(() -> {
             if (result.isDone()) {
@@ -211,6 +238,12 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                     return;
                 }
 
+                if (activeRecipe != null && !activeRecipe.isDone()) {
+                    result.complete(CommandResult.error("Another recipe is already being crafted"));
+                    return;
+                }
+
+                activeRecipe = result;
                 RecipeExecution execution = new RecipeExecution(
                         client,
                         handler,
@@ -220,9 +253,9 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                         expectedOutput,
                         expectedCount,
                         crafts,
-                        result);
-                execution.inventoryBefore = countInventoryItem(
-                        client, expectedOutput);
+                        result,
+                        knownRecipe,
+                        itemField);
                 startCraft(execution);
             } catch (Exception e) {
                 result.completeExceptionally(e);
@@ -232,12 +265,23 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
     }
 
     /** Clear the grid, place one recipe, then yield for server output sync. */
-    private void startCraft(RecipeExecution execution) {
+    private static void startCraft(RecipeExecution execution) {
         if (execution.future.isDone()) return;
         if (!screenStillOpen(execution)) {
-            execution.future.complete(CommandResult.error(
-                    "Crafting screen changed while placing recipe"));
+            completeFailure(execution, "Crafting screen changed while placing recipe");
             return;
+        }
+
+        if (execution.knownRecipe != null) {
+            if (execution.gridEnd == 5 && execution.knownRecipe.variants().stream()
+                    .allMatch(CraftingRecipes.Variant::requiresTable)) {
+                completeFailure(execution, "Recipe requires crafting table but none is open");
+                return;
+            }
+            if (!execution.handler.getCarried().isEmpty()) {
+                completeFailure(execution, "Crafting requires an empty cursor");
+                return;
+            }
         }
 
         for (int slot = execution.gridStart; slot < execution.gridEnd; slot++) {
@@ -249,16 +293,31 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             }
         }
 
-        for (Placement placement : execution.placements) {
+        List<Placement> placements = execution.placements;
+        if (execution.knownRecipe != null) {
+            for (int slot = execution.gridStart; slot < execution.gridEnd; slot++) {
+                if (!execution.handler.getSlot(slot).getItem().isEmpty()) {
+                    completeFailure(execution, "Could not clear crafting grid");
+                    return;
+                }
+            }
+
+            placements = selectPlacements(execution);
+            if (placements == null) {
+                completeFailure(execution, "Missing ingredients for " + execution.expectedOutput);
+                return;
+            }
+        }
+
+        for (Placement placement : placements) {
             int sourceSlot = findSource(
                     execution.handler,
                     placement.selector,
                     execution.invStart,
                     execution.invEnd);
             if (sourceSlot == -1) {
-                execution.future.complete(CommandResult.error(
-                        "Missing ingredient '" + placement.selector
-                                + "' for grid slot " + placement.gridSlot));
+                completeFailure(execution, "Missing ingredient '" + placement.selector
+                        + "' for grid slot " + placement.gridSlot);
                 return;
             }
 
@@ -268,22 +327,71 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             execution.client.gameMode.handleContainerInput(
                     execution.syncId, placement.gridSlot, 1, ContainerInput.PICKUP,
                     execution.client.player);
-            execution.client.gameMode.handleContainerInput(
-                    execution.syncId, sourceSlot, 0, ContainerInput.PICKUP,
-                    execution.client.player);
+            if (!execution.handler.getCarried().isEmpty()) {
+                execution.client.gameMode.handleContainerInput(
+                        execution.syncId, sourceSlot, 0, ContainerInput.PICKUP,
+                        execution.client.player);
+            }
         }
 
+        execution.inventoryBefore = countInventoryItem(execution.client, execution.expectedOutput);
         execution.outputPolls = 0;
         scheduleOnMainThread(execution, () -> pollOutput(execution),
                 OUTPUT_POLL_DELAY_MS);
     }
 
+    private static List<Placement> selectPlacements(RecipeExecution execution) {
+        Map<String, Integer> inventory = inventoryCounts(
+                execution.handler, execution.invStart, execution.invEnd);
+        int menuWidth = execution.gridEnd == 10 ? 3 : 2;
+        var selection = execution.knownRecipe.select(inventory, menuWidth == 3);
+        if (selection == null) {
+            return null;
+        }
+        int recipeWidth = selection.variant().requiresTable() ? 3 : 2;
+        String[] allocated = selection.ingredients();
+        List<Placement> placements = new ArrayList<>();
+        for (int index = 0; index < allocated.length; index++) {
+            if (allocated[index] != null) {
+                placements.add(new Placement(allocated[index],
+                        CraftingRecipes.menuSlot(index, recipeWidth, menuWidth)));
+            }
+        }
+        execution.expectedCount = selection.variant().output();
+        return placements;
+    }
+
+    private static Map<String, Integer> inventoryCounts(AbstractContainerMenu menu, int start, int end) {
+        Map<String, Integer> inventory = new HashMap<>();
+        for (int slot = start; slot < end; slot++) {
+            ItemStack stack = menu.getSlot(slot).getItem();
+            if (!stack.isEmpty()) {
+                inventory.merge(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString(),
+                        stack.getCount(), Integer::sum);
+            }
+        }
+        return inventory;
+    }
+
+    static Map<String, Integer> craftingInventory(Minecraft client) {
+        // Only main inventory and hotbar are available as crafting inputs.
+        var inventory = client.player.getInventory();
+        Map<String, Integer> counts = new HashMap<>();
+        for (int slot = 0; slot < 36; slot++) {
+            ItemStack stack = inventory.getItem(slot);
+            if (!stack.isEmpty()) {
+                counts.merge(BuiltInRegistries.ITEM.getKey(stack.getItem()).toString(),
+                        stack.getCount(), Integer::sum);
+            }
+        }
+        return counts;
+    }
+
     /** Poll once, yielding the main thread again when the server has not replied. */
-    private void pollOutput(RecipeExecution execution) {
+    private static void pollOutput(RecipeExecution execution) {
         if (execution.future.isDone()) return;
         if (!screenStillOpen(execution)) {
-            execution.future.complete(CommandResult.error(
-                    "Crafting screen changed while waiting for recipe output"));
+            completeFailure(execution, "Crafting screen changed while waiting for recipe output");
             return;
         }
 
@@ -295,7 +403,9 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         boolean outputReady = !outputStack.isEmpty()
                 && (execution.expectedOutput.isEmpty()
                     || (actualOutputId.equals(execution.expectedOutput)
-                        && actualOutputCount >= execution.expectedCount));
+                        && (execution.knownRecipe == null
+                            ? actualOutputCount >= execution.expectedCount
+                            : actualOutputCount == execution.expectedCount)));
 
         if (outputReady && execution.outputPolls >= OUTPUT_SETTLE_POLL_MIN) {
             execution.client.gameMode.handleContainerInput(
@@ -314,6 +424,11 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             return;
         }
 
+        if (execution.knownRecipe != null) {
+            completeFailure(execution, "Crafting did not produce the expected output");
+            return;
+        }
+
         JsonObject errData = new JsonObject();
         errData.addProperty("error", "no_output");
         errData.addProperty("expected_output", execution.expectedOutput);
@@ -324,7 +439,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         LOGGER.warn(
                 "place_recipe: output verification failed at craft {}/{}: expected {}x{}, got {}x{}",
                 execution.craftsCompleted + 1,
-                execution.crafts,
+                execution.requested,
                 execution.expectedOutput,
                 execution.expectedCount,
                 actualOutputId,
@@ -333,17 +448,16 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
     }
 
     /** Verify the crafted result left slot zero and entered PlayerInventory. */
-    private void verifyCollection(RecipeExecution execution) {
+    private static void verifyCollection(RecipeExecution execution) {
         if (execution.future.isDone()) return;
         if (!screenStillOpen(execution)) {
-            execution.future.complete(CommandResult.error(
-                    "Crafting screen changed while collecting recipe output"));
+            completeFailure(execution, "Crafting screen changed while collecting recipe output");
             return;
         }
 
         ItemStack outputStack = execution.handler.getSlot(0).getItem();
         int expectedInventoryCount = execution.inventoryBefore
-                + (execution.craftsCompleted + 1) * execution.expectedCount;
+                + execution.expectedCount;
         int actualInventoryCount = countInventoryItem(
                 execution.client, execution.expectedOutput);
         boolean outputCleared = outputStack.isEmpty();
@@ -353,7 +467,9 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
 
         if (outputCleared && inventoryAdvanced) {
             execution.craftsCompleted++;
-            if (execution.craftsCompleted < execution.crafts) {
+            execution.itemsCompleted += execution.expectedCount;
+            int completed = execution.knownRecipe == null ? execution.craftsCompleted : execution.itemsCompleted;
+            if (completed < execution.requested) {
                 scheduleOnMainThread(execution, () -> startCraft(execution),
                         CRAFT_ITER_DELAY_MS);
             } else {
@@ -366,6 +482,11 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         if (execution.collectionPolls < COLLECTION_POLL_MAX) {
             scheduleOnMainThread(execution, () -> verifyCollection(execution),
                     OUTPUT_POLL_DELAY_MS);
+            return;
+        }
+
+        if (execution.knownRecipe != null) {
+            completeFailure(execution, "Crafting output could not be verified in inventory");
             return;
         }
 
@@ -386,7 +507,32 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         execution.future.complete(CommandResult.success(data));
     }
 
-    private void completeSuccess(RecipeExecution execution) {
+    private static void completeFailure(RecipeExecution execution, String error) {
+        if (execution.knownRecipe == null || execution.itemsCompleted == 0) {
+            execution.future.complete(CommandResult.error(error));
+            return;
+        }
+        JsonObject data = knownRecipeResult(execution);
+        data.addProperty("error", error);
+        execution.future.complete(CommandResult.success(data));
+    }
+
+    private static JsonObject knownRecipeResult(RecipeExecution execution) {
+        JsonObject data = new JsonObject();
+        data.addProperty("crafted", execution.itemsCompleted > 0);
+        data.addProperty(execution.itemField, execution.expectedOutput);
+        data.addProperty("count", execution.itemsCompleted);
+        if (execution.itemField.equals("recipe")) {
+            data.addProperty("status", "ok");
+        }
+        return data;
+    }
+
+    private static void completeSuccess(RecipeExecution execution) {
+        if (execution.knownRecipe != null) {
+            execution.future.complete(CommandResult.success(knownRecipeResult(execution)));
+            return;
+        }
         JsonObject data = new JsonObject();
         data.addProperty("crafted", true);
         data.addProperty("crafts_completed", execution.craftsCompleted);
@@ -400,7 +546,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         execution.future.complete(CommandResult.success(data));
     }
 
-    private int countInventoryItem(Minecraft client, String itemId) {
+    private static int countInventoryItem(Minecraft client, String itemId) {
         if (client.player == null || itemId == null || itemId.isEmpty()) {
             return 0;
         }
@@ -416,7 +562,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         return count;
     }
 
-    private boolean screenStillOpen(RecipeExecution execution) {
+    private static boolean screenStillOpen(RecipeExecution execution) {
         return execution.client.player != null
                 && execution.client.gameMode != null
                 && execution.client.player.containerMenu == execution.handler
@@ -424,7 +570,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
     }
 
     /** Run a later step on the Minecraft main thread without blocking it. */
-    private void scheduleOnMainThread(
+    private static void scheduleOnMainThread(
             RecipeExecution execution, Runnable task, int delayMs) {
         CompletableFuture.delayedExecutor(delayMs, TimeUnit.MILLISECONDS)
                 .execute(() -> execution.client.execute(() -> {
@@ -445,7 +591,20 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
      * Match an item ID against a selector string.
      * Supports tag-like selectors (#planks, #logs) and exact IDs.
      */
-    private static boolean matchesSelector(String selector, String itemId) {
+    static boolean matchesSelector(String selector, String itemId) {
+        if (selector == null || itemId == null) {
+            return false;
+        }
+        switch (selector) {
+            case "any_log":
+                return itemId.endsWith("_log") || itemId.endsWith("_wood");
+            case "any_planks":
+                return itemId.endsWith("_planks");
+            case "any_coal":
+                return itemId.equals("minecraft:coal") || itemId.equals("minecraft:charcoal");
+            default:
+                break;
+        }
         if (selector.startsWith("#")) {
             switch (selector) {
                 case "#planks":

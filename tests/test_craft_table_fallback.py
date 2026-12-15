@@ -43,6 +43,7 @@ def _craft_pickaxe(monkeypatch, client, opens):
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     carried = {"minecraft:stick": 2, "minecraft:iron_ingot": 3}  # no table carried
     monkeypatch.setattr(inventory, "count_item", lambda _c, item: carried.get(item, 0))
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(carried))
     monkeypatch.setattr(inventory, "_wait_craft_result", lambda _c, item, _target: bool(made))
     monkeypatch.setattr(
         harness_ops, "ensure_crafting_table_open",

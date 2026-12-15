@@ -13,6 +13,7 @@ from tests.test_furnace_bank import COBBLE, Site, _signals, _state
 SEEDS, CARROT, OAK_SAPLING = "minecraft:wheat_seeds", "minecraft:carrot", "minecraft:oak_sapling"
 MEAL, COMPOSTER = composting.BONE_MEAL, composting.COMPOSTER
 OAK_PLANKS, OAK_SLAB = "minecraft:oak_planks", "minecraft:oak_slab"
+BIRCH_PLANKS, BIRCH_SLAB = "minecraft:birch_planks", "minecraft:birch_slab"
 BIN_ORIGIN = (90, 64, 110)
 BUILT = {composting.KEY: {"origin": list(BIN_ORIGIN), "finished": True}}
 
@@ -120,30 +121,79 @@ def test_a_bin_that_will_not_empty_stops_the_visit(monkeypatch):
 
 # --- building -------------------------------------------------------------------------
 
-def test_the_bin_is_built_with_a_composter_crafted_from_slabs(monkeypatch):
-    site = Site(monkeypatch, pack={COBBLE: 10, OAK_PLANKS: 6}, home={COBBLE: 100})
-    crafted = []
+def _mock_slab_crafting(monkeypatch, site, crafted):
+    slabs = {OAK_SLAB: OAK_PLANKS, BIRCH_SLAB: BIRCH_PLANKS}
 
     def craft(_c, item, qty, **_k):
-        crafted.append(item)
-        if item == OAK_SLAB and site.pack.get(OAK_PLANKS, 0) >= 6:
-            site.pack[OAK_PLANKS] -= 6
-            site.pack[OAK_SLAB] = 12
-        if item == COMPOSTER and site.pack.get(OAK_SLAB, 0) >= 7:
-            site.pack[OAK_SLAB] -= 7
-            site.pack[COMPOSTER] = 1
+        crafted.append((item, qty))
+        while site.pack.get(item, 0) < qty:
+            if item in slabs:
+                plank = slabs[item]
+                assert site.pack.get(plank, 0) >= 3
+                site.pack[plank] -= 3
+                site.pack[item] = site.pack.get(item, 0) + 6
+            else:
+                assert item == COMPOSTER
+                missing = 7
+                for slab in slabs:
+                    taken = min(missing, site.pack.get(slab, 0))
+                    site.pack[slab] = site.pack.get(slab, 0) - taken
+                    missing -= taken
+                assert not missing
+                site.pack[item] = site.pack.get(item, 0) + 1
         return site.pack.get(item, 0) >= qty
 
     monkeypatch.setattr(resources, "_craft_with_table", craft)
-    monkeypatch.setattr(inventory, "_ensure_raw_planks", lambda *_a: True)
+
+    def gather(*_args):
+        pytest.fail("the carried slabs and plank batches already suffice")
+
+    monkeypatch.setattr(inventory, "_ensure_raw_planks", gather)
+
+
+def test_the_bin_is_built_with_a_composter_crafted_from_slabs(monkeypatch):
+    site = Site(monkeypatch, pack={COBBLE: 10, OAK_PLANKS: 6}, home={COBBLE: 100})
+    crafted = []
+    _mock_slab_crafting(monkeypatch, site, crafted)
     state = _state()
     for _ in range(3):
         composting.run_composting(site.client, state)
         if composting.built(state):
             break
     origin = blueprint.origin_of(state, composting.KEY)
-    assert composting.built(state) and crafted == [OAK_SLAB, COMPOSTER]
+    assert composting.built(state) and crafted == [(OAK_SLAB, 12), (COMPOSTER, 1)]
     assert site.block(composting.bin_cell(origin)) == COMPOSTER
+
+
+@pytest.mark.parametrize("pack,wanted,expected", [
+    ({OAK_SLAB: 4, BIRCH_SLAB: 3}, 1, [(COMPOSTER, 1)]),
+    ({OAK_SLAB: 1, BIRCH_PLANKS: 3}, 1, [(BIRCH_SLAB, 6), (COMPOSTER, 1)]),
+    ({OAK_PLANKS: 3, BIRCH_PLANKS: 3}, 1, [(BIRCH_SLAB, 6), (OAK_SLAB, 6), (COMPOSTER, 1)]),
+    ({COMPOSTER: 1, OAK_SLAB: 2, OAK_PLANKS: 6}, 3, [(OAK_SLAB, 14), (COMPOSTER, 3)]),
+])
+def test_composter_materials_use_existing_and_mixed_wood(monkeypatch, pack, wanted, expected):
+    site = Site(monkeypatch, pack=pack)
+    crafted = []
+    _mock_slab_crafting(monkeypatch, site, crafted)
+    assert composting.supply_composter(site.client, _state(), COMPOSTER, wanted) == wanted
+    assert sorted(crafted) == sorted(expected)
+
+
+def test_composter_prepares_more_planks_if_mixed_stock_cannot_make_a_slab_batch(monkeypatch):
+    site = Site(monkeypatch, pack={OAK_PLANKS: 2, BIRCH_PLANKS: 2})
+    crafted = []
+    _mock_slab_crafting(monkeypatch, site, crafted)
+    plank_targets = []
+
+    def prepare(_client, target):
+        plank_targets.append(target)
+        site.pack[OAK_PLANKS] += 4
+        return True
+
+    monkeypatch.setattr(inventory, "_ensure_raw_planks", prepare)
+    assert composting.supply_composter(site.client, _state(), COMPOSTER, 1) == 1
+    assert plank_targets == [5]
+    assert crafted == [(OAK_SLAB, 12), (COMPOSTER, 1)]
 
 
 # --- choosing a pass -----------------------------------------------------------------

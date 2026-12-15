@@ -9,7 +9,9 @@ from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
 from ..state_manager import Phase, StateManager
 from ...common import TaskResult, SequentialTask, ActionTask, harness_ops
+from ...common.crafting_engine import manual_spec
 from ...common.inventory import (
+    _craft_known_grid,
     craft,
     count_item,
     deposit_excess_to_chest,
@@ -1075,60 +1077,34 @@ class EnchantingPipelineHandler(PhaseHandler):
         if current >= target:
             return True
         cane = count_item(client, "minecraft:sugar_cane")
-        craftable = min(target - current, (cane // 3) * 3)
-        if craftable > 0:
-            client.transport.dispatch("close_screen", {})
-            craft(client, "minecraft:paper", craftable)
-        if count_item(client, "minecraft:paper") >= target:
-            return True
-
-        current = count_item(client, "minecraft:paper")
-        cane = count_item(client, "minecraft:sugar_cane")
-        recipes = min(
-            (target - current + 2) // 3,
-            cane // 3,
-        )
-        if recipes > 0 and harness_ops.ensure_crafting_table_open(client):
-            harness_ops.craft_recipe_manual(
-                client,
-                "minecraft:paper",
-                [
-                    ("minecraft:sugar_cane", 1),
-                    ("minecraft:sugar_cane", 2),
-                    ("minecraft:sugar_cane", 3),
-                ],
-                crafts=recipes,
-                output_per_recipe=3,
+        recipes = min((target - current + 2) // 3, cane // 3)
+        if recipes > 0:
+            self._craft_catalog_batch(
+                client, "minecraft:paper", {"minecraft:sugar_cane": cane}, recipes
             )
         return count_item(client, "minecraft:paper") >= target
 
-    def _craft_books(self, client, target: int = 46) -> bool:
-        """Craft all shelf/table books with an explicit shapeless layout."""
-        current = count_item(client, "minecraft:book")
-        if current >= target:
-            return True
-        craft(client, "minecraft:book", target - current)
-        current = count_item(client, "minecraft:book")
-        if current >= target:
-            return True
-        recipes = min(
-            target - current,
-            count_item(client, "minecraft:paper") // 3,
-            count_item(client, "minecraft:leather"),
-        )
-        if recipes <= 0 or not harness_ops.ensure_crafting_table_open(client):
+    @staticmethod
+    def _craft_catalog_batch(client, item_id, counts, recipes=1) -> bool:
+        spec = manual_spec(item_id, counts)
+        if spec is None or not harness_ops.ensure_crafting_table_open(client):
             return False
-        harness_ops.craft_recipe_manual(
-            client,
-            "minecraft:book",
-            [
-                ("minecraft:paper", 1),
-                ("minecraft:paper", 2),
-                ("minecraft:paper", 3),
-                ("minecraft:leather", 4),
-            ],
-            crafts=recipes,
+        return harness_ops.craft_recipe_manual(
+            client, item_id, spec["placements"], crafts=recipes, output_per_recipe=spec["output"]
         )
+
+    def _craft_books(self, client, target: int = 46) -> bool:
+        current = count_item(client, "minecraft:book")
+        if current >= target:
+            return True
+        paper = count_item(client, "minecraft:paper")
+        leather = count_item(client, "minecraft:leather")
+        recipes = min(target - current, paper // 3, leather)
+        if recipes > 0:
+            self._craft_catalog_batch(
+                client, "minecraft:book",
+                {"minecraft:paper": paper, "minecraft:leather": leather}, recipes,
+            )
         return count_item(client, "minecraft:book") >= target
 
     def _craft_enchanting_table(self, client, state: StateManager) -> bool:
@@ -1204,21 +1180,7 @@ class EnchantingPipelineHandler(PhaseHandler):
         if missing:
             print(f"  Enchanting table inputs still missing: {missing}")
             return False
-        if not harness_ops.ensure_crafting_table_open(client):
-            return False
-        harness_ops.craft_recipe_manual(
-            client,
-            "minecraft:enchanting_table",
-            [
-                ("minecraft:book", 2),
-                ("minecraft:diamond", 4),
-                ("minecraft:obsidian", 5),
-                ("minecraft:diamond", 6),
-                ("minecraft:obsidian", 7),
-                ("minecraft:obsidian", 8),
-                ("minecraft:obsidian", 9),
-            ],
-        )
+        self._craft_catalog_batch(client, "minecraft:enchanting_table", requirements)
         return count_item(client, "minecraft:enchanting_table") >= 1
 
     def _mine_obsidian(
@@ -1311,23 +1273,7 @@ class EnchantingPipelineHandler(PhaseHandler):
             return False
         if not harness_ops.ensure_crafting_table_open(client):
             return False
-        harness_ops.craft_recipe_manual(
-            client,
-            "minecraft:bookshelf",
-            [
-                ("#planks", 1),
-                ("#planks", 2),
-                ("#planks", 3),
-                ("minecraft:book", 4),
-                ("minecraft:book", 5),
-                ("minecraft:book", 6),
-                ("#planks", 7),
-                ("#planks", 8),
-                ("#planks", 9),
-            ],
-            crafts=recipes,
-        )
-        return count_item(client, "minecraft:bookshelf") >= target
+        return _craft_known_grid(client, "minecraft:bookshelf", target)
 
     def _ensure_bookshelf_planks(
         self,
@@ -1370,35 +1316,11 @@ class EnchantingPipelineHandler(PhaseHandler):
             shortfall = target - sum(
                 count_item(client, item_id) for item_id in PLANK_ITEMS
             )
-            if shortfall <= 0:
-                break
-            craft(client, plank_id, min(shortfall, log_count * 4))
-
-        planks = sum(count_item(client, item_id) for item_id in PLANK_ITEMS)
-        if planks >= target:
-            return True
-
-        # Recipe listing is absent on the live client; explicitly convert any
-        # remaining logs one recipe at a time if bridge crafting no-ops.
-        for log_id, plank_id in LOG_TO_PLANKS.items():
-            log_count = count_item(client, log_id)
-            if log_count <= 0:
-                continue
-            shortfall = target - sum(
-                count_item(client, item_id) for item_id in PLANK_ITEMS
-            )
             recipes = min(log_count, (shortfall + 3) // 4)
             if recipes <= 0:
                 break
-            if not harness_ops.ensure_crafting_table_open(client):
+            if not self._craft_catalog_batch(client, plank_id, {log_id: log_count}, recipes):
                 return False
-            harness_ops.craft_recipe_manual(
-                client,
-                plank_id,
-                [(log_id, 1)],
-                crafts=recipes,
-                output_per_recipe=4,
-            )
         return sum(count_item(client, item_id) for item_id in PLANK_ITEMS) >= target
 
     def _gather_sugar_cane(

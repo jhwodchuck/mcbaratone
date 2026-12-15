@@ -87,6 +87,7 @@ jacocoTestReport {
 
 processResources {
     inputs.property "version", project.version
+    from("../src/baritone_client/common/crafting_recipes.json")
 
     filesMatching("fabric.mod.json") {
         expand "version": project.version
@@ -128,6 +129,12 @@ tasks.register("verifyBridgeJarContents") {
             throw new GradleException(
                 "Bridge JAR is missing baritone-api-bridge.accesswidener"
             )
+        }
+        def recipeCatalog = zipTree(bridgeJar).matching {
+            include "crafting_recipes.json"
+        }
+        if (recipeCatalog.isEmpty()) {
+            throw new GradleException("Bridge JAR is missing crafting_recipes.json")
         }
         def mixinConfig = zipTree(bridgeJar).matching {
             include "baritone-api-bridge.mixins.json"

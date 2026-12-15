@@ -72,6 +72,15 @@ def test_whole_bill_and_exact_reserve(home, needed, raw):
     assert home.actions == actions
 
 
+def test_barrel_uses_mixed_planks_and_crafts_a_matching_slab_batch(home):
+    initial = m._counts(home.pack)
+    for item, count in items(oak_planks=3, birch_planks=2, spruce_planks=2, jungle_planks=2).items():
+        home.add(item, count)
+    assert m.supply(home, STATE, items(barrel=1))
+    assert home.actions == [MC + "oak_slab", MC + "barrel"]
+    assert m._counts(home.pack) == initial + items(oak_slab=4, barrel=1)
+
+
 @pytest.mark.parametrize("issue", ["locked", "false_success"])
 def test_stop_after_one_uncertain_recipe(home, issue):
     home.add(MC + "oak_planks", 8)

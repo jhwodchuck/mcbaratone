@@ -1858,18 +1858,12 @@ def test_craft_with_table_stops_when_stone_material_unavailable(monkeypatch):
     assert not any(route == "interact_block" for route, _p in client.transport.calls)
 
 
-def test_every_manual_grid_recipe_has_an_ensure_supplies_strategy():
-    # ensure_supplies skips items without a handler and burns its whole
-    # timeout; every manually craftable progression recipe must be reachable
-    # (end_game requires {"minecraft:ender_eye": 12} through this exact path).
-    from baritone_client.common.inventory import _MANUAL_GRID_RECIPES
+def test_progression_recipes_keep_explicit_ensure_supplies_strategies():
+    from baritone_client.common.crafting_engine import RECIPES
 
-    missing = [
-        item_id
-        for item_id in _MANUAL_GRID_RECIPES
-        if item_id not in resources.DEFAULT_REQUIREMENT_STRATEGIES
-    ]
-    assert missing == []
+    assert set(resources._PROGRESSION_CRAFT_ITEMS) <= RECIPES.keys()
+    assert set(resources._PROGRESSION_CRAFT_ITEMS) <= resources.DEFAULT_REQUIREMENT_STRATEGIES.keys()
+    assert "minecraft:diamond_block" not in resources.DEFAULT_REQUIREMENT_STRATEGIES
 
 
 def test_craft_strategies_treat_their_quantity_as_a_shortfall(monkeypatch):

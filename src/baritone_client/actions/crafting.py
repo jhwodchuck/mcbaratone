@@ -3,26 +3,11 @@ Crafting action implementation.
 """
 
 import time
-from typing import Dict, List, Optional, Any
-
-from baritone_client.core.interfaces import ActionContext, ActionResult
 from baritone_client.actions.base import BaseAction
 from baritone_client.actions.inventory import InventoryAction
 from baritone_client.actions.movement import MovementAction
-from baritone_client.common.inventory import ensure_tool_sticks
-
-# Import helper for safety check if available, or re-implement
-try:
-    from baritone_client.common.base import is_position_safe
-except ImportError:
-    is_position_safe = lambda c, x, y, z: True # Fallback
-
-# Battle-tested primitives from the functional-test harness (placement with
-# repositioning/retries, manual grid crafting that works without recipe
-# listing). Optional: everything degrades to native logic when absent.
-from baritone_client.common import harness_ops
-
-_PLANK_WOODS = ["oak", "spruce", "birch", "dark_oak", "acacia", "jungle", "mangrove", "cherry"]
+from baritone_client.common import harness_ops, inventory
+from baritone_client.core.interfaces import ActionContext, ActionResult
 
 
 class CraftingAction(BaseAction):
@@ -35,111 +20,9 @@ class CraftingAction(BaseAction):
     def execute(self, context: ActionContext) -> ActionResult:
         return ActionResult.fail("CraftingAction requires a specific method call")
 
-    def _family_count(self, context: ActionContext, item_id: str) -> int:
-        """
-        Count an item for craft verification. Plank requests are counted
-        across all wood types: the bridge crafts from whatever logs are in
-        inventory (asking for oak_planks with birch logs yields birch_planks).
-        """
-        if item_id.split(":")[-1].endswith("_planks"):
-            return sum(
-                self.inventory.count_item(context, f"minecraft:{w}_planks")
-                for w in _PLANK_WOODS
-            )
-        return self.inventory.count_item(context, item_id)
-
-    def _wait_family_count(self, context: ActionContext, item_id: str, target: int, timeout: float = 6.0) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self._family_count(context, item_id) >= target:
-                return True
-            time.sleep(0.5)
-        return False
-
     def craft(self, context: ActionContext, item_id: str, count: int = 1) -> bool:
-        """
-        Craft an item, verified by inventory delta (a bare status=ok reply
-        does not mean anything appeared - the 1.21.4 client has no recipe
-        listing, so crafting silently no-ops in several situations).
-
-        Fallback chain: bridge "craft" -> "auto_craft" -> manual grid clicks
-        for tools (via the harness library, requires/opens a crafting table).
-        """
-        if not ensure_tool_sticks(context.client, item_id, count):
-            print(f"  craft: could not prepare stick dependency for {item_id}")
-            return False
-
-        before = self._family_count(context, item_id)
-        target = before + count
-
-        # The 1.21.8 bridge's native tool crafting is not merely unreliable:
-        # it can leave a malformed recipe in the table (for a pickaxe we have
-        # observed two materials across the top, one stick in the centre, and
-        # the third material in the bottom-centre slot).  Do not let that
-        # corrupt the grid before invoking the known-good click sequence.
-        manual = self._manual_fallback_for(item_id)
-        is_tool = harness_ops.parse_tool_id(item_id) is not None
-        if harness_ops.available() and manual is not None and is_tool:
-            print(f"  craft: using verified manual grid crafting for {item_id}...")
-            state = self.run_command(context, "get_state", {})
-            if not state.get("has_gui") and not self.ensure_crafting_table(context):
-                print("  craft: could not open a crafting table for manual crafting")
-                return False
-            try:
-                return bool(manual(context.client))
-            except Exception as e:
-                print(f"  manual grid craft failed for {item_id}: {e}")
-                return False
-
-        try:
-            self.run_command(context, "craft", {"item": item_id, "count": count})
-        except Exception as e:
-            print(f"  craft dispatch failed for {item_id}: {e}")
-        if self._wait_family_count(context, item_id, target):
-            return True
-
-        try:
-            self.run_command(context, "auto_craft", {"item": item_id, "quantity": count})
-        except Exception as e:
-            print(f"  auto_craft dispatch failed for {item_id}: {e}")
-        if self._wait_family_count(context, item_id, target, timeout=8.0):
-            return True
-
-        if harness_ops.available() and manual is not None:
-            print(f"  craft: falling back to manual grid crafting for {item_id}...")
-            if item_id.split(":")[-1] == "crafting_table":
-                self.run_command(context, "close_screen", {})
-            else:
-                state = self.run_command(context, "get_state", {})
-                if not state.get("has_gui") and not self.ensure_crafting_table(context):
-                    print("  craft: could not open a crafting table for manual crafting")
-                    return False
-            try:
-                if manual(context.client):
-                    return True
-            except Exception as e:
-                print(f"  manual grid craft failed for {item_id}: {e}")
-
-        print(f"  craft: all methods failed for {item_id} (have {self._family_count(context, item_id)}, wanted {target})")
-        return False
-
-    @staticmethod
-    def _manual_fallback_for(item_id: str):
-        """Manual grid-click fallback for recipes the harness knows by hand."""
-        name = item_id.split(":")[-1]
-        if harness_ops.parse_tool_id(item_id):
-            return lambda client: harness_ops.craft_tool_manual(client, item_id)
-        if name.endswith("_bed"):
-            return lambda client: harness_ops.craft_bed_manual(client, item_id)
-        if name.endswith("_door"):
-            return lambda client: harness_ops.craft_door_manual(client, item_id)
-        if name == "chest":
-            return lambda client: harness_ops.craft_chest_manual(client)
-        if name == "furnace":
-            return lambda client: harness_ops.craft_furnace_manual(client)
-        if name == "crafting_table":
-            return lambda client: harness_ops.craft_crafting_table_manual(client)
-        return None
+        """Craft additional items through the shared verified inventory path."""
+        return inventory.craft(context.client, item_id, count)
 
     def place_block(self, context: ActionContext, x: int, y: int, z: int, item_id: str) -> bool:
         """Place a block at specified coordinates."""
