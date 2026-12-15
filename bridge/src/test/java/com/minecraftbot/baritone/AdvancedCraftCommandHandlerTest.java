@@ -1,8 +1,6 @@
 package com.minecraftbot.baritone;
 
-import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -11,36 +9,50 @@ class AdvancedCraftCommandHandlerTest {
         assertEquals("craft_advanced", new AdvancedCraftCommandHandler().getCommandName());
     }
 
-    @Test void plansIntermediateItemsBeforeTarget() {
-        var stock = new HashMap<String, Integer>();
-        stock.put("minecraft:oak_log", 2);
-        var steps = new ArrayList<AdvancedCraftCommandHandler.Step>();
-        AdvancedCraftCommandHandler.plan("minecraft:wooden_pickaxe", 1, stock, steps, new HashSet<>());
-        assertEquals("minecraft:wooden_pickaxe", steps.getLast().item());
-        assertTrue(steps.stream().anyMatch(s -> s.item().equals("minecraft:oak_planks")));
-        assertTrue(steps.stream().anyMatch(s -> s.item().equals("minecraft:stick")));
-        assertTrue(stock.values().stream().allMatch(n -> n >= 0));
+    @Test void acceptsOnlyBoundedDirectRequests() {
+        var planks = CraftingRecipes.get("oak_planks");
+        assertNull(AdvancedCraftCommandHandler.validate("oak_planks", 12, planks));
+        assertTrue(AdvancedCraftCommandHandler.validate("oak_planks", 13, planks).contains("batch limit"));
+        assertTrue(AdvancedCraftCommandHandler.validate("oak_planks", 0, planks).contains("positive quantity"));
+        assertTrue(AdvancedCraftCommandHandler.validate("missing", 1, null).contains("Unknown recipe"));
     }
 
-    @Test void plansUsingAvailableBirchPlanks() {
-        var stock = new HashMap<String, Integer>();
-        stock.put("minecraft:birch_planks", 6);
-        var steps = new ArrayList<AdvancedCraftCommandHandler.Step>();
-        AdvancedCraftCommandHandler.plan("minecraft:composter", 1, stock, steps, new HashSet<>());
-        assertEquals("minecraft:composter", steps.getLast().item());
-        assertEquals(2, steps.stream().filter(s -> s.item().equals("minecraft:birch_slab")).count());
-        assertEquals(5, stock.get("minecraft:birch_slab"));
-        assertEquals(0, stock.get("minecraft:birch_planks"));
-        assertTrue(stock.values().stream().allMatch(n -> n >= 0));
+    @Test void preservesPartialCraftEvidence() {
+        var data = new JsonObject();
+        data.addProperty("crafted", true);
+        data.addProperty("count", 4);
+        data.addProperty("retry_safe", false);
+        data.addProperty("error", "Missing ingredients");
+        CommandResult partial = AdvancedCraftCommandHandler.summarize(CommandResult.success(data), 5);
+
+        assertFalse(partial.isSuccess());
+        assertEquals("Missing ingredients", partial.getErrorMessage());
+        assertEquals(4, partial.getData().get("count").getAsInt());
+        assertEquals(0, partial.getData().get("steps_completed").getAsInt());
+        assertFalse(partial.getData().get("retry_safe").getAsBoolean());
     }
 
-    @Test void missingIngredientsLeaveStockUnchanged() {
-        var stock = new HashMap<String, Integer>();
-        stock.put("minecraft:oak_log", 1);
-        var steps = new ArrayList<AdvancedCraftCommandHandler.Step>();
-        assertThrows(IllegalArgumentException.class, () ->
-                AdvancedCraftCommandHandler.plan("minecraft:diamond_pickaxe", 1, stock, steps, new HashSet<>()));
-        assertEquals(1, stock.get("minecraft:oak_log"));
-        assertTrue(steps.isEmpty());
+    @Test void countsVerifiedDirectCraftAsOneStep() {
+        var data = new JsonObject();
+        data.addProperty("crafted", true);
+        data.addProperty("count", 8);
+        CommandResult complete = AdvancedCraftCommandHandler.summarize(CommandResult.success(data), 5);
+
+        assertTrue(complete.isSuccess());
+        assertEquals(1, complete.getData().get("steps_completed").getAsInt());
+        assertEquals(1, complete.getData().get("total_steps").getAsInt());
+        assertEquals(8, complete.getData().get("count").getAsInt());
+    }
+
+    @Test void acceptsAnEfficientVariantAndSelectsItWhenNeeded() {
+        var basic = new CraftingRecipes.Variant(1, java.util.List.of(
+                java.util.List.of("minecraft:oak_log"), java.util.List.of(),
+                java.util.List.of(), java.util.List.of()));
+        var efficient = new CraftingRecipes.Variant(4, basic.grid());
+        var recipe = new CraftingRecipes.Recipe("minecraft:oak_planks", java.util.List.of(basic, efficient));
+
+        assertNull(AdvancedCraftCommandHandler.validate("oak_planks", 12, recipe));
+        var stock = java.util.Map.of("minecraft:oak_log", 3);
+        assertEquals(efficient, recipe.select(stock, false, 4).variant());
     }
 }

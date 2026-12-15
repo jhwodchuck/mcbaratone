@@ -10,6 +10,7 @@ import org.slf4j.LoggerFactory;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -21,6 +22,7 @@ import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.CraftingMenu;
 import net.minecraft.world.inventory.InventoryMenu;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.crafting.display.SlotDisplayContext;
 
 /**
  * Bridge primitive that executes a full recipe click choreography in-process.
@@ -113,6 +115,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         int collectionMatches;
         boolean mutated;
         int inventoryBefore;
+        ExactRecipePlacement bookPlacement;
 
         RecipeExecution(Minecraft client, AbstractContainerMenu handler,
                         int gridEnd, int invStart, List<Placement> placements,
@@ -159,12 +162,16 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         }
 
         JsonArray placementsJson = params.getAsJsonArray("placements");
-        if (placementsJson.size() == 0) {
+        if (placementsJson.size() > 9) {
+            return CompletableFuture.completedFuture(CommandResult.error("At most nine placements are allowed"));
+        }
+        if (placementsJson.isEmpty()) {
             return CompletableFuture.completedFuture(
                     CommandResult.error("'placements' array is empty"));
         }
 
         List<Placement> placements = new ArrayList<>();
+        var occupied = new HashSet<Integer>();
         for (JsonElement elem : placementsJson) {
             if (!elem.isJsonObject()) {
                 return CompletableFuture.completedFuture(
@@ -175,9 +182,13 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                 return CompletableFuture.completedFuture(
                         CommandResult.error("Each placement requires 'selector' and 'grid_slot'"));
             }
-            placements.add(new Placement(
-                    p.get("selector").getAsString(),
-                    p.get("grid_slot").getAsInt()));
+            String selector = p.get("selector").getAsString();
+            int slot = SelectEnchantmentCommandHandler.integer(p, "grid_slot");
+            if (selector.isBlank() || slot < 1 || slot > 9 || !occupied.add(slot)) {
+                return CompletableFuture.completedFuture(CommandResult.error(
+                        "Placements require a nonempty selector and a unique crafting grid slot"));
+            }
+            placements.add(new Placement(selector, slot));
         }
 
         String expectedOutput = params.has("expected_output")
@@ -260,11 +271,17 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
                     return;
                 }
 
+                int gridEnd = isTable ? 10 : 5;
+                if (placements.stream().anyMatch(placement -> placement.gridSlot >= gridEnd)) {
+                    result.complete(CommandResult.error("Placement slot is outside the open crafting grid"));
+                    return;
+                }
+
                 activeRecipe = result;
                 RecipeExecution execution = new RecipeExecution(
                         client,
                         handler,
-                        isTable ? 10 : 5,
+                        gridEnd,
                         isTable ? 10 : 9,
                         placements,
                         expectedOutput,
@@ -294,6 +311,7 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             return;
         }
 
+        execution.bookPlacement = null;
         if (!execution.handler.getCarried().isEmpty()) {
             completeFailure(execution, "Crafting requires an empty cursor");
             return;
@@ -325,6 +343,11 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             occupied[slot] = true;
         }
 
+        if (placeFromBook(execution, placements)) {
+            waitForOutput(execution);
+            return;
+        }
+
         for (Placement placement : placements) {
             int sourceSlot = findSource(
                     execution.handler,
@@ -351,7 +374,71 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             }
         }
 
-        execution.inventoryBefore = countInventoryItem(execution.client, execution.expectedOutput);
+        waitForOutput(execution);
+    }
+
+    private static boolean placeFromBook(RecipeExecution execution, List<Placement> placements) {
+        var client = execution.client;
+        if (client.level == null || client.getConnection() == null || execution.expectedOutput.isBlank()
+                || execution.expectedCount < 1) return false;
+
+        Map<Integer, String> requested = new HashMap<>();
+        Map<String, Integer> needed = new HashMap<>();
+        for (var placement : placements) {
+            // Tag selectors must use the explicit allocation so the server cannot choose a substitute.
+            if (!placement.selector.contains(":") || placement.selector.startsWith("#")) return false;
+            requested.put(placement.gridSlot, placement.selector);
+            needed.merge(placement.selector, 1, Integer::sum);
+        }
+        if (!nativeIngredientsAvailable(execution, needed)) return false;
+
+        int menuWidth = execution.gridEnd == 10 ? 3 : 2;
+        var context = SlotDisplayContext.fromLevel(client.level);
+        for (var group : client.player.getRecipeBook().getCollections()) {
+            for (var entry : group.getRecipes()) {
+                var display = RecipeCommandHandler.describe(entry, context, execution.expectedOutput);
+                if (display == null) continue;
+                var match = ExactRecipePlacement.match(display, execution.expectedCount, requested, menuWidth);
+                if (match == null) continue;
+                InventoryMutationLease.hold(client);
+                execution.bookPlacement = match;
+                execution.mutated = true;
+                client.gameMode.handlePlaceRecipe(execution.syncId, entry.id(), false);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean nativeIngredientsAvailable(RecipeExecution execution, Map<String, Integer> needed) {
+        var inventory = execution.client.player.getInventory();
+        Map<String, Integer> remaining = new HashMap<>(needed);
+        for (int slot = 0; slot < inventory.getContainerSize(); slot++) {
+            var stack = inventory.getItem(slot);
+            if (stack.isEmpty()) continue;
+            String item = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
+            if (!needed.containsKey(item)) continue;
+            // Native placement chooses its own source slots. Keep customized inputs out of that choice.
+            if (!plainIngredient(stack)) return false;
+            if (slot < 36) remaining.merge(item, -stack.getCount(), Integer::sum);
+        }
+        return remaining.values().stream().allMatch(count -> count <= 0);
+    }
+
+    private static boolean observedBookPlacement(RecipeExecution execution) {
+        if (execution.bookPlacement == null) return true;
+        if (!execution.handler.getCarried().isEmpty()) return false;
+        Map<Integer, String> actual = new HashMap<>();
+        for (int slot = execution.gridStart; slot < execution.gridEnd; slot++) {
+            var stack = execution.handler.getSlot(slot).getItem();
+            if (stack.isEmpty()) continue;
+            if (stack.getCount() != 1 || !plainIngredient(stack)) return false;
+            actual.put(slot, BuiltInRegistries.ITEM.getKey(stack.getItem()).toString());
+        }
+        return execution.bookPlacement.matches(actual);
+    }
+
+    private static void waitForOutput(RecipeExecution execution) {
         execution.outputPolls = 0;
         scheduleOnMainThread(execution, () -> pollOutput(execution),
                 OUTPUT_POLL_DELAY_MS);
@@ -361,7 +448,9 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         Map<String, Integer> inventory = inventoryCounts(
                 execution.handler, execution.invStart, execution.invEnd);
         int menuWidth = execution.gridEnd == 10 ? 3 : 2;
-        var selection = execution.knownRecipe.select(inventory, menuWidth == 3);
+        int minimumYield = Math.ceilDiv(execution.requested - execution.itemsCompleted,
+                execution.maxCrafts - execution.craftsCompleted);
+        var selection = execution.knownRecipe.select(inventory, menuWidth == 3, minimumYield);
         if (selection == null) {
             return null;
         }
@@ -420,11 +509,13 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
         boolean outputReady = !outputStack.isEmpty()
                 && (execution.expectedOutput.isEmpty()
                     || (actualOutputId.equals(execution.expectedOutput)
-                        && (execution.knownRecipe == null
+                        && (execution.knownRecipe == null && execution.bookPlacement == null
                             ? actualOutputCount >= execution.expectedCount
                             : actualOutputCount == execution.expectedCount)));
 
-        if (outputReady && execution.outputPolls >= OUTPUT_SETTLE_POLL_MIN) {
+        if (outputReady && observedBookPlacement(execution) && execution.outputPolls >= OUTPUT_SETTLE_POLL_MIN) {
+            execution.inventoryBefore = countInventoryItem(execution.client, execution.expectedOutput);
+            execution.mutated = true;
             execution.client.gameMode.handleContainerInput(
                     execution.syncId, 0, 0, ContainerInput.QUICK_MOVE,
                     execution.client.player);
@@ -442,8 +533,8 @@ public class PlaceRecipeCommandHandler extends AsyncCommandHandler {
             return;
         }
 
-        if (execution.knownRecipe != null) {
-            completeFailure(execution, "Crafting did not produce the expected output");
+        if (execution.knownRecipe != null || execution.bookPlacement != null) {
+            completeFailure(execution, "Crafting did not produce the expected output or ingredients");
             return;
         }
 

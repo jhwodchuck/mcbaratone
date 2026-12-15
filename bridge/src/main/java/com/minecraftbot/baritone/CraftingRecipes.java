@@ -24,8 +24,12 @@ final class CraftingRecipes {
 
     record Recipe(String item, List<Variant> variants) {
         Selection select(Map<String, Integer> inventory, boolean tableAvailable) {
+            return select(inventory, tableAvailable, 1);
+        }
+
+        Selection select(Map<String, Integer> inventory, boolean tableAvailable, int minimumYield) {
             for (Variant variant : variants) {
-                if (variant.requiresTable() && !tableAvailable) {
+                if (variant.output() < minimumYield || (variant.requiresTable() && !tableAvailable)) {
                     continue;
                 }
                 String[] assigned = variant.allocate(inventory);

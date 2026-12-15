@@ -79,11 +79,11 @@ class PlaceRecipeCommandHandlerTest {
     }
 
     @Test
-    void interruptedAdvancedPlanNeverInvitesReplay() {
-        var data = AdvancedCraftCommandHandler.interruptedPlan(2, "collection unknown").getData();
+    void unknownAdvancedCraftNeverInvitesReplay() {
+        var data = AdvancedCraftCommandHandler.summarize(null, 1).getData();
         assertFalse(data.get("success").getAsBoolean());
         assertFalse(data.get("retry_safe").getAsBoolean());
-        assertEquals(2, data.get("steps_completed").getAsInt());
+        assertEquals(0, data.get("steps_completed").getAsInt());
     }
 
     @Test

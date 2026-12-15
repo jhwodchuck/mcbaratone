@@ -131,8 +131,11 @@ public class AutoCraftCommandHandler extends AsyncCommandHandler {
         if (client.player == null) {
             return CommandResult.error("Player not available");
         }
-        target = CraftingRecipes.normalize(target);
-        Map<String, Integer> inventory = PlaceRecipeCommandHandler.craftingInventory(client);
+        return estimateDirectCraft(CraftingRecipes.normalize(target), quantity,
+                PlaceRecipeCommandHandler.craftingInventory(client));
+    }
+
+    static CommandResult estimateDirectCraft(String target, int quantity, Map<String, Integer> inventory) {
         int needed = Math.max(0, quantity - inventory.getOrDefault(target, 0));
         CraftingRecipes.Recipe recipe = CraftingRecipes.get(target);
         JsonObject data = new JsonObject();
@@ -144,24 +147,11 @@ public class AutoCraftCommandHandler extends AsyncCommandHandler {
         JsonArray steps = new JsonArray();
         int totalCost = 0;
         if (cost == null) {
-            // Use the same dependency plan as craft_advanced without issuing clicks.
-            var plan = new ArrayList<AdvancedCraftCommandHandler.Step>();
-            try {
-                AdvancedCraftCommandHandler.plan(target, needed, new HashMap<>(inventory),
-                        plan, new java.util.HashSet<>());
-            } catch (IllegalArgumentException | IllegalStateException e) {
-                data.addProperty("optimized", false);
-                data.addProperty("error", e.getMessage());
-                return CommandResult.success(data);
-            }
-            for (var operation : plan) {
-                JsonObject step = new JsonObject();
-                step.addProperty("item", operation.item());
-                step.addProperty("quantity", operation.quantity());
-                step.addProperty("cost", operation.cost());
-                totalCost += operation.cost();
-                steps.add(step);
-            }
+            data.addProperty("optimized", false);
+            data.addProperty("needs_python_plan", true);
+            data.addProperty("target_item", target);
+            data.addProperty("target_quantity", quantity);
+            return CommandResult.success(data);
         } else if (cost.output() > 0) {
             JsonObject step = new JsonObject();
             step.addProperty("item", target);

@@ -96,11 +96,28 @@ for brewing, enchanting, crafting, and validation examples.
 | `throw_item` | Discard slot, optionally all. Irreversible once items are lost. |
 | `get_recipes` | Read unlocked shaped and shapeless crafting displays. Optional exact output filter and limit. |
 | `click_recipe` | Place one display_id matching recipe output into an empty crafting grid using sync_id. |
-| `place_recipe` | Use explicit placements, crafts, expected_output and expected_count. |
+| `place_recipe` | Provide exact ingredient placements, expected_output, expected_count and up to three crafts. See recipe execution below. |
 | `craft` | Request item and count or recipe identifier. Confirm the inventory delta. |
-| `auto_craft` | Use action with item or recipe_id and quantity. Check supported recipes. |
-| `craft_advanced` | Request item and quantity. Inspect actual outputs. |
+| `auto_craft` | Use craft, discover, queue, status or clear. Craft runs a direct catalog recipe using item or recipe_id and quantity. |
+| `craft_advanced` | Run one direct catalog recipe using item, quantity and optional use_workbench. The request can include up to three craft batches. |
 | `smelt_items` | Use current furnace sync_id, input_slot, fuel_slot and expected_output. |
+
+### Recipe execution
+
+Python owns dependency planning and dispatches each step in order. The
+`auto_craft` optimize action estimates direct costs and returns
+`needs_python_plan` when it cannot meet the requested quantity directly.
+`craft_advanced` can open a reachable crafting table for a direct recipe when
+`use_workbench` is true. Its result reports one completed step after collection
+is verified and includes the actual count when the bridge observed a partial craft.
+
+`place_recipe` requires an empty grid and cursor. It can use an unlocked
+recipe display that matches the expected output, per-craft yield, and exact
+allocation of plain ingredients. Matching customized stacks disable native
+placement, and individual slot clicks select only plain ingredients. The
+bridge verifies the placed ingredients and output before collecting a native
+result. If a dispatched placement cannot be verified, read the grid and
+inventory before retrying.
 
 ## Building and uploads
 

@@ -66,6 +66,15 @@ class CraftingRecipesTest {
     }
 
     @Test
+    void optimizationLeavesIntermediateRecipesToPython() {
+        var result = AutoCraftCommandHandler.estimateDirectCraft(
+                "minecraft:wooden_pickaxe", 1, Map.of("minecraft:oak_log", 2));
+        assertTrue(result.isSuccess());
+        assertFalse(result.getData().get("optimized").getAsBoolean());
+        assertTrue(result.getData().get("needs_python_plan").getAsBoolean());
+    }
+
+    @Test
     void queueValidatesAndNormalizesCatalogItems() {
         var handler = new AutoCraftCommandHandler();
         JsonObject params = new JsonObject();

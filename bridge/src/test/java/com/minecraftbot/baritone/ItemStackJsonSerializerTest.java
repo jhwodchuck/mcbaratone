@@ -54,6 +54,7 @@ class ItemStackJsonSerializerTest {
 
         assertEquals("minecraft:air", serialized.get("id").getAsString());
         assertFalse(serialized.get("plain_for_repair").getAsBoolean());
+        assertFalse(serialized.get("plain_for_crafting").getAsBoolean());
         assertEquals(0, serialized.get("count").getAsInt());
         assertEquals(0, serialized.getAsJsonArray("enchantments").size());
         assertEquals(0, serialized.getAsJsonArray("stored_enchantments").size());
@@ -102,6 +103,20 @@ class ItemStackJsonSerializerTest {
         pick.set(DataComponents.REPAIR_COST, 1);
         assertFalse(plain(pick));
         assertFalse(plain(stack(Items.STONE, 0)));
+    }
+
+    @Test
+    void plainUnstackableIngredientsAreEligibleForCrafting() {
+        ItemStack bow = stack(Items.BOW, 384);
+        var plain = ItemStackJsonSerializer.serialize(bow, 0);
+        assertTrue(plain.get("plain_for_crafting").getAsBoolean());
+        assertFalse(plain.get("plain_for_feed").getAsBoolean());
+
+        bow.setDamageValue(1);
+        assertFalse(ItemStackJsonSerializer.serialize(bow, 0).get("plain_for_crafting").getAsBoolean());
+        bow.setDamageValue(0);
+        bow.set(DataComponents.CUSTOM_NAME, Component.literal("Keep"));
+        assertFalse(ItemStackJsonSerializer.serialize(bow, 0).get("plain_for_crafting").getAsBoolean());
     }
 
     @SuppressWarnings("unchecked")
