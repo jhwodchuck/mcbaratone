@@ -575,59 +575,20 @@ def open_crafting_table(client, x: Optional[int] = None, y: Optional[int] = None
     
     tx, ty, tz = table_pos
 
-    # The functional harness verifies both the block and the 46-slot screen,
-    # and—critically—uses an adjacent stand tile.  A direct Baritone goal on
-    # the solid table block repeatedly mined the starter-house workstation and
-    # carried it farther across the room on every manual recipe fallback.
+    # Approach an adjacent stand tile. A goal on the solid table itself
+    # previously caused Baritone to mine the workstation.
+    from . import harness_ops
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
     try:
-        from . import harness_ops
-        if harness_ops.available() and harness_ops.ensure_crafting_table_open(
+        return harness_ops.ensure_crafting_table_open(
             client, table_pos=(int(tx), int(ty), int(tz))
-        ):
-            return True
+        )
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"  Verified crafting-table open failed: {exc}")
-    
-    # Native compatibility fallback for installed clients without the harness.
-    goto(client, tx, ty, tz, timeout=30, tolerance=2)
-    time.sleep(0.3)  # Small delay before interaction
-    
-    # Look at the block first
-    try:
-        client.transport.dispatch("look_at", {"x": tx, "y": ty, "z": tz})
-        time.sleep(0.2)
-    except Exception:
-        pass  # look_at might not be implemented
-    
-    # A blocked sightline raises CommandError here; nothing else guards it.
-    try:
-        client.transport.dispatch("interact_block", {"x": tx, "y": ty, "z": tz})
-    except Exception as exc:
-        print(f"  Crafting table interact failed: {exc}")
         return False
-    # Wait for screen - Fabric uses obfuscated class names, so check for any non-'none' screen
-    # since we just interacted with a crafting table, any screen opening is likely it
-    print(f"  Waiting for crafting table screen to open...")
-    for attempt in range(20):  # Increased attempts
-        time.sleep(0.2)
-        try:
-            state = client.transport.dispatch("get_state", {}, timeout=0.5)
-            screen = state.get("screen", "none")
-            
-            # Check for crafting-related screen names (works with both mapped and obfuscated)
-            if screen != "none" and screen != "":
-                # In Fabric, crafting screen might be CraftingScreen, class_XXX, or similar
-                # Any non-empty screen after clicking a crafting table is likely correct
-                if "craft" in screen.lower() or screen.startswith("class_"):
-                    print(f"  Detected crafting screen: {screen}")
-                    time.sleep(0.3)  # Extra buffer for screen to be ready
-                    return True
-        except Exception as e:
-            print(f"  State check error: {e}")
-            continue
-    
-    print(f"  Timed out waiting for crafting table screen")
-    return False
 
 
 def open_furnace(client) -> bool:

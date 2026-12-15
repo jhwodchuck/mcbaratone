@@ -25,6 +25,7 @@ _MENUS = {
     "grindstone": ("GrindstoneMenu", None),
     "cartography_table": ("CartographyTableMenu", None),
 }
+RECIPE_STATIONS = frozenset(_MENUS)
 _BLOCKS = {
     "stonecutter": "minecraft:stonecutter",
     "loom": "minecraft:loom",

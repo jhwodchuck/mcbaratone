@@ -10,7 +10,7 @@ from tests.functional.shared import inventory_ops
 
 
 def stack(item="minecraft:air", count=0, **extra):
-    return {"id": item, "count": count, "damage": 0, "components": {}, **extra}
+    return {"id": item, "count": count, "damage": 0, "components": {}, "plain_for_feed": bool(count), **extra}
 
 
 class ArmorTransport:
@@ -114,7 +114,7 @@ class FurnaceContext:
                 if self.reads_after_load == 3:
                     self.slots[2] = stack("minecraft:cooked_beef", self.slots[0]["count"])
                     self.slots[0] = stack()
-            return deepcopy({"type": "FurnaceMenu", "sync_id": self.sync_id,
+            return deepcopy({"type": "FurnaceMenu", "sync_id": self.sync_id, "cursor_empty": True,
                              "slots": [dict(s, slot=i) for i, s in enumerate(self.slots)]})
         if route in {"smelt_items", "inventory_click"}:
             self.calls.append((route, dict(payload)))
@@ -161,6 +161,52 @@ def furnace_run(monkeypatch):
     monkeypatch.setattr(inventory_ops.time, "sleep", lambda _: None)
     return lambda ctx, count=4: inventory_ops.smelt_in_furnace(
         ctx, (1, 2, 3), "minecraft:beef", "minecraft:oak_log", "minecraft:cooked_beef", count)
+
+
+def test_production_smelt_collects_verified_output_without_loading_test_harness(monkeypatch):
+    from baritone_client.common import container_reads, furnace_processing, harness_ops
+
+    ctx = FurnaceContext()
+    position = (1, 2, 3)
+    opened = False
+    interactions = []
+
+    def dispatch(route, payload):
+        nonlocal opened
+        if route == "get_screen" and not opened:
+            return {"sync_id": 0}
+        if route == "get_block":
+            return {"id": "minecraft:furnace", "loaded": True}
+        if route == "interact_block":
+            assert payload == {"x": 1, "y": 2, "z": 3, "expected_block": "minecraft:furnace"}
+            interactions.append(route)
+            opened = True
+            return {"accepted": True}
+        if route == "close_screen":
+            opened = False
+            return {}
+        result = ctx.dispatch(route, payload)
+        if route == "get_screen":
+            result.update(cursor_empty=True, workstation_token="current-furnace")
+        return result
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(inventory, "count_item", lambda _, item: ctx.count_item(item))
+    monkeypatch.setattr(container_reads, "approach_container", lambda *_a, **_k: True)
+    monkeypatch.setattr(furnace_processing.time, "sleep", lambda _: None)
+
+    def refuse_harness():
+        pytest.fail("Production smelting loaded the test harness")
+
+    monkeypatch.setattr(harness_ops, "_load", refuse_harness)
+    assert harness_ops.smelt_in_furnace(
+        client, position, "minecraft:beef", "minecraft:oak_log", "minecraft:cooked_beef", 4,
+    )
+    assert ctx.count_item("minecraft:cooked_beef") == 4
+    assert interactions == ["interact_block"]
+    assert [route for route, _ in ctx.calls] == ["smelt_items", "inventory_click"]
+    assert ctx.calls[1][1]["workstation_token"] == "current-furnace"
+    assert not opened
 
 
 def test_full_inventory_collects_existing_food_before_foreign_input(furnace_run):
@@ -272,3 +318,57 @@ def test_menu_change_refuses_mutations(furnace_run, monkeypatch):
     with pytest.raises(RuntimeError, match="menu changed"):
         furnace_run(ctx)
     assert ctx.calls == [] and ctx.closed
+
+
+@pytest.mark.parametrize("slot", [0, 1, 3, 4, 5])
+@pytest.mark.parametrize("evidence", [False, None, 1])
+def test_reject_customized_or_unverified_furnace_materials(furnace_run, slot, evidence):
+    ctx = FurnaceContext(full=True)
+    if slot < 2:
+        ctx.slots[slot] = stack("minecraft:beef" if slot == 0 else "minecraft:coal", 1)
+    if slot == 5:
+        ctx.slots[2] = stack("minecraft:cooked_beef", 4)
+        ctx.slots[5] = stack("minecraft:granite", 1)
+    ctx.slots[slot]["plain_for_feed"] = evidence
+    assert not furnace_run(ctx)
+    assert ctx.calls == [] and ctx.closed
+
+
+def test_refill_skips_customized_fuel(furnace_run, monkeypatch):
+    ctx = FurnaceContext()
+    ctx.slots[1] = stack("minecraft:coal", 1)
+    ctx.slots[4]["plain_for_feed"] = False
+    original = ctx.dispatch
+
+    def dispatch(route, payload):
+        result = original(route, payload)
+        if route == "get_screen" and ctx.loaded and ctx.reads_after_load == 1:
+            ctx.slots[1] = stack()
+            result["slots"][1] = dict(stack(), slot=1)
+        return result
+
+    monkeypatch.setattr(ctx, "dispatch", dispatch)
+    assert furnace_run(ctx)
+    assert [p for route, p in ctx.calls if route == "smelt_items"] == [
+        {"sync_id": 7, "expected_output": "minecraft:cooked_beef", "input_slot": 3}
+    ]
+
+
+def test_furnace_refuses_stale_discard_candidate(furnace_run, monkeypatch):
+    ctx = FurnaceContext(full=True)
+    ctx.slots[2] = stack("minecraft:cooked_beef", 4)
+    ctx.slots[5] = stack("minecraft:granite", 1)
+    original = ctx.dispatch
+    reads = 0
+
+    def dispatch(route, payload):
+        nonlocal reads
+        if route == "get_screen":
+            reads += 1
+            if reads == 3:
+                ctx.slots[5] = stack("minecraft:diamond", 1)
+        return original(route, payload)
+
+    monkeypatch.setattr(ctx, "dispatch", dispatch)
+    assert not furnace_run(ctx)
+    assert not ctx.calls and ctx.closed

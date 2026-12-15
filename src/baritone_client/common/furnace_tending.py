@@ -22,7 +22,8 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-FURNACE_MENUS = {"FurnaceMenu", "FurnaceScreenHandler", "BlastFurnaceMenu", "SmokerMenu"}
+FURNACE_MENUS = {"FurnaceMenu", "FurnaceScreenHandler", "BlastFurnaceMenu", "SmokerMenu",
+                 "BlastFurnaceScreenHandler", "SmokerScreenHandler"}
 #: A furnace smelts one item in ten seconds; coal and charcoal burn for eight.
 SECONDS_PER_ITEM = 10.0
 FUEL_SMELTS = {"minecraft:coal": 8, "minecraft:charcoal": 8}

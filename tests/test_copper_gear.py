@@ -9,6 +9,7 @@ from baritone_client.automator import armor_recovery, armor_upkeep, copper_suppl
 from baritone_client.automator.resource_manager import ResourceManager
 from baritone_client.common import combat_loadout, harness_ops, inventory, resources, tunnel_miner
 from baritone_client.common.copper import COPPER, IRON, RAW_COPPER
+from baritone_client.common.crafting_engine import manual_spec
 
 STICK = "minecraft:stick"
 SWORD = "minecraft:copper_sword"
@@ -36,7 +37,7 @@ class Bot:
 
     def craft(self, item, count):
         assert count == 1
-        cost = Counter(i for i, _ in inventory._MANUAL_GRID_RECIPES[item]["placements"])
+        cost = Counter(i for i, _ in manual_spec(item, self.stock)["placements"])
         assert cost <= self.stock
         self.stock.subtract(cost)
         self.stock[item] += 1
@@ -59,6 +60,13 @@ def simulate(monkeypatch):
     monkeypatch.setattr(inventory, "equip_best_armor", Bot.equip)
 
 
+def _normalize_slots(placements):
+    cells = [((slot - 1) % 3, (slot - 1) // 3, ingredient) for ingredient, slot in placements]
+    left = min(x for x, _, _ in cells)
+    top = min(y for _, y, _ in cells)
+    return {(x - left, y - top, ingredient) for x, y, ingredient in cells}
+
+
 @pytest.mark.parametrize("name, metal, sticks", [
     ("helmet", (1, 2, 3, 4, 6), ()), ("chestplate", (1, 3, 4, 5, 6, 7, 8, 9), ()),
     ("leggings", (1, 2, 3, 4, 6, 7, 9), ()), ("boots", (4, 6, 7, 9), ()),
@@ -68,7 +76,9 @@ def simulate(monkeypatch):
 def test_planner_and_table_agree_on_copper_recipes(monkeypatch, name, metal, sticks):
     item = "minecraft:copper_" + name
     slots = [(COPPER, i) for i in metal] + [(STICK, i) for i in sticks]
-    assert inventory._MANUAL_GRID_RECIPES[item]["placements"] == slots
+    spec = manual_spec(item, {COPPER: 8, STICK: 2})
+    assert spec["output"] == 1
+    assert _normalize_slots(spec["placements"]) == _normalize_slots(slots)
     assert dict(ResourceManager.DEFAULT_RECIPES[item]["ingredients"]) == Counter(i for i, _ in slots)
     parser = harness_ops.parse_tool_id if sticks else harness_ops.parse_armor_id
     assert parser(item) == (COPPER, name)

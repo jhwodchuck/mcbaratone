@@ -60,3 +60,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "baritone_client.http_api" = ["data/*.html", "data/*.json"]
+"baritone_client.common" = ["crafting_recipes.json"]

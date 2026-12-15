@@ -405,22 +405,27 @@ def _withdraw_any_wool(client: Any, withdraw, *, wanted: int = 3) -> None:
         withdraw(wool, wanted)
 
 
-def _craft_wool_from_string(client: Any) -> None:
+def _craft_wool_from_string(client: Any) -> bool:
     from . import harness_ops
+    from .crafting_engine import manual_spec
     from .inventory import count_item
 
     if _best_wool(client)[0] != _WHITE_WOOL:
-        return  # string makes white wool, which would not add to another colour
-    crafts = min(_missing_wool(client), count_item(client, _STRING) // 4)
+        return True  # string makes white wool, which would not add to another colour
+    string = count_item(client, _STRING)
+    crafts = min(_missing_wool(client), string // 4)
     if crafts <= 0 or not harness_ops.ensure_crafting_table_open(client):
-        return
-    harness_ops.craft_recipe_manual(
-        client,
-        _WHITE_WOOL,
-        [(_STRING, 1), (_STRING, 2), (_STRING, 4), (_STRING, 5)],
-        crafts=crafts,
-    )
-    client.transport.dispatch("close_screen", {})
+        return True
+    spec = manual_spec(_WHITE_WOOL, {_STRING: string})
+    if spec is None:
+        return False
+    try:
+        return harness_ops.craft_recipe_manual(
+            client, _WHITE_WOOL, spec["placements"],
+            crafts=crafts, output_per_recipe=spec["output"],
+        )
+    finally:
+        client.transport.dispatch("close_screen", {})
 
 
 def _obtain_bed(client: Any, state: Any, anchor) -> Optional[str]:
@@ -438,13 +443,15 @@ def _obtain_bed(client: Any, state: Any, anchor) -> Optional[str]:
     # String first: it has no other use here, and it usually sits in the
     # house's own supply chest beside the crafting table.
     _withdraw_from_home(client, state, anchor, _STRING, 4 * _missing_wool(client))
-    _craft_wool_from_string(client)
+    if not _craft_wool_from_string(client):
+        return None
     _withdraw_any_wool(client, lambda wool, n: _withdraw_from_home(client, state, anchor, wool, n))
     if _missing_wool(client):
         # Home cannot finish the bed. Reach wider storage near the player's
         # own level, but only while survival allows travel.
         _withdraw_from_wider_storage(client, state, _STRING, 4 * _missing_wool(client))
-        _craft_wool_from_string(client)
+        if not _craft_wool_from_string(client):
+            return None
         if _missing_wool(client):
             _withdraw_any_wool(
                 client, lambda wool, n: _withdraw_from_wider_storage(client, state, wool, n)

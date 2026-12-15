@@ -72,6 +72,15 @@ def test_whole_bill_and_exact_reserve(home, needed, raw):
     assert home.actions == actions
 
 
+def test_barrel_uses_mixed_planks_and_crafts_a_matching_slab_batch(home):
+    initial = m._counts(home.pack)
+    for item, count in items(oak_planks=3, birch_planks=2, spruce_planks=2, jungle_planks=2).items():
+        home.add(item, count)
+    assert m.supply(home, STATE, items(barrel=1))
+    assert home.actions == [MC + "oak_slab", MC + "barrel"]
+    assert m._counts(home.pack) == initial + items(oak_slab=4, barrel=1)
+
+
 @pytest.mark.parametrize("issue", ["locked", "false_success"])
 def test_stop_after_one_uncertain_recipe(home, issue):
     home.add(MC + "oak_planks", 8)
@@ -133,3 +142,20 @@ def test_remember_table_access_after_verified_screen(home, monkeypatch, opened):
     monkeypatch.setattr(m.container_reads, "remember_access", lambda c, t, ok: recorded.append(ok))
     assert m.supply(home, STATE, items(chest=1)) is opened
     assert recorded == [opened]
+
+
+@pytest.mark.parametrize("issue", [None, "locked"])
+def test_records_consumption_only_after_verified_machine_craft(home, monkeypatch, issue):
+    diagnostics = []
+    monkeypatch.setattr(m, "emit_diagnostic", lambda event, **fields: diagnostics.append((event, fields)))
+    home.add(MC + "oak_planks", 8)
+    home.issue = issue
+
+    assert m.supply(home, STATE, items(chest=1)) is (issue is None)
+    outcome, = [fields for event, fields in diagnostics if event == "craft_outcome"]
+    assert outcome["source"] == "machine"
+    assert outcome["item"] == MC + "chest"
+    assert outcome["requested"] == 1
+    assert outcome["success"] is (issue is None)
+    assert outcome["produced"] == (1 if issue is None else None)
+    assert outcome["consumed"] == ({MC + "oak_planks": 8} if issue is None else None)

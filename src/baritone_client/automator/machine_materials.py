@@ -6,11 +6,12 @@ import sqlite3
 from ..common import container_reads
 from ..common.chest_pairs import _data, _valid_slot
 from ..common.container_transfer import withdraw_bounded_items
+from ..common.crafting_engine import RECIPES, table_slots
+from ..common.crafting_plan import PlanningError, plan
 from ..common.food_supply import _base_anchor
 from ..common.harness_ops import open_container
 from ..common.material_needs import supplier
 from ..common.recipe_bridge import try_place_recipe
-from ..common.resources import LOG_TO_PLANKS
 from ..common.storage_access import unavailable
 from ..common.storage_organizer import _fleet_managed
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
@@ -28,18 +29,35 @@ LIMITS = {MC + name: 1 for name in (
     "crafter", "barrel", "stone_button", "composter",
 )}
 LIMITS[MC + "cobblestone"] = 4
-GRID = {
-    "hopper": "I IIHI I ", "observer": "CCCRRQCCC", "piston": "PPPCICCRC",
-    "chest": "PPPP PPPP", "barrel": "PSPP PPSP", "crafter": "IIIITIRDR",
-    "crafting_table": "PP PP", "dropper": "CCCC CCRC", "stone_button": "B", "composter": "S SS SSSS",
-}
-KEY = dict(I="iron_ingot", C="cobblestone", R="redstone", Q="quartz",
-           T="crafting_table", D="dropper", B="stone", H="chest")
+COMPONENTS = {MC + name for name in (
+    "hopper", "observer", "piston", "chest", "barrel", "crafter", "crafting_table",
+    "dropper", "stone_button", "composter",
+)}
 FEED = {MC + "gold_nugget", MC + "iron_nugget", MC + "wheat"}
 MAX_PULLS = 8
 MAX_CRAFTS = 14
-SUPPLIES = (set(LIMITS) | {MC + i for i in KEY.values()} | set(LOG_TO_PLANKS)
-            | set(LOG_TO_PLANKS.values()) | {p.replace("_planks", "_slab") for p in LOG_TO_PLANKS.values()})
+
+
+def _ingredient_choices(item):
+    if item not in RECIPES or (item not in COMPONENTS and not item.endswith(("_planks", "_slab"))):
+        return ()
+    recipe = RECIPES[item]
+    return tuple(choices for variant in (recipe, *recipe.get("variants", ()))
+                 for _, choices in table_slots(variant))
+
+
+def _supplies():
+    supplies = set(LIMITS)
+    pending = list(supplies)
+    while pending:
+        for choices in _ingredient_choices(pending.pop()):
+            new = set(choices) - supplies
+            pending.extend(new)
+            supplies.update(new)
+    return supplies
+
+
+SUPPLIES = _supplies()
 
 
 def _counts(pack):
@@ -122,54 +140,33 @@ def restock_feed(client, state, pack, item, amount):
 
 
 def _plan(pack, needed, stock, *, shortages=None):
-    """Simulate the entire bill, reserving finished components before their ingredients."""
-    pulls, crafts = Counter(), []
-    available = pack.copy()
-    # One wood family keeps slab outputs and exact slot selectors predictable.
-    def total(item):
-        return pack[item] + stock.get(item, (0,))[0]
-
-    log = max(LOG_TO_PLANKS, key=lambda i: total(LOG_TO_PLANKS[i]) + 4 * total(i))
-    plank = LOG_TO_PLANKS[log]
-    slab = plank.replace("_planks", "_slab")
-    keys = {key: MC + name for key, name in KEY.items()}
-    keys.update(P=plank, S=slab, L=log)
-    recipes = {MC + name: (pattern, 1) for name, pattern in GRID.items()}
-    recipes.update({slab: ("PPP", 6), plank: ("L", 4)})
-
-    def use(item, amount):
-        if available[item] < amount and item in stock:
-            take = min(amount - available[item], stock[item][0] - pulls[item])
-            pulls[item] += take
-            available[item] += take
-        while available[item] < amount:
-            if item not in recipes and shortages is not None:
-                # Finish the dry run to expose every shortfall. Never execute
-                # a plan with simulated inputs, even if some crafts fit.
-                shortages[item] += amount - available[item]
-                available[item] = amount
-                break
-            require(item in recipes, "missing_" + item.removeprefix(MC))
-            grid, output = recipes[item]
-            placements = [(keys[k], i) for i, k in enumerate(grid, 1) if k != " "]
-            for ingredient, n in Counter(key for key, _ in placements).items():
-                use(ingredient, n)
-            require(len(crafts) < MAX_CRAFTS, "craft_limit")
-            crafts.append((item, placements, output))
-            available[item] += output
-        available[item] -= amount
-
-    for item, n in needed.items():
-        use(item, n)
-    if any(ingredient == IRON for _, cells, _ in crafts for ingredient, _ in cells):
-        use(IRON, LOW_STOCK)
-    if shortages:
-        raise ValueError("missing_" + next(iter(shortages)).removeprefix(MC))
-    require(len(pulls) <= MAX_PULLS, "withdrawal_limit")
+    """Reserve all components and needed pulls before touching inventory."""
+    pulls = Counter()
+    try:
+        crafts = plan(pack, needed, allowed={item for item in SUPPLIES if _ingredient_choices(item)},
+                      stock={item: count for item, (count, _) in stock.items()}, pulls=pulls,
+                      max_crafts=MAX_CRAFTS, max_pulls=MAX_PULLS, reserves={IRON: LOW_STOCK},
+                      diagnose_missing=shortages is not None)
+    except PlanningError as exc:
+        if shortages is not None:
+            shortages.update(exc.missing)
+        raise
     return pulls, crafts
 
 
 def _craft(client, anchor, table, expected, item, placements, output):
+    try:
+        _verified_craft(client, anchor, table, expected, item, placements, output)
+    except Exception as exc:
+        emit_diagnostic("craft_outcome", item=item, requested=output, produced=None, success=False,
+                        reason=str(exc) if isinstance(exc, ValueError) else type(exc).__name__,
+                        consumed=None, source="machine")
+        raise
+    emit_diagnostic("craft_outcome", item=item, requested=output, produced=output, success=True,
+                    reason="verified", consumed=dict(Counter(k for k, _ in placements)), source="machine")
+
+
+def _verified_craft(client, anchor, table, expected, item, placements, output):
     with jobs.exclusive_combat_action(client, blocking=False) as acquired:
         require(acquired, "controls_busy")
         jobs.safe(client, anchor)
@@ -266,7 +263,7 @@ def supply(client, state, needed) -> bool:
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:
-        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
         emit_diagnostic("machine_materials", outcome="blocked", reason=reason[:100], consumer=consumer,
                         shortages=dict(shortages), suppliers={k: supplier(k) for k in shortages})
         return False

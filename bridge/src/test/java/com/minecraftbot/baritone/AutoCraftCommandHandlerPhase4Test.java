@@ -152,10 +152,9 @@ class AutoCraftCommandHandlerPhase4Test {
         CompletableFuture<CommandResult> future = handler.handle(params, mockClient, mockBaritone, null);
         CommandResult result = future.get();
 
-        // Verify - Should still return a plan but with missing materials
         assertTrue(result.isSuccess());
-        assertTrue(result.getData().get("optimized").getAsBoolean());
-        assertTrue(result.getData().has("crafting_steps"));
+        assertFalse(result.getData().get("optimized").getAsBoolean());
+        assertTrue(result.getData().get("needs_python_plan").getAsBoolean());
     }
 
     @Test

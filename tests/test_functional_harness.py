@@ -225,18 +225,23 @@ def test_manual_stone_axe_prefers_atomic_place_recipe(monkeypatch):
     calls = []
 
     class Transport:
-        def dispatch(self, route, payload):
+        def dispatch(self, route, payload, **kwargs):
             calls.append((route, payload))
             if route == "get_screen":
                 return {
-                    "type": "CraftingScreenHandler",
+                    "type": "CraftingScreenHandler", "sync_id": 7, "cursor_empty": True,
                     "slots": [
-                        {"slot": slot, "id": "minecraft:air", "count": 0}
+                        {
+                            "slot": slot,
+                            "id": {10: "minecraft:cobblestone", 11: "minecraft:stick"}.get(slot, "minecraft:air"),
+                            "count": {10: 3, 11: 2}.get(slot, 0),
+                            "plain_for_feed": slot in (10, 11),
+                        }
                         for slot in range(46)
                     ],
                 }
             if route == "place_recipe":
-                return {"data": {"crafted": True}}
+                return {"data": {"crafted": True, "crafts_completed": 1}}
             raise AssertionError(f"unexpected fallback route: {route}")
 
     class Context:
@@ -266,102 +271,26 @@ def test_manual_stone_axe_prefers_atomic_place_recipe(monkeypatch):
     ]
 
 
-def test_generic_manual_recipe_places_each_ingredient_and_verifies_output(monkeypatch):
-    class Transport:
-        def dispatch(self, route, _payload):
-            if route != "get_screen":
-                return {}
-            return {
-                "type": "class_1714",
-                "slots": [
-                    {
-                        "slot": 0,
-                        "id": "minecraft:book",
-                        "count": 1,
-                    },
-                    *[
-                        {"slot": slot, "id": "minecraft:air", "count": 0}
-                        for slot in range(1, 10)
-                    ],
-                    {
-                        "slot": 10,
-                        "id": "minecraft:paper",
-                        "count": 3,
-                    },
-                    {
-                        "slot": 11,
-                        "id": "minecraft:leather",
-                        "count": 1,
-                    },
-                    *[
-                        {"slot": slot, "id": "minecraft:air", "count": 0}
-                        for slot in range(12, 46)
-                    ],
-                ],
-            }
-
-    class Context:
-        def __init__(self):
-            self.client = type("Client", (), {"transport": Transport()})()
-            self.books = 0
-
-        def log_event(self, _event):
-            return None
-
-        def count_item(self, item_id):
-            return self.books if item_id == "minecraft:book" else 0
-
-    ctx = Context()
-    clicks = []
-
-    def click(_ctx, slot, action, button=0):
-        clicks.append((slot, action, button))
-        if slot == 0 and action == "QUICK_MOVE":
-            ctx.books = 1
-
-    monkeypatch.setattr(inventory_ops, "safe_inventory_click", click)
-    monkeypatch.setattr(inventory_ops, "do_close_container", lambda _ctx: None)
-    monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
-
-    assert inventory_ops.craft_recipe_manual(
-        ctx,
-        "minecraft:book",
-        [
-            ("minecraft:paper", 1),
-            ("minecraft:paper", 2),
-            ("minecraft:paper", 3),
-            ("minecraft:leather", 4),
-        ],
-    )
-    right_click_targets = [
-        slot
-        for slot, action, button in clicks
-        if action == "PICKUP" and button == 1
-    ]
-    assert right_click_targets == [1, 2, 3, 4]
-    assert (0, "QUICK_MOVE", 0) in clicks
-
-
 def test_full_inventory_discards_only_approved_stack_for_crafting_output(monkeypatch):
     slots = [
-        {"slot": slot, "id": "minecraft:cobblestone", "count": 64}
+        {"slot": slot, "id": "minecraft:cobblestone", "count": 64, "plain_for_feed": True}
         for slot in range(46)
     ]
     slots[0] = {"slot": 0, "id": "minecraft:air", "count": 0}
-    slots[9] = {"slot": 9, "id": "minecraft:dirt", "count": 64}
+    slots[9] = {"slot": 9, "id": "minecraft:dirt", "count": 64, "plain_for_feed": True}
 
     class Transport:
         def dispatch(self, route, payload):
             if route == "get_screen":
-                return {"type": "PlayerScreenHandler", "slots": slots}
+                return {"type": "PlayerScreenHandler", "sync_id": 0, "cursor_empty": True, "slots": slots}
             if route == "inventory_click":
                 assert payload == {
-                    "slot": 9,
+                    "slot": 9, "sync_id": 0,
                     "type": "THROW",
                     "button": 1,
                 }
                 slots[9] = {"slot": 9, "id": "minecraft:air", "count": 0}
-            return {}
+            return {"clicked": route == "inventory_click"}
 
     class Context:
         client = type("Client", (), {"transport": Transport()})()
@@ -376,12 +305,12 @@ def test_full_inventory_discards_only_approved_stack_for_crafting_output(monkeyp
     ctx = Context()
 
     assert inventory_ops.ensure_player_crafting_output_space(ctx)
-    assert any("dropping low-value stack minecraft:dirt" in event for event in ctx.events)
+    assert slots[9]["count"] == 0
 
 
 def test_full_valuable_inventory_refuses_to_discard_for_crafting(monkeypatch):
     slots = [
-        {"slot": slot, "id": "minecraft:diamond", "count": 64}
+        {"slot": slot, "id": "minecraft:diamond", "count": 64, "plain_for_feed": True}
         for slot in range(46)
     ]
     slots[0] = {"slot": 0, "id": "minecraft:air", "count": 0}
@@ -389,10 +318,10 @@ def test_full_valuable_inventory_refuses_to_discard_for_crafting(monkeypatch):
     class Transport:
         def dispatch(self, route, _payload):
             if route == "get_screen":
-                return {"type": "PlayerScreenHandler", "slots": slots}
+                return {"type": "PlayerScreenHandler", "sync_id": 0, "cursor_empty": True, "slots": slots}
             if route == "inventory_click":
                 raise AssertionError("valuable inventory must not be discarded")
-            return {}
+            return {"clicked": route == "inventory_click"}
 
     class Context:
         client = type("Client", (), {"transport": Transport()})()
@@ -406,29 +335,29 @@ def test_full_valuable_inventory_refuses_to_discard_for_crafting(monkeypatch):
     ctx = Context()
 
     assert not inventory_ops.ensure_player_crafting_output_space(ctx)
-    assert any("no approved low-value stack" in event for event in ctx.events)
+    assert all(slot["count"] == 64 for slot in slots[9:45])
 
 
 def test_full_inventory_discards_one_redundant_cobble_stack(monkeypatch):
     slots = [
-        {"slot": slot, "id": "minecraft:iron_ingot", "count": 64}
+        {"slot": slot, "id": "minecraft:iron_ingot", "count": 64, "plain_for_feed": True}
         for slot in range(46)
     ]
     slots[0] = {"slot": 0, "id": "minecraft:air", "count": 0}
-    slots[10] = {"slot": 10, "id": "minecraft:cobblestone", "count": 54}
-    slots[11] = {"slot": 11, "id": "minecraft:cobblestone", "count": 64}
+    slots[10] = {"slot": 10, "id": "minecraft:cobblestone", "count": 54, "plain_for_feed": True}
+    slots[11] = {"slot": 11, "id": "minecraft:cobblestone", "count": 64, "plain_for_feed": True}
     clicks = []
 
     class Transport:
         def dispatch(self, route, payload):
             if route == "get_screen":
-                return {"type": "CraftingScreenHandler", "slots": slots}
+                return {"type": "CraftingScreenHandler", "sync_id": 7, "cursor_empty": True, "slots": slots}
             if route == "inventory_click":
                 clicks.append(payload)
                 slots[int(payload["slot"])] = {
                     "slot": int(payload["slot"]), "id": "minecraft:air", "count": 0
                 }
-            return {}
+            return {"clicked": route == "inventory_click"}
 
     class Context:
         client = type("Client", (), {"transport": Transport()})()
@@ -439,7 +368,7 @@ def test_full_inventory_discards_one_redundant_cobble_stack(monkeypatch):
     monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
 
     assert inventory_ops.ensure_crafting_output_space(Context())
-    assert clicks == [{"slot": 10, "type": "THROW", "button": 1}]
+    assert clicks == [{"slot": 10, "sync_id": 7, "type": "THROW", "button": 1}]
 
 
 def test_table_recipe_reserves_real_player_slot_before_atomic_craft(monkeypatch):
@@ -448,18 +377,18 @@ def test_table_recipe_reserves_real_player_slot_before_atomic_craft(monkeypatch)
         for slot in range(46)
     ]
     for slot in range(10, 46):
-        slots[slot] = {"slot": slot, "id": "minecraft:diamond", "count": 64}
-    slots[10] = {"slot": 10, "id": "minecraft:wildflowers", "count": 35}
+        slots[slot] = {"slot": slot, "id": "minecraft:diamond", "count": 64, "plain_for_feed": True}
+    slots[10] = {"slot": 10, "id": "minecraft:wildflowers", "count": 35, "plain_for_feed": True}
     clicks = []
 
     class Transport:
         def dispatch(self, route, payload):
             if route == "get_screen":
-                return {"type": "CraftingScreenHandler", "slots": slots}
+                return {"type": "CraftingScreenHandler", "sync_id": 7, "cursor_empty": True, "slots": slots}
             if route == "inventory_click":
                 clicks.append(payload)
                 slots[10] = {"slot": 10, "id": "minecraft:air", "count": 0}
-            return {}
+            return {"clicked": route == "inventory_click"}
 
     class Context:
         client = type("Client", (), {"transport": Transport()})()
@@ -470,121 +399,30 @@ def test_table_recipe_reserves_real_player_slot_before_atomic_craft(monkeypatch)
     monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
 
     assert inventory_ops.ensure_crafting_output_space(Context())
-    assert clicks == [{"slot": 10, "type": "THROW", "button": 1}]
-
-
-def test_manual_crafting_table_recovers_from_full_inventory(monkeypatch):
-    slots = [
-        {"slot": slot, "id": "minecraft:diamond", "count": 64}
-        for slot in range(46)
-    ]
-    slots[0] = {"slot": 0, "id": "minecraft:air", "count": 0}
-    for slot in range(1, 9):
-        slots[slot] = {"slot": slot, "id": "minecraft:air", "count": 0}
-    slots[9] = {"slot": 9, "id": "minecraft:dirt", "count": 64}
-    slots[10] = {
-        "slot": 10,
-        "id": "minecraft:oak_planks",
-        "count": 4,
-    }
-
-    screen_reads = {"count": 0}
-    close_requests = {"count": 0}
-
-    class Transport:
-        def dispatch(self, route, _payload):
-            if route == "get_screen":
-                screen_reads["count"] += 1
-                if screen_reads["count"] <= 2:
-                    return {
-                        "type": "ChestMenu",
-                        "slots": [
-                            {"slot": slot, "id": "minecraft:air", "count": 0}
-                            for slot in range(63)
-                        ],
-                    }
-                return {"type": "PlayerScreenHandler", "slots": slots}
-            if route == "close_screen":
-                close_requests["count"] += 1
-            return {}
-
-    class Context:
-        client = type("Client", (), {"transport": Transport()})()
-
-        def __init__(self):
-            self.events = []
-
-        def log_event(self, event):
-            self.events.append(event)
-
-        def has_item(self, item_id):
-            return any(
-                slot.get("id") == item_id and slot.get("count", 0) > 0
-                for slot in slots[9:45]
-            )
-
-        def wait_for_item(self, item_id, _count, timeout):
-            _ = timeout
-            return self.has_item(item_id)
-
-    clicks = []
-
-    def click(_ctx, slot, action, button=0):
-        clicks.append((slot, action, button))
-        if (slot, action, button) == (9, "THROW", 1):
-            slots[9] = {"slot": 9, "id": "minecraft:air", "count": 0}
-        elif slot in (1, 2, 3, 4) and action == "PICKUP" and button == 1:
-            slots[slot] = {
-                "slot": slot,
-                "id": "minecraft:oak_planks",
-                "count": 1,
-            }
-            if all(slots[index]["id"].endswith("_planks") for index in range(1, 5)):
-                slots[0] = {
-                    "slot": 0,
-                    "id": "minecraft:crafting_table",
-                    "count": 1,
-                }
-        elif (slot, action, button) == (0, "QUICK_MOVE", 0):
-            slots[0] = {"slot": 0, "id": "minecraft:air", "count": 0}
-            slots[9] = {
-                "slot": 9,
-                "id": "minecraft:crafting_table",
-                "count": 1,
-            }
-
-    monkeypatch.setattr(inventory_ops, "safe_inventory_click", click)
-    monkeypatch.setattr(inventory_ops, "do_close_container", lambda _ctx: None)
-    monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
-
-    assert inventory_ops.craft_crafting_table_manual(Context())
-    assert screen_reads["count"] >= 3
-    assert close_requests["count"] == 2
-    assert (9, "THROW", 1) in clicks
-    assert (0, "QUICK_MOVE", 0) in clicks
+    assert clicks == [{"slot": 10, "sync_id": 7, "type": "THROW", "button": 1}]
 
 
 def test_manual_plank_craft_reserves_output_slot_before_atomic_recipe(monkeypatch):
     slots = [
-        {"slot": slot, "id": "minecraft:diamond", "count": 64}
+        {"slot": slot, "id": "minecraft:diamond", "count": 64, "plain_for_feed": True}
         for slot in range(46)
     ]
     slots[0] = {"slot": 0, "id": "minecraft:air", "count": 0}
     for slot in range(1, 9):
         slots[slot] = {"slot": slot, "id": "minecraft:air", "count": 0}
-    slots[9] = {"slot": 9, "id": "minecraft:dirt", "count": 4}
-    slots[10] = {"slot": 10, "id": "minecraft:dark_oak_log", "count": 42}
+    slots[9] = {"slot": 9, "id": "minecraft:dirt", "count": 4, "plain_for_feed": True}
+    slots[10] = {"slot": 10, "id": "minecraft:dark_oak_log", "count": 42, "plain_for_feed": True}
     calls = []
 
     class Transport:
-        def dispatch(self, route, payload):
+        def dispatch(self, route, payload, **kwargs):
             calls.append((route, payload))
             if route == "get_screen":
-                return {"type": "PlayerScreenHandler", "slots": slots}
+                return {"type": "PlayerScreenHandler", "sync_id": 0, "cursor_empty": True, "slots": slots}
             if route == "inventory_click":
-                assert payload == {"slot": 9, "type": "THROW", "button": 1}
+                assert payload == {"slot": 9, "sync_id": 0, "type": "THROW", "button": 1}
                 slots[9] = {"slot": 9, "id": "minecraft:air", "count": 0}
-                return {}
+                return {"clicked": True}
             if route == "place_recipe":
                 assert slots[9]["id"] == "minecraft:air"
                 slots[10]["count"] -= 1
@@ -593,8 +431,8 @@ def test_manual_plank_craft_reserves_output_slot_before_atomic_recipe(monkeypatc
                     "id": "minecraft:dark_oak_planks",
                     "count": 4,
                 }
-                return {"crafted": True}
-            return {}
+                return {"crafted": True, "crafts_completed": 1}
+            return {"clicked": route == "inventory_click"}
 
     class Context:
         client = type("Client", (), {"transport": Transport()})()
@@ -615,7 +453,7 @@ def test_manual_plank_craft_reserves_output_slot_before_atomic_recipe(monkeypatc
         Context(), "minecraft:dark_oak_planks", output_count=4
     )
     assert calls.index(
-        ("inventory_click", {"slot": 9, "type": "THROW", "button": 1})
+        ("inventory_click", {"slot": 9, "sync_id": 0, "type": "THROW", "button": 1})
     ) < next(index for index, call in enumerate(calls) if call[0] == "place_recipe")
 
 
@@ -1212,73 +1050,32 @@ def test_no_cheat_helpers_are_exposed():
 
 
 def test_crafting_space_sheds_bulk_that_is_not_cobblestone():
-    """Deep underground the bulk is deepslate and tuff, not cobblestone.
-
-    Live A1 2026-09-04 at (-442, -54, -601): 36 of 36 slots and no crafting
-    table could be placed, because the only stack this path would sacrifice
-    was cobblestone and there was none left. The run sat repeating
-    "all methods failed for minecraft:crafting_table (have 0, wanted 1)".
-    """
     from types import SimpleNamespace
 
-    from tests.functional.shared import inventory_ops
+    from tests.test_crafting_grid import GridTransport
 
-    thrown = []
-    events = []
-    slots = [
-        {"slot": 9, "id": "minecraft:cobbled_deepslate", "count": 64},
-        {"slot": 10, "id": "minecraft:tuff", "count": 55},
-        {"slot": 11, "id": "minecraft:diamond_pickaxe", "count": 1},
-        {"slot": 12, "id": "minecraft:bread", "count": 16},
-    ]
-    screen = {"data": {"type": "PlayerScreenHandler", "slots": slots}}
-    ctx = SimpleNamespace(
-        log_event=events.append,
-        client=SimpleNamespace(
-            transport=SimpleNamespace(dispatch=lambda _r, _p=None: screen)
-        ),
-    )
-    original = inventory_ops.safe_inventory_click
-    try:
-        inventory_ops.safe_inventory_click = (
-            lambda _ctx, slot, _t, _b: thrown.append(slot) or True
-        )
-        assert inventory_ops.ensure_crafting_output_space(ctx, screen)
-    finally:
-        inventory_ops.safe_inventory_click = original
-
-    # The largest bulk stack goes; the pickaxe and the food never do.
-    assert thrown == [9], thrown
-    assert not any("no approved low-value stack" in e for e in events), events
+    stacks = {slot: ("minecraft:diamond_pickaxe", 1) for slot in range(9, 45)}
+    stacks.update({9: ("minecraft:cobbled_deepslate", 64), 10: ("minecraft:tuff", 55),
+                   11: ("minecraft:bread", 16)})
+    transport = GridTransport(stacks, player=True)
+    ctx = SimpleNamespace(client=SimpleNamespace(transport=transport))
+    assert inventory_ops.ensure_crafting_output_space(ctx)
+    assert [(payload["slot"], payload["type"]) for route, payload in transport.calls
+            if route == "inventory_click"] == [(10, "THROW")]
+    assert transport.slots[9] == ("minecraft:cobbled_deepslate", 64)
 
 
 def test_crafting_space_never_sheds_tools_or_food():
     from types import SimpleNamespace
 
-    from tests.functional.shared import inventory_ops
+    from tests.test_crafting_grid import GridTransport
 
-    thrown = []
-    slots = [
-        {"slot": 9, "id": "minecraft:diamond_pickaxe", "count": 1},
-        {"slot": 10, "id": "minecraft:bread", "count": 16},
-        {"slot": 11, "id": "minecraft:obsidian", "count": 9},
-    ]
-    screen = {"data": {"type": "PlayerScreenHandler", "slots": slots}}
-    ctx = SimpleNamespace(
-        log_event=lambda _e: None,
-        client=SimpleNamespace(
-            transport=SimpleNamespace(dispatch=lambda _r, _p=None: screen)
-        ),
-    )
-    original = inventory_ops.safe_inventory_click
-    try:
-        inventory_ops.safe_inventory_click = (
-            lambda _ctx, slot, _t, _b: thrown.append(slot) or True
-        )
-        assert not inventory_ops.ensure_crafting_output_space(ctx, screen)
-    finally:
-        inventory_ops.safe_inventory_click = original
-    assert thrown == [], thrown
+    stacks = {slot: ("minecraft:diamond_pickaxe", 1) for slot in range(9, 44)}
+    stacks.update({43: ("minecraft:bread", 16), 44: ("minecraft:obsidian", 9)})
+    transport = GridTransport(stacks, player=True)
+    ctx = SimpleNamespace(client=SimpleNamespace(transport=transport))
+    assert not inventory_ops.ensure_crafting_output_space(ctx)
+    assert all(route != "inventory_click" for route, _ in transport.calls)
 
 
 def _bed_craft_clicks(monkeypatch, wool_count):
@@ -1343,6 +1140,7 @@ def _furnace_clicks(monkeypatch, furnace_contents):
     all_slots = base + player + [{"id": "minecraft:air", "count": 0} for _ in range(34)]
     for i, item in enumerate(all_slots):
         item["slot"] = i
+        item["plain_for_feed"] = bool(item.get("count"))
 
     class Transport:
         def dispatch(self, route, payload):

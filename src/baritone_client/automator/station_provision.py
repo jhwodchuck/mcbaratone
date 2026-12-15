@@ -3,6 +3,7 @@
 from collections import Counter
 
 from ..common.chest_pairs import _data
+from ..common.crafting_engine import manual_spec
 from ..common.harness_ops import open_container
 from ..common.inventory import select_item
 from ..common.recipe_bridge import try_place_recipe
@@ -30,10 +31,6 @@ def complete(found, anchor):
 TABLE = MC + "crafting_table"
 ROD = MC + "blaze_rod"
 POWDER = MC + "blaze_powder"
-RECIPES = {
-    "enchanting": {"book": (2,), "diamond": (4, 6), "obsidian": (5, 7, 8, 9)},
-    "brewing": {"blaze_rod": (5,), "cobblestone": (7, 8, 9)},
-}
 
 
 def tables(found, anchor):
@@ -143,12 +140,15 @@ def craft(client, anchor, table, block, kind, needs):
         jobs.require(screen["type"] == "CraftingMenu" and sync > 0 and screen["cursor_empty"] is True,
                      "unexpected_crafting_menu")
         slots = screen["slots"]
-        placements = [(MC + name, slot) for name, cells in RECIPES[kind].items() for slot in cells]
         try:
+            # Only allocate materials approved by the reserve policy.
+            spec = manual_spec(block, needs)
+            jobs.require(spec and spec["output"] == 1, "unsupported_station_recipe")
+            placements = spec["placements"]
             jobs.require(len(slots) == 46 and not any(s["count"] for s in slots[:10])
                          and all(jobs.count(slots[10:], k) >= v for k, v in needs.items()), "craft_grid_changed")
             jobs.safe(client, anchor)
-            jobs.require(try_place_recipe(client, block, sorted(placements, key=lambda pair: pair[1])),
+            jobs.require(try_place_recipe(client, block, placements),
                          "craft_unverified")
         finally:
             current = _data(client.transport.dispatch("get_screen", {}))

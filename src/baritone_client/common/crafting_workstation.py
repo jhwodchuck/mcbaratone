@@ -85,3 +85,122 @@ def _local_tables(client, found_tables, maximum_distance):
         if distance <= float(maximum_distance):
             candidates.append((distance, (x, y, z)))
     return candidates
+
+
+_TABLE = "minecraft:crafting_table"
+_AIR = {"minecraft:air", "minecraft:cave_air", "minecraft:void_air"}
+
+
+def _table_state(client):
+    from .crafting_grid import response_data
+
+    state = response_data(client.transport.dispatch("get_state", {}))
+    position = state.get("block_position", state.get("position"))
+    if not isinstance(position, dict) or state.get("is_dead") is True:
+        return None
+    try:
+        point = tuple(float(position[axis]) for axis in ("x", "y", "z"))
+    except (TypeError, ValueError, KeyError):
+        return None
+    return point if all(math.isfinite(axis) for axis in point) else None
+
+
+def _interact_with_table(client, target):
+    from ..core.exceptions import BridgeResponseTimeout
+    from .automation_utils import _block_at
+    from .crafting_grid import open_player_grid, read_menu
+
+    if not open_player_grid(client) or _block_at(client, *target) != _TABLE:
+        return False
+    payload = dict(zip(("x", "y", "z"), target))
+    try:
+        client.transport.dispatch("interact_block", {**payload, "expected_block": _TABLE})
+    except BridgeResponseTimeout:
+        raise
+    except Exception:
+        return False
+    for _ in range(15):
+        if read_menu(client, player=False) is not None:
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def _open_table_at(client, target, point):
+    from .automation_utils import _block_at, has_placement_support
+    from .navigation import goto
+
+    if _block_at(client, *target) != _TABLE:
+        return False
+    if math.dist(point, target) <= 4.5 and abs(point[1] - target[1]) <= 2:
+        if _interact_with_table(client, target):
+            return True
+
+    x, y, z = target
+    neighbors = sorted(
+        ((x + dx, y + dy, z + dz) for dx, dz in ((1, 0), (0, 1), (-1, 0), (0, -1))
+         for dy in (0, -1, 1)),
+        key=lambda stand: math.dist(point, stand),
+    )
+    attempts = 0
+    for stand in neighbors:
+        sx, sy, sz = stand
+        if (
+            math.dist(point, stand) < 0.6
+            or _block_at(client, *stand) not in _AIR
+            or _block_at(client, sx, sy + 1, sz) not in _AIR
+            or not has_placement_support(client, [stand])
+        ):
+            continue
+        attempts += 1
+        if goto(client, *stand, timeout=8, tolerance=0.6, check_interval=0.5):
+            if _interact_with_table(client, target):
+                return True
+        if attempts >= 2:
+            break
+    return False
+
+
+def ensure_table_open(client, table_pos=None):
+    """Verify a local table, or place a carried table on nearby supported air."""
+    from .automation_utils import _block_at, has_placement_support, place_block
+    from .crafting_grid import read_menu, response_data
+    from .inventory import count_item
+
+    if table_pos is None and read_menu(client, player=False) is not None:
+        return True
+    point = _table_state(client)
+    if point is None:
+        return False
+
+    if isinstance(table_pos, dict):
+        table_pos = tuple(table_pos.get(axis, int(value)) for axis, value in zip(("x", "y", "z"), point))
+    if table_pos is not None:
+        return _open_table_at(client, tuple(int(axis) for axis in table_pos), point)
+
+    scan = response_data(client.transport.dispatch(
+        "find_blocks", {"blocks": [_TABLE], "radius": 8, "limit": 16}
+    ))
+    if open_local_table(client, scan.get("found") or []):
+        return True
+    if count_item(client, _TABLE) < 1:
+        return False
+    point = _table_state(client)
+    if point is None:
+        return False
+    px, py, pz = map(math.floor, point)
+    offsets = sorted(
+        ((dx, dz) for dx in range(-3, 4) for dz in range(-3, 4)
+         if 0 < dx * dx + dz * dz <= 9),
+        key=lambda offset: offset[0] ** 2 + offset[1] ** 2,
+    )
+    for dx, dz in offsets:
+        for y in (py, py + 1, py - 1):
+            target = (px + dx, y, pz + dz)
+            if (
+                _block_at(client, *target) in _AIR
+                and has_placement_support(client, [target])
+            ):
+                # Reconcile one attempted placement before the caller can retry.
+                return place_block(client, *target, _TABLE) and _open_table_at(client, target, point)
+    return False

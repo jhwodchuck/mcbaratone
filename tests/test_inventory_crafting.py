@@ -1,6 +1,9 @@
+from collections import Counter
+
 from baritone_client.common import inventory
 from baritone_client.common import harness_ops
 from baritone_client.common import storage_safety
+from baritone_client.common.crafting_engine import RECIPES, manual_spec, table_slots
 from baritone_client.common.state import WorldState
 from baritone_client.actions.crafting import CraftingAction
 from types import SimpleNamespace
@@ -72,7 +75,7 @@ class RecipeAwareTransport:
         self.items = {"minecraft:oak_planks": 60}
         self.calls = []
 
-    def dispatch(self, route, payload):
+    def dispatch(self, route, payload, **kwargs):
         self.calls.append((route, payload))
         if route == "get_inventory":
             entries = [
@@ -87,7 +90,7 @@ class RecipeAwareTransport:
             count = payload.get("count", 1)
             if item_id == "minecraft:stick" and self.items.get("minecraft:oak_planks", 0) >= 2:
                 self.items["minecraft:oak_planks"] -= 2
-                self.items[item_id] = self.items.get(item_id, 0) + count
+                self.items[item_id] = self.items.get(item_id, 0) + 4
             elif (
                 item_id == "minecraft:wooden_pickaxe"
                 and self.items.get("minecraft:oak_planks", 0) >= 3
@@ -111,7 +114,7 @@ class FoodAndIronTransport:
         }
         self.calls = []
 
-    def dispatch(self, route, payload):
+    def dispatch(self, route, payload, **_kwargs):
         self.calls.append((route, payload))
         if route == "get_inventory":
             entries = [
@@ -121,19 +124,35 @@ class FoodAndIronTransport:
             ]
             return {"status": "ok", "data": {"inventory": entries}}
 
+        if route == "get_screen":
+            stacks = {slot: (item, count) for slot, (item, count) in enumerate(self.items.items(), 9)
+                      if count > 0}
+            return {
+                "type": "InventoryMenu", "sync_id": 0, "cursor_empty": True,
+                "slots": [
+                    {"slot": slot, "id": item, "count": count, "plain_for_feed": count > 0}
+                    for slot in range(46)
+                    for item, count in (stacks.get(slot, ("minecraft:air", 0)),)
+                ],
+            }
+
+        if route == "place_recipe":
+            assert payload["expected_output"] == "minecraft:oak_planks"
+            assert payload["placements"] == [{"selector": "minecraft:oak_log", "grid_slot": 1}]
+            crafts = payload["crafts"]
+            assert self.items["minecraft:oak_log"] >= crafts
+            self.items["minecraft:oak_log"] -= crafts
+            self.items["minecraft:oak_planks"] = self.items.get("minecraft:oak_planks", 0) + 4 * crafts
+            return {"crafted": True, "crafts_completed": crafts}
+
         if route != "craft":
             return {"status": "ok"}
 
         item_id = payload.get("item")
         count = int(payload.get("count", 1))
-        if item_id == "minecraft:oak_planks" and self.items.get("minecraft:oak_log", 0) > 0:
-            self.items["minecraft:oak_log"] -= 1
-            self.items["minecraft:oak_planks"] = (
-                self.items.get("minecraft:oak_planks", 0) + count
-            )
-        elif item_id == "minecraft:stick" and self.items.get("minecraft:oak_planks", 0) >= 2:
+        if item_id == "minecraft:stick" and self.items.get("minecraft:oak_planks", 0) >= 2:
             self.items["minecraft:oak_planks"] -= 2
-            self.items[item_id] = self.items.get(item_id, 0) + count
+            self.items[item_id] = self.items.get(item_id, 0) + 4
         elif (
             item_id == "minecraft:iron_pickaxe"
             and self.items.get("minecraft:iron_ingot", 0) >= 3
@@ -158,24 +177,38 @@ def test_world_state_defaults_to_isolated_run_directory(monkeypatch, tmp_path):
     assert not (tmp_path / "checkpoint_storage.json").exists()
 
 
-def test_check_craft_via_bridge():
-    t = DummyTransport(responses={
-        "check_craft": {"status": "ok", "data": {"can_craft": True, "missing": [], "recipe_id": "r1"}}
+def test_check_craft_understands_bridge_display_slots_and_batch_yields():
+    item = "example:slab"
+    row = {"id": item, "type": "minecraft:crafting_shaped", "width": 3, "height": 1,
+           "yield": 6, "ingredients": [["minecraft:birch_planks"]] * 3}
+    transport = DummyTransport({
+        "get_recipes": {"data": {"recipes": [row]}},
+        "get_inventory": {"inventory": [{"id": "minecraft:birch_planks", "count": 6}]},
     })
-    client = DummyClient(t)
-    res = inventory.check_craft(client, "minecraft:stone_pickaxe", count=1)
-    assert res["can_craft"] is True
-    assert res["recipe_id"] == "r1"
+    result = inventory.check_craft(DummyClient(transport), item, 7)
+    assert result["can_craft"] and result["operations"] == 2
+    assert result["recipe_id"] == item
+    assert all(route.startswith("get_") for route, _ in transport.calls)
 
 
-def test_craft_item_delegates():
-    t = DummyTransport(responses={
-        "craft": {"status": "ok", "data": {"crafted": True}}
-    })
-    client = DummyClient(t)
-    ok = inventory.craft_item(client, "r1", count=1)
-    assert ok is True
-    assert t.calls and t.calls[-1][0] == "craft"
+def test_craft_item_rejects_error_and_never_defaults_to_success():
+    transport = DummyTransport({"craft": {"status": "error", "error": "missing ingredients"},
+                                "get_inventory": {"inventory": []}})
+    assert not inventory.craft_item(DummyClient(transport), "minecraft:stick", count=1)
+    assert [route for route, _ in transport.calls if not route.startswith("get_")] == ["craft"]
+@pytest.mark.parametrize("verified", [True, False])
+def test_craft_item_delegates(monkeypatch, verified):
+    client = DummyClient(DummyTransport())
+    calls = []
+
+    def craft(*args):
+        calls.append(args)
+        return verified
+
+    monkeypatch.setattr(inventory, "craft", craft)
+    assert inventory.craft_item(client, recipe_id="minecraft:bread", count=2) is verified
+    assert calls == [(client, "minecraft:bread", 2)]
+    assert not client.transport.calls
 
 
 def test_plank_craft_uses_manual_grid_before_native_recipe(monkeypatch):
@@ -265,9 +298,6 @@ def test_tool_craft_prepares_sticks_before_pickaxe(monkeypatch):
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _client: True)
 
-    # wooden_pickaxe now has an explicit _MANUAL_GRID_RECIPES entry, which
-    # takes precedence over the generic tool driver. The dependency ordering
-    # under test -- sticks prepared before the pickaxe -- is unchanged.
     def manual_recipe(_client, item_id, _placements, crafts=1, output_per_recipe=1):
         assert item_id == "minecraft:wooden_pickaxe"
         transport.items["minecraft:oak_planks"] -= 3
@@ -290,10 +320,6 @@ def test_food_and_iron_resumes_from_log_state_for_second_pickaxe(monkeypatch):
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _client: True)
 
-    # iron_pickaxe now has an explicit _MANUAL_GRID_RECIPES entry, which takes
-    # precedence over the generic tool driver, so the verified path is
-    # craft_recipe_manual. The plank/stick dependency resolution under test is
-    # unchanged either way.
     def manual_recipe(_client, item_id, _placements, crafts=1, output_per_recipe=1):
         assert item_id == "minecraft:iron_pickaxe"
         transport.items["minecraft:iron_ingot"] -= 3
@@ -305,11 +331,11 @@ def test_food_and_iron_resumes_from_log_state_for_second_pickaxe(monkeypatch):
 
     assert inventory.craft(client, "minecraft:iron_pickaxe", 1) is True
 
-    craft_items = [payload["item"] for route, payload in transport.calls if route == "craft"]
-    assert craft_items == [
-        "minecraft:oak_planks",
-        "minecraft:stick",
+    crafted_items = [
+        payload["expected_output"] if route == "place_recipe" else payload["item"]
+        for route, payload in transport.calls if route in {"craft", "place_recipe"}
     ]
+    assert crafted_items == ["minecraft:oak_planks", "minecraft:stick"]
     assert transport.items["minecraft:iron_pickaxe"] == 2
     assert transport.items["minecraft:oak_log"] == 1
     assert transport.items["minecraft:stick"] >= 1
@@ -340,8 +366,9 @@ def test_craft_with_table_only_funds_missing_tools(monkeypatch):
 
 @pytest.mark.parametrize("gain", [0, 1, 2])
 def test_manual_bread_requires_full_output_delta(monkeypatch, gain):
-    held = {"minecraft:bread": 4, "minecraft:crafting_table": 1}
+    held = {"minecraft:bread": 4, "minecraft:crafting_table": 1, "minecraft:wheat": 6}
     monkeypatch.setattr(inventory, "count_item", lambda _c, item: held.get(item, 0))
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(held))
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
     monkeypatch.setattr("baritone_client.common.enclosed_workstation.prepare_sheltered_bread_craft",
@@ -374,16 +401,16 @@ def test_crafting_action_uses_same_tool_dependency_guard(monkeypatch):
     context = SimpleNamespace(client=DummyClient(transport))
     action = CraftingAction()
     monkeypatch.setattr(harness_ops, "available", lambda: True)
-    monkeypatch.setattr(action, "ensure_crafting_table", lambda _context: True)
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _client: True)
 
-    def manual_tool(_client, item_id):
+    def manual_tool(_client, item_id, placements, **kwargs):
         assert item_id == "minecraft:wooden_pickaxe"
         transport.items["minecraft:oak_planks"] -= 3
         transport.items["minecraft:stick"] -= 2
         transport.items[item_id] = transport.items.get(item_id, 0) + 1
         return True
 
-    monkeypatch.setattr(harness_ops, "craft_tool_manual", manual_tool)
+    monkeypatch.setattr(harness_ops, "craft_recipe_manual", manual_tool)
 
     assert action.craft(context, "minecraft:wooden_pickaxe", 1) is True
 
@@ -418,13 +445,12 @@ def test_crafting_table_manual_fallback_does_not_require_existing_table(monkeypa
 
 
 def test_furnace_manual_fallback_requires_verified_table(monkeypatch):
-    # Furnace moved onto the shared _MANUAL_GRID_RECIPES driver, so it now
-    # routes through craft_recipe_manual (8 cobblestone ringing an empty
-    # centre) rather than the bespoke craft_furnace_manual. The table must
-    # still be opened and verified first.
     transport = DummyTransport()
     client = DummyClient(transport)
     calls = []
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: {
+        "minecraft:cobblestone": 8, "minecraft:iron_ingot": 3, "minecraft:crafting_table": 1,
+    })
     monkeypatch.setattr(inventory, "_wait_craft_result", lambda _c, item, target: item == "minecraft:furnace" and target == 1)
     monkeypatch.setattr(
         inventory,
@@ -446,7 +472,7 @@ def test_furnace_manual_fallback_requires_verified_table(monkeypatch):
 
     assert inventory.craft(client, "minecraft:furnace", 1) is True
     expected_placements = tuple(
-        inventory._MANUAL_GRID_RECIPES["minecraft:furnace"]["placements"]
+        ("minecraft:cobblestone", slot) for slot in (1, 2, 3, 4, 6, 7, 8, 9)
     )
     assert calls == ["table", ("recipe", "minecraft:furnace", expected_placements)]
     # Centre slot 5 stays empty; filling it is a different (and wrong) recipe.
@@ -459,6 +485,9 @@ def test_bucket_manual_fallback_places_iron_v_recipe(monkeypatch):
     transport = DummyTransport()
     client = DummyClient(transport)
     calls = []
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: {
+        "minecraft:cobblestone": 8, "minecraft:iron_ingot": 3, "minecraft:crafting_table": 1,
+    })
     monkeypatch.setattr(inventory, "_wait_craft_result", lambda _c, item, target: item == "minecraft:bucket" and target == 1)
     monkeypatch.setattr(inventory, "count_item", lambda _client, item_id: 1 if item_id == "minecraft:crafting_table" else 0)
     monkeypatch.setattr(harness_ops, "available", lambda: True)
@@ -490,17 +519,13 @@ def test_bucket_manual_fallback_places_iron_v_recipe(monkeypatch):
     ]
 
 
-def test_crafting_action_routes_furnace_to_manual_harness(monkeypatch):
-    monkeypatch.setattr(
-        harness_ops,
-        "craft_furnace_manual",
-        lambda client: client == "client",
-    )
+def test_crafting_action_passes_requested_output_to_inventory(monkeypatch):
+    calls = []
+    client = object()
+    monkeypatch.setattr(inventory, "craft", lambda *args: calls.append(args) or True)
 
-    fallback = CraftingAction._manual_fallback_for("minecraft:furnace")
-
-    assert fallback is not None
-    assert fallback("client")
+    assert CraftingAction().craft(SimpleNamespace(client=client), "minecraft:furnace", 3)
+    assert calls == [(client, "minecraft:furnace", 3)]
 
 
 def test_equip_best_armor_maps_hotbar_slot_and_verifies_bridge_armor():
@@ -1512,50 +1537,42 @@ def test_manual_grid_recipe_shapes_match_vanilla():
         },
         "minecraft:ladder": {"minecraft:stick": 7},
     })
-    assert set(inventory._MANUAL_GRID_RECIPES) == set(expected_counts)
-    for item_id, spec in inventory._MANUAL_GRID_RECIPES.items():
-        placements = spec["placements"]
-        slots = [slot for _sel, slot in placements]
-        assert len(slots) == len(set(slots)), f"{item_id}: duplicate grid slot"
-        assert all(1 <= slot <= 9 for slot in slots), f"{item_id}: slot out of range"
-        counts = {}
-        for selector, _slot in placements:
-            counts[selector] = counts.get(selector, 0) + 1
-        assert counts == expected_counts[item_id], f"{item_id}: wrong ingredients"
+    for item_id, expected in expected_counts.items():
+        options = [selectors for _, selectors in table_slots(RECIPES[item_id])]
+        counts = Counter()
+        for selectors in options:
+            if len(selectors) > 1 and all(item.endswith("_planks") for item in selectors):
+                counts["#planks"] += 1
+            elif set(selectors) == {"minecraft:coal", "minecraft:charcoal"}:
+                counts["#coals"] += 1
+            else:
+                counts[selectors[0]] += 1
+        assert counts == expected, f"{item_id}: wrong ingredients"
 
 
-def test_every_manual_grid_recipe_routes_to_manual_driver(monkeypatch):
+@pytest.mark.parametrize("name", ["birch_slab", "quartz_stairs", "composter", "oak_fence"])
+def test_known_grid_recipes_route_to_manual_driver(monkeypatch, name):
+    item_id = f"minecraft:{name}"
+    counts = Counter(selectors[0] for _, selectors in table_slots(RECIPES[item_id]))
+    counts["minecraft:crafting_table"] = 1
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(counts))
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
+
     driven = []
 
     def fake_recipe_manual(_client, result_id, placements, crafts=1, output_per_recipe=1):
-        driven.append((result_id, tuple(placements), crafts, output_per_recipe))
+        driven.append((result_id, placements, crafts, output_per_recipe))
+        counts[result_id] += crafts * output_per_recipe
         return True
 
-    for item_id, spec in inventory._MANUAL_GRID_RECIPES.items():
-        driven.clear()
-        transport = DummyTransport()
-        client = DummyClient(transport)
-        monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: bool(driven))
-        monkeypatch.setattr(
-            inventory,
-            "count_item",
-            lambda _c, item: 1 if item == "minecraft:crafting_table" else 0,
-        )
-        monkeypatch.setattr(harness_ops, "available", lambda: True)
-        monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
-        monkeypatch.setattr(harness_ops, "craft_recipe_manual", fake_recipe_manual)
-        # The table now carries tool recipes (stone/iron tools, wooden_hoe), so
-        # craft() runs its plank/stick dependency guards first. Those are
-        # covered by their own tests; stub them here so this test stays about
-        # routing rather than re-exercising a live gather_wood loop.
-        monkeypatch.setattr(
-            inventory, "_ensure_wooden_tool_ingredients", lambda *_a, **_k: True
-        )
-        monkeypatch.setattr(inventory, "ensure_tool_sticks", lambda *_a, **_k: True)
+    monkeypatch.setattr(harness_ops, "craft_recipe_manual", fake_recipe_manual)
+    transport = DummyTransport()
+    expected = manual_spec(item_id, counts)
 
-        assert inventory.craft(client, item_id, 1) is True, item_id
-        output = spec.get("output", 1)
-        assert driven == [(item_id, tuple(spec["placements"]), 1, output)], item_id
+    assert inventory.craft(DummyClient(transport), item_id, 1)
+    assert driven == [(item_id, expected["placements"], 1, expected["output"])]
+    assert not any(route in {"craft", "auto_craft"} for route, _ in transport.calls)
 
 
 @pytest.mark.parametrize("gold", [5, 7])
@@ -1570,8 +1587,9 @@ def test_golden_helmet_uses_one_verified_recipe_without_empty_clicks(monkeypatch
             return {"inventory": [dict(slot=i, id=item, count=n)
                                   for i, (item, n) in enumerate(carried.items()) if n]}
         if route == "get_screen":
-            return {"type": "CraftingMenu", "slots": [
-                dict(slot=i, id=ingot if i == 37 else "minecraft:air", count=gold if i == 37 else 0)
+            return {"type": "CraftingMenu", "sync_id": 7, "cursor_empty": True, "slots": [
+                dict(slot=i, id=ingot if i == 37 else "minecraft:air", count=gold if i == 37 else 0,
+                     plain_for_feed=i == 37)
                 for i in range(46)
             ]}
         if route != "place_recipe":
@@ -1605,6 +1623,10 @@ def test_manual_grid_recipe_scales_crafts_for_multi_output(monkeypatch):
     transport = DummyTransport()
     client = DummyClient(transport)
     monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: bool(driven))
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: {
+        "minecraft:flint": 2, "minecraft:stick": 2, "minecraft:feather": 2,
+        "minecraft:crafting_table": 1,
+    })
     monkeypatch.setattr(
         inventory,
         "count_item",
@@ -1689,275 +1711,6 @@ def test_place_recipe_rejects_nonpositive_batch_without_dispatch():
         [("minecraft:wheat", 1)],
         crafts=0,
     )
-
-
-def test_place_recipe_timeout_never_falls_back_to_duplicate_clicks(monkeypatch):
-    from baritone_client.core.exceptions import BridgeResponseTimeout
-
-    class DummyTransport:
-        def dispatch(self, route, _payload, **_kwargs):
-            assert route == "place_recipe"
-            raise BridgeResponseTimeout(
-                route,
-                transport_type="tcp",
-                request_sent=True,
-            )
-
-    fallback_called = False
-
-    def fallback(*_args, **_kwargs):
-        nonlocal fallback_called
-        fallback_called = True
-        return True
-
-    monkeypatch.setattr(
-        harness_ops,
-        "_load",
-        lambda: {
-            "ensure_crafting_output_space": lambda _ctx: True,
-            "craft_recipe_manual": fallback,
-            "TestContext": lambda client: type(
-                "Context", (), {"client": client, "log_event": lambda *_args: None}
-            )(),
-        },
-    )
-
-    with pytest.raises(BridgeResponseTimeout):
-        harness_ops.craft_recipe_manual(
-            DummyClient(DummyTransport()),
-            "minecraft:bread",
-            [("minecraft:wheat", 1), ("minecraft:wheat", 2), ("minecraft:wheat", 3)],
-            crafts=3,
-        )
-    assert fallback_called is False
-
-
-def test_place_recipe_partial_batch_never_falls_back_to_duplicate_clicks(monkeypatch):
-    calls = 0
-
-    class DummyTransport:
-        def dispatch(self, route, payload, **_kwargs):
-            nonlocal calls
-            assert route == "place_recipe"
-            calls += 1
-            if calls == 1:
-                return {
-                    "data": {
-                        "crafted": True,
-                        "crafts_completed": payload["crafts"],
-                    }
-                }
-            return {
-                "data": {
-                    "crafted": False,
-                    "crafts_completed": 0,
-                    "error": "no_output",
-                }
-            }
-
-    fallback_called = False
-
-    def fallback(*_args, **_kwargs):
-        nonlocal fallback_called
-        fallback_called = True
-        return True
-
-    monkeypatch.setattr(
-        harness_ops,
-        "_load",
-        lambda: {
-            "ensure_crafting_output_space": lambda _ctx: True,
-            "craft_recipe_manual": fallback,
-            "TestContext": lambda client: type(
-                "Context", (), {"client": client, "log_event": lambda *_args: None}
-            )(),
-        },
-    )
-
-    with pytest.raises(RuntimeError, match="3/5 confirmed crafts"):
-        harness_ops.craft_recipe_manual(
-            DummyClient(DummyTransport()),
-            "minecraft:bread",
-            [("minecraft:wheat", 1), ("minecraft:wheat", 2), ("minecraft:wheat", 3)],
-            crafts=5,
-        )
-    assert calls == 2
-    assert fallback_called is False
-
-
-def test_craft_recipe_manual_bridge_fallback(monkeypatch):
-    from tests.functional.shared import inventory_ops
-
-    class DummyTransport:
-        def __init__(self):
-            self.calls = []
-
-        def dispatch(self, route, payload):
-            self.calls.append((route, payload))
-            if route == "place_recipe":
-                raise RuntimeError("Unsupported command")
-            if route == "get_screen":
-                return {
-                    "type": "class_1714",
-                    "slots": [
-                        {"slot": 0, "id": "minecraft:shield", "count": 1},
-                        *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(1, 10)],
-                        {"slot": 10, "id": "minecraft:iron_ingot", "count": 1},
-                        {"slot": 11, "id": "minecraft:oak_planks", "count": 1},
-                        *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(12, 46)],
-                    ]
-                }
-            return {}
-
-    class DummyContext:
-        def __init__(self, transport):
-            self.client = DummyClient(transport)
-            self._books = 0
-
-        def log_event(self, _event):
-            pass
-
-    class DummyClient:
-        def __init__(self, transport):
-            self.transport = transport
-
-    # We mock do_close_container to avoid sleeping
-    # and to simulate successful click / output capture
-    monkeypatch.setattr(inventory_ops, "do_close_container", lambda _ctx: None)
-    monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
-
-    transport = DummyTransport()
-    ctx = DummyContext(transport)
-
-    placements = [("minecraft:iron_ingot", 1), ("#planks", 4)]
-
-    # We mock count_item to simulate item crafted
-    count_calls = 0
-    def mock_count_item(item_id):
-        nonlocal count_calls
-        count_calls += 1
-        if count_calls > 1:
-            return 1 # after craft
-        return 0
-    ctx.count_item = mock_count_item
-
-    # This should fall back to python clicks and return true
-    res = inventory_ops.craft_recipe_manual(ctx, "minecraft:shield", placements, crafts=1, output_per_recipe=1)
-    assert res is True
-
-    # Verify we tried place_recipe and then did get_screen and inventory_clicks
-    routes = [r for r, p in transport.calls]
-    assert "place_recipe" in routes
-    assert "get_screen" in routes
-    assert "inventory_click" in routes
-
-
-def test_craft_recipe_manual_matches_underscore_planks_selector(monkeypatch):
-    """_craft_tool_manual_generic passes "_planks" (not "#planks") as the
-    wooden-tool material selector. craft_recipe_manual must recognize both as
-    "any plank family" -- an exact-equality fallback against a real item id
-    like "minecraft:spruce_planks" never matches, and every wooden tool craft
-    fails at this step regardless of carried plank count. Confirmed live:
-    Bot09 stuck looping "missing _planks" with 8 spruce planks in hand."""
-    from tests.functional.shared import inventory_ops
-
-    class DummyTransport:
-        def __init__(self):
-            self.calls = []
-
-        def dispatch(self, route, payload):
-            self.calls.append((route, payload))
-            if route == "place_recipe":
-                raise RuntimeError("Unsupported command")
-            if route == "get_screen":
-                return {
-                    "type": "class_1714",
-                    "slots": [
-                        {"slot": 0, "id": "minecraft:wooden_pickaxe", "count": 1},
-                        *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(1, 10)],
-                        {"slot": 10, "id": "minecraft:spruce_planks", "count": 8},
-                        {"slot": 11, "id": "minecraft:stick", "count": 2},
-                        *[{"slot": slot, "id": "minecraft:air", "count": 0} for slot in range(12, 46)],
-                    ]
-                }
-            return {}
-
-    class DummyContext:
-        def __init__(self, transport):
-            self.client = DummyClient(transport)
-
-        def log_event(self, _event):
-            pass
-
-    class DummyClient:
-        def __init__(self, transport):
-            self.transport = transport
-
-    monkeypatch.setattr(inventory_ops, "do_close_container", lambda _ctx: None)
-    monkeypatch.setattr(inventory_ops.time, "sleep", lambda _seconds: None)
-
-    transport = DummyTransport()
-    ctx = DummyContext(transport)
-
-    placements = [
-        ("_planks", 1), ("_planks", 2), ("_planks", 3),
-        ("minecraft:stick", 5), ("minecraft:stick", 8),
-    ]
-
-    count_calls = 0
-    def mock_count_item(item_id):
-        nonlocal count_calls
-        count_calls += 1
-        if count_calls > 1:
-            return 1  # after craft
-        return 0
-    ctx.count_item = mock_count_item
-
-    res = inventory_ops.craft_recipe_manual(
-        ctx, "minecraft:wooden_pickaxe", placements, crafts=1, output_per_recipe=1
-    )
-    assert res is True
-
-
-def test_harness_fallback_does_not_submit_atomic_recipe_twice(monkeypatch):
-    calls = []
-
-    class DummyTransport:
-        def dispatch(self, route, payload, **_kwargs):
-            calls.append((route, payload))
-            if route == "place_recipe":
-                return {"data": {"crafted": False, "error": "output_not_collected"}}
-            return {}
-
-    client = DummyClient(DummyTransport())
-    fallback_args = {}
-
-    monkeypatch.setattr(
-        harness_ops,
-        "_load",
-        lambda: {
-            "ensure_crafting_output_space": lambda _ctx: True,
-            "craft_recipe_manual": lambda _ctx, result_id, placements, **kwargs: (
-                fallback_args.update(
-                    result_id=result_id,
-                    placements=placements,
-                    **kwargs,
-                )
-                or True
-            ),
-            "TestContext": lambda client: type(
-                "Context", (), {"client": client, "log_event": lambda *_args: None}
-            )(),
-        },
-    )
-
-    assert harness_ops.craft_recipe_manual(
-        client,
-        "minecraft:bucket",
-        [("minecraft:iron_ingot", 1), ("minecraft:iron_ingot", 3), ("minecraft:iron_ingot", 5)],
-    )
-    assert [route for route, _payload in calls].count("place_recipe") == 1
-    assert fallback_args["try_bridge"] is False
 
 
 def test_plank_requirement_uses_batch_yield_not_one_per_stick(monkeypatch):
@@ -2171,69 +1924,12 @@ def test_torch_has_a_manual_grid_fallback():
     """There was no manual fallback for torches, so when the bridge craft
     reported "Missing ingredients" and auto_craft reported "Recipe not found",
     every method failed."""
-    from baritone_client.common.inventory import _MANUAL_GRID_RECIPES
-
-    spec = _MANUAL_GRID_RECIPES["minecraft:torch"]
+    spec = manual_spec("minecraft:torch", {"minecraft:charcoal": 1, "minecraft:stick": 1})
     assert spec["output"] == 4
     placements = dict((item, slot) for item, slot in spec["placements"])
     # Fuel directly above the stick: slots 1 and 4 in a row-major 3x3.
-    assert placements["#coals"] == 1
+    assert placements["minecraft:charcoal"] == 1
     assert placements["minecraft:stick"] == 4
-
-
-def test_manual_placement_selector_matches_charcoal():
-    """A "#coals" placement never matched a literal item id, so a bot holding
-    charcoal could not manually craft torches."""
-    import re
-    from pathlib import Path
-
-    source = Path("tests/functional/shared/inventory_ops.py").read_text(
-        encoding="utf-8"
-    )
-    assert '"#coals", "any_coal"' in source, (
-        "the manual placement matcher must resolve the #coals selector"
-    )
-    assert "minecraft:charcoal" in source
-
-
-def test_placement_selectors_resolve_to_a_carried_item(monkeypatch):
-    """The bridge's native place_recipe only understands literal item ids and
-    rejected a "#coals" selector outright ("Missing ingredient '#coals' for
-    grid slot 1"). Resolving to whichever fuel the bot actually carries lets
-    the fast path work. Live 2026-07-31: Bot16 held 6 charcoal, 0 coal."""
-    from baritone_client.common import harness_ops
-
-    monkeypatch.setattr(
-        "baritone_client.common.inventory.count_item",
-        lambda _c, item: 6 if item == "minecraft:charcoal" else 0,
-    )
-    resolved = harness_ops._resolve_placement_selectors(
-        object(), [("#coals", 1), ("minecraft:stick", 4)]
-    )
-    assert resolved == [("minecraft:charcoal", 1), ("minecraft:stick", 4)]
-
-
-def test_placement_selector_passes_through_when_nothing_carried(monkeypatch):
-    """With no member carried the selector is left alone so the existing
-    error path still reports the real missing ingredient."""
-    from baritone_client.common import harness_ops
-
-    monkeypatch.setattr(
-        "baritone_client.common.inventory.count_item", lambda _c, _i: 0
-    )
-    resolved = harness_ops._resolve_placement_selectors(object(), [("#coals", 1)])
-    assert resolved == [("#coals", 1)]
-
-
-def test_plank_selector_is_left_for_the_harness(monkeypatch):
-    """#planks is resolved by the harness matcher itself; do not rewrite it."""
-    from baritone_client.common import harness_ops
-
-    monkeypatch.setattr(
-        "baritone_client.common.inventory.count_item", lambda _c, _i: 9
-    )
-    resolved = harness_ops._resolve_placement_selectors(object(), [("#planks", 1)])
-    assert resolved == [("#planks", 1)]
 
 
 def test_select_item_uses_the_harness_hotbar_swap_and_selects_that_slot(monkeypatch):
@@ -2379,8 +2075,8 @@ def test_clear_occluded_chest_face_never_breaks_machinery_or_lighting():
 def _grid(item_id):
     """The 3x3 grid of a manual recipe as rows of short names ('.' for empty)."""
     cells = ["."] * 9
-    for selector, slot in inventory._MANUAL_GRID_RECIPES[item_id]["placements"]:
-        cells[slot - 1] = "S" if selector == "minecraft:stick" else "P" if selector.endswith("_planks") else "?"
+    for slot, (item,) in table_slots(RECIPES[item_id]):
+        cells[slot - 1] = "S" if item == "minecraft:stick" else "P" if item.endswith("_planks") else "?"
     return ["".join(cells[row * 3:row * 3 + 3]) for row in range(3)]
 
 
@@ -2388,12 +2084,12 @@ def _grid(item_id):
 def test_fence_and_gate_recipes_have_the_vanilla_shapes(wood):
     # Live A1 2026-12-13: the bridge had no fence recipe ("Recipe not found"),
     # so the animal pen could not get past its earthwork.
-    assert _grid(f"minecraft:{wood}_fence") == ["...", "PSP", "PSP"]
-    assert _grid(f"minecraft:{wood}_fence_gate") == ["...", "SPS", "SPS"]
-    assert inventory._MANUAL_GRID_RECIPES[f"minecraft:{wood}_fence"]["output"] == 3
-    assert inventory._MANUAL_GRID_RECIPES[f"minecraft:{wood}_fence_gate"]["output"] == 1
+    assert _grid(f"minecraft:{wood}_fence") == ["PSP", "PSP", "..."]
+    assert _grid(f"minecraft:{wood}_fence_gate") == ["SPS", "SPS", "..."]
+    assert RECIPES[f"minecraft:{wood}_fence"]["output"] == 3
+    assert RECIPES[f"minecraft:{wood}_fence_gate"]["output"] == 1
     assert _grid(f"minecraft:{wood}_door") == ["PP.", "PP.", "PP."]
-    assert inventory._MANUAL_GRID_RECIPES[f"minecraft:{wood}_door"]["output"] == 3
+    assert RECIPES[f"minecraft:{wood}_door"]["output"] == 3
 
 
 def test_a_pen_ring_of_fences_is_crafted_on_the_grid_without_native_recipes(monkeypatch):
@@ -2401,6 +2097,9 @@ def test_a_pen_ring_of_fences_is_crafted_on_the_grid_without_native_recipes(monk
     transport = DummyTransport()
     client = DummyClient(transport)
     monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_a, **_k: bool(driven))
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: {
+        "minecraft:oak_planks": 32, "minecraft:stick": 16, "minecraft:crafting_table": 1,
+    })
     monkeypatch.setattr(inventory, "count_item", lambda _c, item: 1 if item == "minecraft:crafting_table" else 0)
     monkeypatch.setattr(harness_ops, "available", lambda: True)
     monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
@@ -2409,3 +2108,126 @@ def test_a_pen_ring_of_fences_is_crafted_on_the_grid_without_native_recipes(monk
     assert inventory.craft(client, "minecraft:oak_fence", 23) is True
     assert driven == [("minecraft:oak_fence", 8, 3)]
     assert not [route for route, _payload in transport.calls if route in ("craft", "auto_craft")]
+
+
+def test_known_grid_switches_to_remaining_ingredients_between_verified_batches(monkeypatch):
+    torch, stick, coal, charcoal, table = (
+        f"minecraft:{name}" for name in ("torch", "stick", "coal", "charcoal", "crafting_table")
+    )
+    held = Counter({stick: 3, coal: 1, charcoal: 2, table: 1, torch: 6})
+    monkeypatch.setattr(inventory, "get_inventory", lambda _c: dict(held))
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda _c: True)
+
+    batches = []
+
+    def craft_batch(_client, result, placements, crafts, output_per_recipe):
+        batches.append((placements, crafts))
+        for ingredient, _ in placements:
+            held[ingredient] -= crafts
+            assert held[ingredient] >= 0
+        held[result] += output_per_recipe * crafts
+        return True
+
+    monkeypatch.setattr(harness_ops, "craft_recipe_manual", craft_batch)
+    transport = DummyTransport()
+
+    assert CraftingAction().craft(SimpleNamespace(client=DummyClient(transport)), torch, 9)
+    assert sorted(batches) == sorted([([(coal, 1), (stick, 4)], 1), ([(charcoal, 1), (stick, 4)], 2)])
+    assert held[torch] == 18
+    assert not any(route in {"craft", "auto_craft"} for route, _ in transport.calls)
+
+
+def test_partial_native_craft_stops_without_replaying_through_another_route(monkeypatch):
+    stick = "minecraft:stick"
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
+    transport = DummyTransport({
+        "craft": {"data": {"crafted": True, "crafts_completed": 1, "error": "ingredients exhausted"}},
+    })
+
+    assert not inventory.craft(DummyClient(transport), stick, 8)
+    assert transport.calls == [("craft", {"item": stick, "count": 3})]
+
+
+def test_unverified_collection_never_replays_even_with_zero_confirmed(monkeypatch):
+    from baritone_client.common.recipe_bridge import try_place_recipe
+
+    failure = {"data": {"error": "output_not_collected", "retry_safe": False, "crafts_completed": 0}}
+    transport = DummyTransport({"craft": failure, "place_recipe": failure})
+    client = DummyClient(transport)
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
+    assert not inventory.craft(client, "minecraft:stick", 4)
+    assert [route for route, _ in transport.calls] == ["craft"]
+    with pytest.raises(RuntimeError, match="refusing duplicate"):
+        try_place_recipe(client, "minecraft:stick", [("minecraft:oak_planks", 1)])
+
+
+def test_specific_plank_request_does_not_accept_other_wood(monkeypatch):
+    transport = FoodAndIronTransport()
+    monkeypatch.setattr(harness_ops, "available", lambda: True)
+
+    def wrong_wood(*args):
+        transport.items["minecraft:oak_planks"] = 4
+        return True
+
+    monkeypatch.setattr(harness_ops, "craft_planks_manual", wrong_wood)
+    monkeypatch.setattr(inventory, "_wait_craft_result",
+                        lambda client, item, target: inventory.count_item(client, item) >= target)
+    assert not inventory.craft(DummyClient(transport), "minecraft:birch_planks", 4)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "exception", "no_delta", "empty"])
+@pytest.mark.parametrize("craft_fn", [inventory.craft, inventory.craft_item])
+def test_unknown_craft_never_replays(monkeypatch, failure, craft_fn):
+    from baritone_client.core.exceptions import CommandError
+
+    calls = []
+
+    def dispatch(route, payload, **kwargs):
+        calls.append(route)
+        if failure == "timeout":
+            raise CommandError("timed out")
+        if failure == "exception":
+            raise OSError("connection closed")
+        return {} if failure == "empty" else {"crafted": True, "crafts_completed": 1}
+
+    client = DummyClient(SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
+    monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_: False)
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    assert not craft_fn(client, "minecraft:stick", 1)
+    assert calls == ["craft"]
+    if failure != "no_delta":
+        with pytest.raises((RuntimeError, OSError)):
+            harness_ops.place_recipe(client, "minecraft:stick", [("minecraft:oak_planks", 1)])
+        assert calls == ["craft", "place_recipe"]
+
+
+def test_native_batches_only_continue_after_confirmation(monkeypatch):
+    calls = []
+    count = 0
+
+    def dispatch(route, payload, **kwargs):
+        nonlocal count
+        calls.append(payload["count"])
+        count += payload["count"]
+        return {"crafted": True, "crafts_completed": payload["count"]}
+
+    client = DummyClient(SimpleNamespace(dispatch=dispatch))
+    monkeypatch.setattr(inventory, "count_item", lambda *_: count)
+    monkeypatch.setattr(harness_ops, "available", lambda: False)
+    assert inventory._craft_via_bridge(client, "minecraft:bread", 8, 8)
+    assert calls == [3, 3, 2]
+
+
+def test_queued_action_requires_verified_craft(monkeypatch):
+    from baritone_client.automator.actions import CraftAction, ActionStatus
+
+    calls = []
+    monkeypatch.setattr(inventory, "craft", lambda client, item, qty: calls.append((item, qty)) or False)
+    action = CraftAction("minecraft:stick", 4)
+    action.execute(object())
+    assert calls == [("minecraft:stick", 4)]
+    assert action.status is ActionStatus.FAILED

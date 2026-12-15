@@ -1312,9 +1312,6 @@ class FoodAndIronHandler(PhaseHandler):
         nearby, local = iron_age_provisioning.mining_workstation_targets(
             self, client
         )
-        if not harness_ops.available():
-            print("  Functional crafting-table harness is unavailable.")
-            return False
 
         if nearby is not None:
             if harness_ops.ensure_crafting_table_open(client, table_pos=nearby):
@@ -1331,6 +1328,10 @@ class FoodAndIronHandler(PhaseHandler):
             if not craft(client, "minecraft:crafting_table", 1):
                 return False
 
+        from ...common.automation_utils import place_block
+
+        if not place_block(client, *local, "minecraft:crafting_table"):
+            return False
         if not harness_ops.ensure_crafting_table_open(client, table_pos=local):
             return False
         _safe_close_screen(client, "new crafting table")

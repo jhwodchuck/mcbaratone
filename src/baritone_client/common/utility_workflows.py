@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+from .crafting_stations import run_station_job, supports_station_job
 from .utility_blocks import FAMILIES, response_data
 from .utility_interactions import _inventory, place_on_face, wait_for_block
 from .utility_redstone import (
@@ -15,7 +16,6 @@ from .utility_redstone import (
 )
 from .inventory import select_item
 
-RECIPES = {"anvil", "cartography_table", "grindstone", "loom", "smithing_table", "stonecutter"}
 STORES = {
     "chest",
     "trapped_chest",
@@ -160,10 +160,8 @@ def runner(job):
         return _place
     if action == "configure" and family in CONTROLS:
         return _configure
-    if action == "craft" and family in RECIPES:
-        from .utility_recipes import run_recipe
-
-        return run_recipe
+    if supports_station_job(family, action):
+        return run_station_job
     if action in {"route", "sort", "observe_hopper"} and family in STORES:
         from .utility_logistics import run_logistics
 
@@ -173,15 +171,6 @@ def runner(job):
         from .utility_rail import run_rail
 
         return run_rail
-    if action in {"process", "collect"} and family in {
-        "campfire",
-        "soul_campfire",
-        "composter",
-        "cauldron",
-    }:
-        from .utility_production import run_production
-
-        return run_production
     if action in {"assign", "trade", "lock"}:
         from .villager import VILLAGER_WORKSTATIONS
         from .utility_villagers import run_villager
@@ -189,9 +178,7 @@ def runner(job):
         if "minecraft:" + family in VILLAGER_WORKSTATIONS.values():
             return run_villager
     if (
-        action == "crafter_cycle"
-        and family == "crafter"
-        or action in {"switch_assert", "switch_sequence"}
+        action in {"switch_assert", "switch_sequence"}
         and family == "lever"
         or action in {"diagnose", "place_blueprint"}
     ):
