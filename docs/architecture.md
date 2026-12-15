@@ -111,6 +111,39 @@ replenished equipment/resources, verified returns, and a new objective over a
 full day without operator repair. Heartbeats and harvest-only loops cannot
 establish that acceptance.
 
+## Nether progression
+
+A ready Nether departure takes priority over optional home construction.
+When a missing helmet blocks departure, the scheduler checks mining and kit
+work first, then allows bounded home production during otherwise idle holds.
+A food shortage still permits farm construction, fuel and furnace work.
+The next decision reassesses departure. Food recovery and defense still
+take priority. If gold is
+missing, the miner can prepare a durable pickaxe or take a gold trip below
+the normal iron stock target. Daylight, survival, tool and retry checks still
+apply. Portal entry from the Overworld requires a verified golden helmet.
+A bot already in the Nether can return without meeting the departure thresholds.
+
+At home, the controller tries to restock iron-tier tools, a bow, 32 arrows
+and a water bucket using available materials. Missing End supplies do not
+create additional Nether holds. A lower-tier backup cannot retire the last
+iron-tier sword or pickaxe.
+
+Run this offline against one controller's telemetry directory.
+
+```sh
+python -m baritone_client.nether_report path/to/telemetry
+```
+
+The report groups the retained job history by UTC day. Use `--utc-offset`
+with an integer hour offset for a fixed local day boundary. The first and
+last days can be partial. A hold counts a scheduler decision that explicitly
+held the Nether phase. A selection can lead to several attempts when the
+phase retries. Attempts count handler starts below six rods, hunts count
+calls to the blaze search, and peak rods is the largest observed carried
+count. Earlier history without execution events reports unknown values as
+`null`. A hunt or a high inventory count alone cannot prove a safe return.
+
 ## Uncertain mutations
 
 Read operations may be retried within a bound. Mutating operations require

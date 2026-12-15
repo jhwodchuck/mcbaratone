@@ -2073,6 +2073,10 @@ def _craft_with_table(client, item_id: str, qty: int, *, table_pos=None) -> bool
         return True
     missing = qty - current
 
+    if item_id == "minecraft:golden_helmet" and table_pos is None:
+        # The manual recipe already tries alternate tables before placement.
+        return craft(client, item_id, missing) and count_item(client, item_id) >= qty
+
     # Tool recipes depend on sticks, which are made in the player 2x2 grid.
     # Prepare them before opening the crafting table; otherwise the manual
     # fallback sees planks but no sticks and loops forever.
@@ -2125,9 +2129,7 @@ def _craft_with_table(client, item_id: str, qty: int, *, table_pos=None) -> bool
         import math
         px, py, pz = math.floor(float(pos[0])), math.floor(float(pos[1])), math.floor(float(pos[2]))
         
-        # Try a few spots around the player
-        found_spot = False
-        # Try spots with Y variations too (player might be underground)
+        # Include vertical offsets for underground work.
         offsets = [
              # Same Y level
              (2, 0, 0), (-2, 0, 0), (0, 0, 2), (0, 0, -2),

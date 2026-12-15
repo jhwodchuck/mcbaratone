@@ -171,6 +171,7 @@ def test_nether_handler_persists_portal_pair_and_fortress(monkeypatch, tmp_path)
 
     monkeypatch.setattr(nether_prep, "_ensure_raw_planks", lambda *_args: True)
     monkeypatch.setattr(handler, "_ensure_nether_readiness", lambda *_args: True)
+    monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: True)
     monkeypatch.setattr(
         nether_prep,
         "ensure_supplies",
@@ -777,6 +778,7 @@ def test_enter_nether_tries_every_persisted_portal(monkeypatch, tmp_path):
          "tags": ["active", "entry"]},                          # the real one
     ])
 
+    monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: True)
     tried = []
 
     def fake_enter(_client, portal, *, target_dimension, timeout):
@@ -799,6 +801,7 @@ def test_enter_nether_fails_only_when_every_portal_is_dead(monkeypatch, tmp_path
         {"x": -144, "y": 69, "z": -278, "dimension": "overworld", "tags": ["active"]},
         {"x": -141, "y": 68, "z": -279, "dimension": "overworld", "tags": ["shared"]},
     ])
+    monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: True)
     tried = []
     monkeypatch.setattr(
         nether_prep, "enter_portal",
@@ -1292,6 +1295,7 @@ def test_blaze_hunt_widens_when_local_fortress_scan_is_empty(monkeypatch):
 def test_blaze_spawner_camp_holds_position_and_reanchors(monkeypatch):
     """An empty first scan must not walk out of spawner activation range."""
     client = SimpleNamespace(transport=PortalTransport())
+    client.transport.dimension = "minecraft:the_nether"
     client.transport.blocks[(-332, 70, 104)] = "minecraft:spawner"
     rods = {"count": 0}
     travels = []
@@ -1844,3 +1848,54 @@ def test_choose_portal_site_returns_the_first_qualifying_ring():
         chosen = nether_prep._choose_portal_site(client=None, snapshot=snapshot)
 
     assert chosen == qualifying_origin
+
+
+def test_fortress_search_stops_after_dimension_change(monkeypatch):
+    calls = []
+    dims = iter(("the_nether", "overworld"))
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_state":
+            return {"dimension": next(dims), "block_position": dict(x=0, y=64, z=0)}
+        return {}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert nether.find_nether_fortress(client, timeout=2) is None
+    assert calls == ["get_state", "explore", "get_state", "cancel"]
+
+
+@pytest.mark.parametrize("path_flags", [{}, {"is_pathing": False}])
+def test_blaze_vertical_stall_never_descends(monkeypatch, path_flags):
+    calls = []
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_state":
+            return dict(path_flags, dimension="the_nether", block_position=dict(x=0, y=80, z=0))
+        return {}
+
+    monkeypatch.setattr(nether.time, "sleep", lambda _: None)
+    monkeypatch.setattr("baritone_client.common.combat.survival_tick", lambda *_: False)
+    monkeypatch.setattr("baritone_client.common.navigation.run_navigation_defense", lambda *_: False)
+    monkeypatch.setattr(nether, "try_lower_surface_egress", lambda *a, **k: pytest.fail("unsafe descent"))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert not nether._travel_to(client, (0, 64, 0), radius=4, require_nether=True)
+    assert calls.count("goto") == 1 and calls[-1] == "cancel"
+
+
+@pytest.mark.parametrize("reply, success", [({"cancelled": True}, True), ({"cancelled": False}, False), ({}, False)])
+def test_blaze_arrival_releases_remaining_path_before_handoff(monkeypatch, reply, success):
+    calls = []
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_state":
+            return dict(dimension="the_nether", is_pathing=True, block_position=dict(x=0, y=64, z=6))
+        return reply if route == "cancel" else {}
+
+    monkeypatch.setattr("baritone_client.common.combat.survival_tick", lambda *_: False)
+    monkeypatch.setattr("baritone_client.common.navigation.run_navigation_defense", lambda *_: False)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert nether._travel_to(client, (0, 64, 0), radius=4, require_nether=True) is success
+    assert calls == ["goto", "get_state", "cancel"]

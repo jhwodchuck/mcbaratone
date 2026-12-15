@@ -159,6 +159,7 @@ class DecisionTrace:
                 mining_stock=self.mining_stock,
                 gates=self._gates(now, local, clocks, stock, reserve),
                 signals_observed=s.observed, dimension=s.dimension, health=s.health, hunger=s.food,
+                blaze_rods=s.count("minecraft:blaze_rod") if s.observed else None,
                 reserve_before=reserve, reserve_target=food_opportunity.BALANCED_PREPARED_FOOD_TARGET,
                 wheat_before=s.count("minecraft:wheat") if s.observed else None,
                 carrots_before=s.count("minecraft:carrot") if s.observed else None,

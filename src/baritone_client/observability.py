@@ -53,7 +53,10 @@ _EVENT_BACKUPS = max(1, int(os.environ.get("MC_EVENT_JOURNAL_BACKUPS", "3")))
 _HISTORY_BYTES = 2 * 1024 * 1024
 _HISTORY_FIELDS = {
     "session_start": "source_revision",
-    "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target gates",
+    "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target gates blaze_rods",
+    "nether_attempt": "blaze_rods",
+    "blaze_hunt": "blaze_rods",
+    "blaze_result": "blaze_rods",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
     "storage_access": "chest outcome duration_ms recovery_allowed access_stand",
     "mining_capacity": "free_after required spare_picks items",
