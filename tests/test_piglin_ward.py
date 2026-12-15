@@ -422,13 +422,11 @@ def test_gold_is_wanted_with_no_ward_and_no_gold():
     assert piglin_ward.gold_wanted(client_for(bot), state=None) is True
 
 
-@pytest.mark.parametrize("setup", ["worn", "carried", "boots", "ingots", "raw"])
+@pytest.mark.parametrize("setup", ["worn", "carried", "ingots", "raw"])
 def test_gold_is_not_wanted_once_a_ward_or_enough_gold_is_at_hand(setup):
     bot = Bot(dimension=OVERWORLD, helmet=WARD if setup == "worn" else "minecraft:iron_helmet")
     if setup == "carried":
         bot.put(20, WARD)
-    if setup == "boots":
-        bot.put(20, "minecraft:golden_boots")
     if setup == "ingots":
         bot.put(20, GOLD, count=5)
     if setup == "raw":
@@ -438,7 +436,7 @@ def test_gold_is_not_wanted_once_a_ward_or_enough_gold_is_at_hand(setup):
 
 
 @pytest.mark.parametrize("banked, wanted", [({GOLD: 3}, False), ({GOLD: 2}, True),
-                                            ({"minecraft:golden_boots": 1}, False)])
+                                            ({WARD: 1}, False), ({"minecraft:golden_boots": 1}, True)])
 def test_gold_banked_near_home_counts(monkeypatch, banked, wanted):
     bot = Bot(dimension=OVERWORLD)
     bot.put(20, GOLD, count=2)

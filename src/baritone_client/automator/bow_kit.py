@@ -70,10 +70,10 @@ def banked(client: Any, state: Any, item_id: str) -> int:
     )
 
 
-def kit_needs(client: Any, state: Any) -> Tuple[bool, bool]:
+def kit_needs(client: Any, state: Any, *, arrow_min=ARROW_MIN) -> Tuple[bool, bool]:
     """(craft a bow, craft arrows), each only when its materials exist."""
     bow = not has_durable_bow(client) and _carried(client, STRING) + banked(client, state, STRING) >= 3
-    arrows = _carried(client, ARROW) < ARROW_MIN and all(
+    arrows = _carried(client, ARROW) < arrow_min and all(
         _carried(client, item) + banked(client, state, item) >= 1 for item in (FEATHER, FLINT)
     )
     return bow, arrows
@@ -135,7 +135,7 @@ def _score(client: Any) -> int:
     return _carried(client, ARROW) + (100 if has_durable_bow(client) else 0)
 
 
-def run_bow_kit(client: Any, state: Any) -> Tuple[bool, str, int, int]:
+def run_bow_kit(client: Any, state: Any, *, expedition=False) -> Tuple[bool, str, int, int]:
     """Fetch materials at home and craft; success needs the kit to improve."""
     from . import iron_stockpile as mine
     from .armor_recovery import _home
@@ -146,20 +146,22 @@ def run_bow_kit(client: Any, state: Any) -> Tuple[bool, str, int, int]:
         return False, "bow kit: home unknown", before, before
     if not mine._near(client, anchor, mine.HOME_RANGE) and not mine._walk_home(client, anchor):
         return False, "bow kit: could not get home", before, before
-    bow, arrows = kit_needs(client, state)
+    target = 32 if expedition else ARROW_MIN
+    bow, arrows = kit_needs(client, state, arrow_min=target)
     quiver = _carried(client, ARROW)
-    _ensure_sticks(client, state, anchor, (3 if bow else 0) + (ARROW_BATCHES if arrows else 0))
+    batches = (target - quiver + 3) // 4 if expedition else ARROW_BATCHES
+    _ensure_sticks(client, state, anchor, (3 if bow else 0) + (batches if arrows else 0))
     made = []
     if bow:
         _withdraw(client, state, anchor, STRING, 3)
         if _carried(client, STRING) >= 3 and _craft(client, BOW, 1) and has_durable_bow(client):
             made.append("bow")
     if arrows:
-        _withdraw(client, state, anchor, FEATHER, ARROW_BATCHES)
-        _withdraw(client, state, anchor, FLINT, ARROW_BATCHES)
-        for _ in range(ARROW_BATCHES):
+        _withdraw(client, state, anchor, FEATHER, batches)
+        _withdraw(client, state, anchor, FLINT, batches)
+        for _ in range(batches):
             count = _carried(client, ARROW)
-            if min(_carried(client, FEATHER), _carried(client, FLINT)) < 1:
+            if min(_carried(client, FEATHER), _carried(client, FLINT), _carried(client, STICK)) < 1:
                 break
             if not _craft(client, ARROW, 4) or _carried(client, ARROW) <= count:
                 break

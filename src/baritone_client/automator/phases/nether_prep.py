@@ -2,6 +2,8 @@
 Phase 4: Nether Logic
 """
 
+from ...observability import emit_diagnostic
+from ..nether_kit import restock_expedition
 from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
 from ..state_manager import Phase, StateManager
@@ -173,6 +175,7 @@ class NetherAndBlazeHandler(PhaseHandler):
                     )
             return self._record_blaze_supply(client, state)
 
+        emit_diagnostic("nether_attempt", blaze_rods=rods)
         tasks = [
             ActionTask(
                 "Verify Nether expedition loadout",
@@ -437,6 +440,9 @@ class NetherAndBlazeHandler(PhaseHandler):
         """
         snapshot = client.transport.dispatch("get_state", {})
         if self._nether_loadout_ready(client, snapshot):
+            if "overworld" in str(snapshot.get("dimension", "")).lower():
+                restock_expedition(client, state)
+                return self._nether_loadout_ready(client)
             return True
 
         if "nether" in str(snapshot.get("dimension", "")).lower():
@@ -562,6 +568,8 @@ class NetherAndBlazeHandler(PhaseHandler):
             if _emergency_food_count(client) < 6:
                 recover_food_from_known_sources(client, state, minimum_food=18)
         eat_until_hunger(client, minimum_food=18)
+        if "overworld" in str(snapshot.get("dimension", "")).lower():
+            restock_expedition(client, state)
         verified = self._nether_loadout_ready(client)
         if not verified:
             print(
@@ -654,7 +662,8 @@ class NetherAndBlazeHandler(PhaseHandler):
             put_on_ward(client, state, provision=False)
             return True
         if not put_on_ward(client, state):
-            print("  No golden helmet for the Nether; piglins will be hostile.")
+            print("  Nether departure deferred until a durable golden helmet is worn.")
+            return False
         # Try every persisted portal, not just the first. Fleet-observed
         # sightings are recorded with an "active" tag without ever being
         # verified, so one dead coordinate at the head of the list used to
@@ -692,16 +701,8 @@ class NetherAndBlazeHandler(PhaseHandler):
     def _locate_fortress(self, client, state: StateManager) -> bool:
         known = state.get_locations("nether_fortress").get("nether_fortress", [])
         if known:
-            fortress = known[0]
-            client.transport.dispatch(
-                "goto",
-                {
-                    "x": int(fortress["x"]),
-                    "y": int(fortress["y"]),
-                    "z": int(fortress["z"]),
-                    "radius": 8,
-                },
-            )
+            # hunt_blazes supervises the approach after trying shared
+            # spawners. Do not queue a competing goal for the centroid.
             return True
         fortress = find_nether_fortress(client)
         if fortress is None:
@@ -716,7 +717,10 @@ class NetherAndBlazeHandler(PhaseHandler):
 
     @staticmethod
     def _hunt_blazes(client, state: StateManager) -> bool:
-        return hunt_blazes(client, target_count=6, state=state) >= 6
+        emit_diagnostic("blaze_hunt")
+        rods = hunt_blazes(client, target_count=6, state=state)
+        emit_diagnostic("blaze_result", blaze_rods=rods)
+        return rods >= 6
 
     def _return_to_overworld(self, client, state: StateManager) -> bool:
         """Return through portal to Overworld."""

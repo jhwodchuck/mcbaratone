@@ -10,6 +10,10 @@ import time
 from typing import Any, Dict
 
 
+class ArmorSwapNotStarted(RuntimeError):
+    """The bridge rejected the very first click before dispatch."""
+
+
 def _swap_click(client: Any, slot: int) -> None:
     client.transport.dispatch(
         "inventory_click", {"slot": slot, "type": "SWAP", "button": 0, "sync_id": 0}
@@ -31,9 +35,15 @@ def swap_armor_in(client: Any, piece: str, item: Dict) -> None:
         raise ValueError("Armor candidate is not in player inventory")
     player_slot = 36 + inventory_slot if 0 <= inventory_slot <= 8 else inventory_slot
     staged = inventory_slot != 0
+    armor_slot = _PLAYER_ARMOR_CONTAINER_SLOTS[piece]
+    try:
+        _swap_click(client, player_slot if staged else armor_slot)
+    except Exception as exc:
+        if "Stale sync_id; no click dispatched" in str(exc):
+            raise ArmorSwapNotStarted(str(exc)) from exc
+        raise
     if staged:
-        _swap_click(client, player_slot)
-    _swap_click(client, _PLAYER_ARMOR_CONTAINER_SLOTS[piece])
+        _swap_click(client, armor_slot)
     deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
         worn = get_equipped_armor_details(client).get(piece, {})

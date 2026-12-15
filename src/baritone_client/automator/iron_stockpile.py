@@ -372,7 +372,9 @@ def _stock_pickaxe_materials(client: Any, state: Any) -> None:
     from .armor_recovery import _home, _smelt_raw_iron
 
     anchor = _home(state)
-    if _count(client, IRON_INGOT) < IRON_PICKAXE_MIN_INGOTS <= _count(client, IRON_INGOT) + _count(client, RAW_IRON):
+    held = _count(client, IRON_INGOT)
+    raw = _count(client, RAW_IRON)
+    if raw and held < IRON_PICKAXE_MIN_INGOTS <= held + raw + banked_iron(client, state):
         _smelt_raw_iron(client, state)
     short = IRON_PICKAXE_MIN_INGOTS - _count(client, IRON_INGOT)
     if anchor is None:
