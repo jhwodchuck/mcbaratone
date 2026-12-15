@@ -5,7 +5,7 @@ import time
 
 from .. import observability
 from .tunnel_travel_defense import (
-    CorridorStepDefense, _finite_vector, _player_failure, _valid_step,
+    CorridorStepDefense, _finite_vector, _player_failure, _valid_step, turn_landing,
 )
 
 
@@ -53,11 +53,9 @@ def recover_lip(miner, arrival, target, beyond, returning, return_deadline, *, r
     if not _on_lip(arrival, target, landing):
         # Momentum follows the incoming stair even when the route turns.
         # Prove a safe one-block drop there, but never walk into it.
-        if (not retry and _valid_step(origin, target) and origin[1] == target[1] + 1
-                and _valid_step(target, beyond)
-                and (target[0] - origin[0], target[2] - origin[2])
-                != (beyond[0] - target[0], beyond[2] - target[2])):
-            landing = (2 * target[0] - origin[0], target[1] - 1, 2 * target[2] - origin[2])
+        turned = None if retry or origin is None else turn_landing(origin, target, beyond)
+        if turned is not None:
+            landing = turned
         if not _on_lip(arrival, target, landing):
             _report(arrival, target, beyond, returning, "waypoint_miss", "standard_recovery")
             return None

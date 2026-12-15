@@ -150,13 +150,41 @@ def _hop_cells(origin, target, beyond):
     return cells
 
 
+def turn_landing(origin, target, beyond) -> Optional[Cell]:
+    """Where momentum carries a stair hop down when the route turns at its target.
+
+    The bot keeps going the way the stair went, one block on and one lower.
+    Live A1 2026-12-15: the second step out of the mine entrance turned beside
+    an open pocket; every hop rolled into it and the corridor guard called it
+    off route, so 11 trips in a morning mined nothing.
+    """
+    if beyond is None or not _valid_step(origin, target) or not _valid_step(target, beyond):
+        return None
+    if origin[1] != target[1] + 1:
+        return None
+    step = (target[0] - origin[0], target[2] - origin[2])
+    if step == (beyond[0] - target[0], beyond[2] - target[2]):
+        return None  # a straight stair: its next step already covers the overshoot
+    return (target[0] + step[0], target[1] - 1, target[2] + step[1])
+
+
+def _hop_deviation(position, cells, landing) -> float:
+    deviation = _deviation(position, cells)
+    if landing is not None:
+        ends = [(x + 0.5, float(y), z + 0.5) for x, y, z in (cells[1], landing)]
+        deviation = min(deviation, _distance_to_segment(position, *ends))
+    return deviation
+
+
 def _deviation(position, cells):
     points = [(x + 0.5, float(y), z + 0.5) for x, y, z in cells]
     return min(_distance_to_segment(position, start, end) for start, end in zip(points, points[1:]))
 
 
-def _player_failure(player, origin, target, beyond):
+def _player_failure(player, origin, target, beyond, landing=None):
     """Prove the player is on this hop, or overshot onto the route's next step.
+
+    ``landing`` is a proven :func:`turn_landing` cell, also allowed.
 
     Live A1 2026-10-21: every downward hop of a 1-wide staircase carried the
     bot one step past its target before it settled. That put it a block
@@ -166,7 +194,7 @@ def _player_failure(player, origin, target, beyond):
     if not isinstance(player, dict):
         return "missing player"
     cells = _hop_cells(origin, target, beyond)
-    overshoot_drop = max(0, cells[1][1] - cells[-1][1])
+    overshoot_drop = max(0, cells[1][1] - min(cell[1] for cell in cells[1:] + ([landing] if landing else [])))
     position = _finite_vector(player.get("position"))
     block_position = _finite_vector(player.get("block_position"))
     velocity = _finite_vector(player.get("velocity"))
@@ -197,15 +225,16 @@ def _player_failure(player, origin, target, beyond):
         return f"horizontal speed {horizontal_speed:.3f} exceeds 0.65"
     if not -0.7 <= velocity[1] <= 0.6:
         return f"vertical velocity {velocity[1]:.3f} outside -0.7..0.6"
-    if _deviation(position, cells) > _CORRIDOR_TOLERANCE:
+    if _hop_deviation(position, cells, landing) > _CORRIDOR_TOLERANCE:
         return "off route"
-    low_y, high_y = min(cell[1] for cell in cells), max(cell[1] for cell in cells)
+    low_y = min(cell[1] for cell in cells + ([landing] if landing else []))
+    high_y = max(cell[1] for cell in cells)
     if not low_y - 0.25 <= position[1] <= high_y + 1.25:
         return "outside corridor height"
     return None
 
 
-def _snapshot_failure(snapshot, origin, target, beyond):
+def _snapshot_failure(snapshot, origin, target, beyond, landing=None):
     if not isinstance(snapshot, dict):
         return "missing combat snapshot"
     tick = snapshot.get("tick")
@@ -224,7 +253,7 @@ def _snapshot_failure(snapshot, origin, target, beyond):
         return "missing or invalid skipped count"
     if skipped != 0:
         return f"skipped entities {skipped}"
-    failure = _player_failure(snapshot.get("player"), origin, target, beyond)
+    failure = _player_failure(snapshot.get("player"), origin, target, beyond, landing)
     if failure:
         return failure
     for index, entity in enumerate(entities):
@@ -274,9 +303,10 @@ def _stationary_occluded_creeper(entity: Dict[str, Any], player: Dict[str, Any])
     )
 
 
-def corridor_snapshot(snapshot: Any, origin: Cell, target: Cell, beyond: Optional[Cell] = None):
+def corridor_snapshot(snapshot: Any, origin: Cell, target: Cell, beyond: Optional[Cell] = None,
+                      landing: Optional[Cell] = None):
     """Return a fresh snapshot with only a proven harmless travel creeper omitted."""
-    if not _valid_step(origin, target) or _snapshot_failure(snapshot, origin, target, beyond):
+    if not _valid_step(origin, target) or _snapshot_failure(snapshot, origin, target, beyond, landing):
         return None
     player = snapshot["player"]
     suppressed = [
@@ -303,6 +333,8 @@ class CorridorStepDefense:
         self.target = tuple(target)
         self.beyond = tuple(beyond) if beyond is not None else None
         self.get_block = get_block
+        self.landing: Optional[Cell] = None
+        self._landing_read = False
         self.abort_reason: Optional[str] = None
         self.frame = self.read_error = None
         self.pending = self.prior_cancel = None
@@ -361,6 +393,12 @@ class CorridorStepDefense:
             if not _supported_open_cell(self.target, self.get_block):
                 self.abort_reason = TARGET_UNSUPPORTED
                 return False
+            if not self._landing_read:
+                # Read once per hop: only a landing with a floor and room counts.
+                self._landing_read = True
+                landing = turn_landing(self.origin, self.target, self.beyond)
+                if landing is not None and _supported_open_cell(landing, self.get_block):
+                    self.landing = landing
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception:
@@ -386,7 +424,7 @@ class CorridorStepDefense:
         token = _CURRENT_STEP.set(self)
         try:
             snapshot = combat._get_combat_snapshot(self.client, radius=16)
-            filtered = corridor_snapshot(snapshot, self.origin, self.target, self.beyond)
+            filtered = corridor_snapshot(snapshot, self.origin, self.target, self.beyond, self.landing)
             if filtered is None:
                 self.abort_reason = "tunnel corridor combat observation is incomplete or unsafe"
                 frame = snapshot if isinstance(snapshot, dict) else self.frame
@@ -397,7 +435,7 @@ class CorridorStepDefense:
                 elif isinstance(frame, dict) and not isinstance(frame.get("player"), dict):
                     reason = "missing player"
                 else:
-                    reason = _snapshot_failure(frame, self.origin, self.target, self.beyond)
+                    reason = _snapshot_failure(frame, self.origin, self.target, self.beyond, self.landing)
                 player = frame.get("player") if isinstance(frame, dict) else None
                 self.report("tunnel_corridor_refused", player, reason=reason or "snapshot unavailable")
                 return True
