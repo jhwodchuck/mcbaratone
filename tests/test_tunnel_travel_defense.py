@@ -319,3 +319,69 @@ def test_the_hop_callback_uses_the_next_step(monkeypatch):
     defense = CorridorStepDefense(SimpleNamespace(), ORIGIN, TARGET, block_reader(), beyond=BEYOND)
     assert defense() is False
     assert defense.abort_reason is None and len(seen) == 1
+
+
+# -- momentum at a stair turn (A1 2026-12-15) ----------------------------------
+from baritone_client.common.tunnel_travel_defense import turn_landing  # noqa: E402
+
+TURN = (1, 69, -1)  # the route turns north at the target
+LANDING = (2, 68, 0)  # straight on from the stair, one lower
+
+
+def rolled_on(**overrides):
+    """Settled in the pocket straight past a turning stair step."""
+    values = {
+        "position": {"x": 2.59, "y": 68.0, "z": 0.5},
+        "block_position": {"x": 2, "y": 68, "z": 0},
+        "velocity": {"x": 0.0, "y": -0.08, "z": 0},
+        "fall_distance": 1.0,
+        "is_on_ground": True,
+    }
+    values.update(overrides)
+    return values
+
+
+@pytest.mark.parametrize("origin,target,beyond,expected", [
+    (ORIGIN, TARGET, TURN, LANDING),  # a stair down that turns
+    (ORIGIN, TARGET, BEYOND, None),  # straight on: the next step covers it
+    (ORIGIN, TARGET, None, None),  # nothing after the target
+    ((0, 69, 0), (1, 69, 0), (1, 69, -1), None),  # a level turn has no momentum drop
+    ((0, 68, 0), (1, 69, 0), (1, 69, -1), None),  # climbing
+    (ORIGIN, TARGET, (5, 60, 0), None),  # a next step that is not adjacent
+])
+def test_where_a_turning_stair_carries_the_bot(origin, target, beyond, expected):
+    assert turn_landing(origin, target, beyond) == expected
+
+
+@pytest.mark.parametrize("changes", [{}, {"fall_distance": 1.9, "is_on_ground": False}])  # settled, mid-fall
+def test_the_turn_landing_is_on_the_hop_only_when_proven(changes):
+    assert corridor_snapshot(snapshot(**rolled_on(**changes)), ORIGIN, TARGET, TURN, LANDING) is not None
+    assert corridor_snapshot(snapshot(**rolled_on(**changes)), ORIGIN, TARGET, TURN) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"position": {"x": 3.6, "y": 67.0, "z": 0.5}, "block_position": {"x": 3, "y": 67, "z": 0}},  # two past
+    {"position": {"x": 2.5, "y": 68.0, "z": 1.6}, "block_position": {"x": 2, "y": 68, "z": 1}},  # sideways
+    {"position": {"x": 2.5, "y": 66.9, "z": 0.5}, "block_position": {"x": 2, "y": 66, "z": 0}},  # below it
+    {"fall_distance": 2.1},
+])
+def test_the_turn_landing_does_not_widen_further(changes):
+    assert corridor_snapshot(snapshot(**rolled_on(**changes)), ORIGIN, TARGET, TURN, LANDING) is None
+
+
+def _turn_blocks(landing_floor=True):
+    supports = {(0, 69, 0), (1, 68, 0)} | ({(2, 67, 0)} if landing_floor else set())
+    return lambda cell: "minecraft:stone" if cell in supports else "minecraft:air"
+
+
+@pytest.mark.parametrize("landing_floor,refused", [(True, False), (False, True)])
+def test_the_hop_guard_reads_the_landing_before_allowing_it(monkeypatch, landing_floor, refused):
+    seen = []
+    monkeypatch.setattr(combat, "_get_combat_snapshot", lambda *_a, **_k: snapshot(**rolled_on()))
+    monkeypatch.setattr(combat, "defend_or_flee", lambda _c, observed_snapshot: seen.append(observed_snapshot) or False)
+    monkeypatch.setattr("baritone_client.common.home_surface._read_break_setting", lambda _c: "false")
+    defense = CorridorStepDefense(SimpleNamespace(), ORIGIN, TARGET, _turn_blocks(landing_floor), beyond=TURN)
+    assert defense.preflight()
+    assert defense() is refused
+    assert (defense.abort_reason is not None) is refused and len(seen) == (0 if refused else 1)
+    assert defense.landing == (None if refused else LANDING)
