@@ -167,12 +167,9 @@ class CraftAction(Action):
         try:
             self.status = ActionStatus.RUNNING
             
-            response = client.transport.dispatch("craft", {
-                "item": self.item_id,
-                "count": self.quantity
-            })
-            
-            if response.get("success") or response.get("crafted"):
+            from ..common.inventory import craft
+
+            if craft(client, self.item_id, self.quantity):
                 self.status = ActionStatus.COMPLETED
                 return ActionResult.ok(
                     f"Crafted {self.quantity} {self.item_id}",
@@ -181,7 +178,7 @@ class CraftAction(Action):
                 )
             else:
                 self.status = ActionStatus.FAILED
-                return ActionResult.fail(response.get("error", "Craft failed"))
+                return ActionResult.fail("Craft output not confirmed")
                 
         except Exception as e:
             self.status = ActionStatus.FAILED

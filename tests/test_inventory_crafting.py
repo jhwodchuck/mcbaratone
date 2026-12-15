@@ -171,14 +171,19 @@ def test_check_craft_via_bridge():
     assert res["recipe_id"] == "r1"
 
 
-def test_craft_item_delegates():
-    t = DummyTransport(responses={
-        "craft": {"status": "ok", "data": {"crafted": True}}
-    })
-    client = DummyClient(t)
-    ok = inventory.craft_item(client, "r1", count=1)
-    assert ok is True
-    assert t.calls and t.calls[-1][0] == "craft"
+@pytest.mark.parametrize("verified", [True, False])
+def test_craft_item_delegates(monkeypatch, verified):
+    client = DummyClient(DummyTransport())
+    calls = []
+
+    def craft(*args):
+        calls.append(args)
+        return verified
+
+    monkeypatch.setattr(inventory, "craft", craft)
+    assert inventory.craft_item(client, recipe_id="minecraft:bread", count=2) is verified
+    assert calls == [(client, "minecraft:bread", 2)]
+    assert not client.transport.calls
 
 
 def test_plank_craft_uses_manual_grid_before_native_recipe(monkeypatch):
@@ -2489,7 +2494,8 @@ def test_player_grid_uses_bamboo_block_yield_and_stops_on_unknown_collection(mon
 
 
 @pytest.mark.parametrize("failure", ["timeout", "exception", "no_delta", "empty"])
-def test_unknown_craft_never_replays(monkeypatch, failure):
+@pytest.mark.parametrize("craft_fn", [inventory.craft, inventory.craft_item])
+def test_unknown_craft_never_replays(monkeypatch, failure, craft_fn):
     from baritone_client.core.exceptions import CommandError
 
     calls = []
@@ -2506,7 +2512,7 @@ def test_unknown_craft_never_replays(monkeypatch, failure):
     monkeypatch.setattr(inventory, "count_item", lambda *_: 0)
     monkeypatch.setattr(inventory, "_wait_craft_result", lambda *_: False)
     monkeypatch.setattr(harness_ops, "available", lambda: False)
-    assert not inventory.craft(client, "minecraft:stick", 1)
+    assert not craft_fn(client, "minecraft:stick", 1)
     assert calls == ["craft"]
     if failure != "no_delta":
         with pytest.raises((RuntimeError, OSError)):
@@ -2529,3 +2535,14 @@ def test_native_batches_only_continue_after_confirmation(monkeypatch):
     monkeypatch.setattr(harness_ops, "available", lambda: False)
     assert inventory.craft(client, "minecraft:bread", 8)
     assert calls == [3, 3, 2]
+
+
+def test_queued_action_requires_verified_craft(monkeypatch):
+    from baritone_client.automator.actions import CraftAction, ActionStatus
+
+    calls = []
+    monkeypatch.setattr(inventory, "craft", lambda client, item, qty: calls.append((item, qty)) or False)
+    action = CraftAction("minecraft:stick", 4)
+    action.execute(object())
+    assert calls == [("minecraft:stick", 4)]
+    assert action.status is ActionStatus.FAILED

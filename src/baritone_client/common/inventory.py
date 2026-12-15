@@ -1633,25 +1633,10 @@ def check_craft(client, output_item: str, count: int = 1) -> Dict:
 
 
 def craft_item(client, recipe_id: str, count: int = 1) -> bool:
-    """Invoke bridge craft by recipe_id (preferred) or fall back to generic craft(item).
+    """Compatibility alias for verified crafting by output item ID."""
+    return craft(client, recipe_id, count)
 
-    Returns True on success.
-    """
-    try:
-        resp = client.transport.dispatch("craft", {"recipe_id": recipe_id, "count": count})
-        # If bridge returns structured data, check it
-        if resp.get("status") == "ok":
-            data = resp.get("data", {})
-            # Some bridge stubs return crafted boolean in data
-            return bool(data.get("crafted", True))
-        # Older craft shim returns a bare dict
-        return resp.get("crafted", True)
-    except Exception:
-        # Fallback: attempt best-effort craft using the older 'craft' helper
-        try:
-            return craft(client, recipe_id, count)
-        except Exception:
-            return False
+
 def is_full(client) -> bool:
     """Check if inventory is full (no empty slots)."""
     try:
