@@ -718,7 +718,9 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         # Walk to the intact part; the entrance height still anchors the miner.
         print(f"IRON SUPPLY: saved route lost its floor near the entrance; starting at step {start} {spine[start]}")
         spine = spine[start:]
-    if not goto(client, *spine[0], timeout=150, tolerance=0.8) or not _at_cell(client, spine[0]):
+    from ..common.defence_walks import walk_resuming
+    if not walk_resuming(client, lambda t: goto(client, *spine[0], timeout=t, tolerance=0.8), 150,
+                         label="mine entrance approach") or not _at_cell(client, spine[0]):
         rec["approach_failures"] = int(rec.get("approach_failures", 0) or 0) + 1
         # Interrupted travel does not establish bad terrain or depleted ore.
         # Retain the proven route; fresh navigation/terrain checks still gate it.

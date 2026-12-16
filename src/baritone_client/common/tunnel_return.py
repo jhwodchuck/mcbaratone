@@ -15,7 +15,9 @@ def rejoin(miner, here, forward):
     deadline = time.monotonic() + 45
     if candidates:
         miner.check(returning=True)
-        with exclusive_combat_action(miner.client, blocking=False) as owned:
+        # Live A1 2026-12-14..15: 24 returns stopped "controls busy" on one
+        # contended non-blocking try; a short eat or shield raise ends in ~2 s.
+        with exclusive_combat_action(miner.client, blocking=False, wait_seconds=2.0) as owned:
             if not owned:
                 raise MineAbort("tunnel rejoin controls busy")
             live = miner.state()

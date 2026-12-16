@@ -60,4 +60,4 @@ def supplier(item):
         return "forestry"
     return {"iron_ingot": "iron_refill", "redstone": "incidental_mining",
             "quartz": "nether", "stone": "smelting",
-            "cobblestone": "mining"}.get(name, "external_supply")
+            "cobblestone": "mining", "sugar_cane": "starter_cane"}.get(name, "external_supply")

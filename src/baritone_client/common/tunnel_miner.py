@@ -567,13 +567,12 @@ class TunnelMiner:
         retried hop then judged every snapshot from off the corridor and gave
         up. Digging stays disabled, so this walk can only use open ground.
         """
-        from .navigation import goto
+        from .defence_walks import walk_resuming
+        from . import navigation
 
         print(f"TUNNEL MINER: defence left the bot at {off}; rejoining the tunnel at {cell}")
-        timeout = REJOIN_SECONDS
-        if return_deadline is not None:
-            timeout = min(timeout, max(1, int(return_deadline - time.monotonic())))
-        goto(self.client, *cell, timeout=timeout, check_interval=0.5, tolerance=0.8)
+        walk_resuming(self.client, lambda t: navigation.goto(self.client, *cell, timeout=t, check_interval=0.5,
+                      tolerance=0.8), REJOIN_SECONDS, label="tunnel rejoin", hard_deadline=return_deadline)
         if self.cell() != cell:
             raise MineAbort("could not rejoin the tunnel after defence")
 
