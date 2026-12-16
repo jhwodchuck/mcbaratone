@@ -14,7 +14,8 @@ from baritone_client.common.defense import DefenseDecision, DefenseMode
 
 class Transport:
     def __init__(self, state=None, error=None):
-        self.state = state if state is not None else {"health": 20.0, "food": 20}
+        # The bridge get_state shape: "food_level", not "food".
+        self.state = state if state is not None else {"health": 20.0, "food_level": 20}
         self.error = error
         self.sent = []
 
@@ -38,8 +39,12 @@ HOLD = DefenseDecision(DefenseMode.RECOVER, "recovery hysteresis")
     (20.0, 20, True), (12.0, 18, True), (11.9, 20, False), (20.0, 17, False),
 ])
 def test_idle_hysteresis_needs_a_fed_healthy_player(health, food, expected):
-    bot = client(state={"health": health, "food": food})
+    bot = client(state={"health": health, "food_level": food})
     assert defence_walks.idle_hysteresis(bot, HOLD) is expected
+
+
+def test_idle_hysteresis_also_reads_the_tick_payload_food_key():
+    assert defence_walks.idle_hysteresis(client(state={"health": 20.0, "food": 20}), HOLD)
 
 
 def test_idle_hysteresis_is_only_the_post_fight_timer():
@@ -59,7 +64,7 @@ def test_a_fed_healthy_hold_no_longer_stops_the_walk(monkeypatch):
 
 
 def test_a_hungry_hold_still_stops_to_eat(monkeypatch):
-    bot = client(state={"health": 20.0, "food": 10})
+    bot = client(state={"health": 20.0, "food_level": 10})
     eaten = []
     monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: eaten.append(1) or True)
     assert combat._handle_defense_recovery(bot, HOLD, allow_safe_recovery_movement=False) is True
@@ -90,7 +95,7 @@ def scripted_walk(bot, clock, results, outcome="defense_abort", spent=10.0):
 
     def walk(timeout):
         timeouts.append(timeout)
-        clock.now += spent
+        clock.now += min(spent, timeout)  # a real goto stops at its timeout
         ok = results.pop(0)
         if not ok:
             bot._last_navigation_outcome = outcome
@@ -166,17 +171,61 @@ def test_the_hard_deadline_bounds_walking_and_settling(monkeypatch, clock):
     assert timeouts == [15, 5] and seen == [deadline, deadline]
 
 
+def _defence(monkeypatch, replies, modes):
+    from baritone_client.common import navigation
+
+    monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: replies.pop(0))
+    monkeypatch.setattr(combat, "_defense_runtime", lambda _c: SimpleNamespace(mode=modes.pop(0)))
+
+
 def test_settle_needs_clear_defence_and_health(monkeypatch, clock):
     from baritone_client.common import navigation
 
-    replies = [True, None, False]
-    monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: replies.pop(0))
+    replies, modes = [True, None, False], [DefenseMode.CLEAR]
+    _defence(monkeypatch, replies, modes)
     assert defence_walks._settle(client(), clock.now + 15) is True
-    assert not replies
+    assert not replies and not modes
     monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: True)
     assert defence_walks._settle(client(), clock.now + 3) is False
     monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: pytest.fail("hurt"))
-    assert defence_walks._settle(client(state={"health": 8.0, "food": 20}), clock.now + 15) is False
+    assert defence_walks._settle(client(state={"health": 15.0, "food_level": 20}), clock.now + 15) is False
+
+
+def test_a_threat_still_in_view_is_not_settled(monkeypatch, clock):
+    """ALERT also returns False from a defence tick: a skeleton 12 m off, not closing."""
+    _defence(monkeypatch, [False] * 99, [DefenseMode.ALERT] * 99)
+    assert defence_walks._settle(client(), clock.now + 15) is False
+
+
+def test_an_unreadable_settle_ends_the_walk_instead_of_raising(monkeypatch, clock):
+    assert defence_walks._settle(client(error=TimeoutError("bridge")), clock.now + 15) is False
+
+
+@pytest.mark.parametrize("intervention", ["aquatic", "incomplete_snapshot"])
+def test_a_non_fight_defence_abort_is_not_resumed(monkeypatch, clock, intervention):
+    bot = client()
+    monkeypatch.setattr(defence_walks, "_settle", lambda *_a: pytest.fail("not a fight"))
+    walk, timeouts = scripted_walk(bot, clock, [False, True])
+    bot._last_defense_intervention = intervention
+    assert not defence_walks.walk_resuming(bot, walk, 90, label="walk")
+    assert len(timeouts) == 1
+
+
+def test_walking_and_settling_are_bounded_without_a_hard_deadline(monkeypatch, clock):
+    bot = client()
+    seen = []
+
+    def settle(_client, until):
+        seen.append(until - clock.now)
+        clock.now = until  # a fight that uses every second it may
+        return True
+
+    monkeypatch.setattr(defence_walks, "_settle", settle)
+    walk, timeouts = scripted_walk(bot, clock, [False] * 9, spent=40.0)
+    start = clock.now
+    assert not defence_walks.walk_resuming(bot, walk, 90, label="walk")
+    assert clock.now - start <= 90 + 2 * defence_walks.SETTLE_SECONDS
+    assert timeouts == [90, 50, 10]
 
 
 def test_settle_raises_on_death(monkeypatch, clock):
@@ -242,6 +291,19 @@ def test_a_new_walk_or_a_late_finish_does_not_link_to_an_old_cancel(tmp_path, mo
     real = time.monotonic_ns()
     monkeypatch.setattr(observability.time, "monotonic_ns", lambda: real + 11_000_000_000)
     assert not observability.finish_navigation("stalled", {})
+    assert not any(e["event"] == "navigation_outcome" for e in _events(tmp_path))
+
+
+def test_a_column_walk_never_inherits_an_earlier_cancel(tmp_path, monkeypatch):
+    """goto_xz walks with chat '#goto', which opens no navigation record."""
+    from baritone_client.common import navigation, navigation_supervision
+
+    monkeypatch.setattr(observability, "_OUTPUT_DIR", tmp_path)
+    observability.observe_command_response("explore", {}, {})
+    observability.observe_command_response("cancel", {}, {})
+    monkeypatch.setattr(navigation_supervision, "goto_xz",
+                        lambda *_a, **_k: observability.finish_navigation("defense_abort", {}))
+    assert navigation.goto_xz(client(), 5, 5) is False
     assert not any(e["event"] == "navigation_outcome" for e in _events(tmp_path))
 
 

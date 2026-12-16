@@ -26,8 +26,12 @@ from ..observability import emit_diagnostic
 HYSTERESIS_REASON = "recovery hysteresis"
 FED = 18  # Minecraft regeneration needs food >= 18.
 HEALTHY = 12.0  # Below this defend_or_flee already returns "critical health".
+RESUME_HEALTH = 16.0  # the ENGAGE floor: do not walk back toward a fight below it
 RESUME_ATTEMPTS = 3
 SETTLE_SECONDS = 15.0
+# Interventions that are not a fight: re-walking the same route after an
+# aquatic escape can lead back into the same water (riverbed drownings).
+_NOT_A_FIGHT = {"aquatic", "incomplete_snapshot"}
 
 
 def idle_hysteresis(client, decision) -> bool:
@@ -40,7 +44,8 @@ def idle_hysteresis(client, decision) -> bool:
     try:
         state = client.transport.dispatch("get_state", {})
         health = float(state["health"])
-        food = float(state["food"])
+        # get_state reports "food_level"; tick and telemetry payloads say "food".
+        food = float(state.get("food_level", state.get("food")))
     except Exception:
         return False
     if health < HEALTHY or food < FED:
@@ -59,24 +64,39 @@ def _interrupted_by_defence(client) -> Optional[str]:
         outcome = evidence.get("requested_outcome")
     if outcome != "defense_abort":
         return None
-    return str(getattr(client, "_last_defense_intervention", None) or "defense")
+    intervention = getattr(client, "_last_defense_intervention", None)
+    if intervention in _NOT_A_FIGHT:
+        return None
+    return str(intervention or "defense")
 
 
 def _settle(client, until: float) -> bool:
-    """Let defence finish. True once it is clear and the player is healthy."""
-    from .combat import ensure_alive
-    from .navigation import run_navigation_defense
+    """Let defence finish. True once no threat is assessed and health allows a fight.
 
-    while True:
-        state = client.transport.dispatch("get_state", {})
-        ensure_alive(client, state)
-        if float(state.get("health", 0) or 0) < HEALTHY:
-            return False
-        if run_navigation_defense(client) is False:
-            return True
-        if time.monotonic() >= until:
-            return False
-        time.sleep(0.5)
+    A False defence tick is not enough: ALERT (a threat in view, not closing)
+    also returns False, and walking on would head back toward it.
+    """
+    from .combat import _defense_runtime, ensure_alive
+    from .defense import DefenseMode
+    from .navigation import run_navigation_defense
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    try:
+        while True:
+            state = client.transport.dispatch("get_state", {})
+            ensure_alive(client, state)
+            if float(state.get("health", 0) or 0) < RESUME_HEALTH:
+                return False
+            if (run_navigation_defense(client) is False
+                    and _defense_runtime(client).mode is DefenseMode.CLEAR):
+                return True
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.5)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False  # an unreadable settle ends the walk as the old code did
 
 
 def walk_resuming(
@@ -95,10 +115,12 @@ def walk_resuming(
     for callers such as the tunnel return that must stop by a fixed time.
     """
     remaining = float(timeout)
+    if hard_deadline is None:  # walking plus every settle, never unbounded
+        hard_deadline = time.monotonic() + remaining + (attempts - 1) * SETTLE_SECONDS
     for attempt in range(1, max(1, attempts) + 1):
-        if hard_deadline is not None:
-            remaining = min(remaining, hard_deadline - time.monotonic())
+        remaining = min(remaining, hard_deadline - time.monotonic())
         if attempt > 1 and remaining < 1:
+            emit_diagnostic("walk_abandoned", label=label, attempts=attempt - 1, reason="deadline")
             return False
         client._last_navigation_outcome = None  # never act on a stale outcome
         started = time.monotonic()
@@ -110,9 +132,7 @@ def walk_resuming(
             if source is not None:
                 emit_diagnostic("walk_abandoned", label=label, attempts=attempt, cancel_source=source)
             return False
-        until = time.monotonic() + SETTLE_SECONDS
-        if hard_deadline is not None:
-            until = min(until, hard_deadline)
+        until = min(time.monotonic() + SETTLE_SECONDS, hard_deadline)
         if not _settle(client, until):
             emit_diagnostic("walk_abandoned", label=label, attempts=attempt,
                             cancel_source=source, reason="defence did not settle")

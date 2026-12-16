@@ -46,6 +46,7 @@ _ACTIVE_NAVIGATION: Optional[Dict[str, Any]] = None
 # record briefly so the supervisor's real outcome can still be linked to it.
 _CANCELLED_NAVIGATION: Optional[Dict[str, Any]] = None
 _OUTCOME_LINK_NS = 10_000_000_000
+_NAV_LOCK = threading.RLock()  # cancels arrive from defence threads mid-walk
 _ACTIVE_CONTAINER: Optional[Dict[str, Any]] = None
 _PLAYER_DEAD = False
 _LAST_POSITION: Optional[Dict[str, Any]] = None
@@ -572,6 +573,11 @@ def observe_command_response(
     route: str, payload: Dict[str, Any], response: Dict[str, Any]
 ) -> None:
     """Track navigation goals and active container context from commands."""
+    with _NAV_LOCK:
+        _observe_command_response(route, payload, response)
+
+
+def _observe_command_response(route, payload, response) -> None:
     global _ACTIVE_NAVIGATION, _ACTIVE_CONTAINER, _CANCELLED_NAVIGATION
     effective_route = route
     effective_payload = payload
@@ -625,8 +631,24 @@ def observe_command_response(
             )
 
 
+def forget_cancelled_navigation() -> None:
+    """Start of a supervised walk: an earlier walk's cancel is not its outcome.
+
+    goto_xz walks with chat "#goto", which opens no navigation record, so
+    without this its finish could be linked to an unrelated cancelled walk.
+    """
+    global _CANCELLED_NAVIGATION
+    with _NAV_LOCK:
+        _CANCELLED_NAVIGATION = None
+
+
 def finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]] = None) -> bool:
     """Finish active navigation after explicit destination/failure evidence."""
+    with _NAV_LOCK:
+        return _finish_navigation(outcome, evidence)
+
+
+def _finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]]) -> bool:
     global _ACTIVE_NAVIGATION
     if not _ACTIVE_NAVIGATION:
         return _link_cancelled_outcome(outcome, evidence)
