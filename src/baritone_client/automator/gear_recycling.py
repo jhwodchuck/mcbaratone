@@ -18,6 +18,7 @@ from ..common.container_transfer import verified_quick_move
 from ..common.storage_catalog import catalog_for, observe_open_container
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ..observability import emit_diagnostic
+from .goal_reservations import protected_gear_slots
 from .local_opportunity import LocalOpportunity, OpportunityKind
 from .spent_gear import _home_rows, reserved_home_cells, spent_gear
 
@@ -81,9 +82,27 @@ def _read_pack(client):
     return slots, 36 + selected
 
 
-def _candidate(slots, selected):
+def _recoverable_picks(stacks, selected):
+    """Two travel-ineligible iron picks can restore a missing expedition pick."""
+    from ..common.tunnel_miner import PICKAXE_RETURN_RESERVE
+
+    picks = sorted((s for s in stacks if s.get("id") == "minecraft:iron_pickaxe"
+                    and s["slot"] != selected and _plain(s)
+                    and s["max_damage"] - s["damage"] <= PICKAXE_RETURN_RESERVE),
+                   key=lambda s: s["damage"])
+    if len(picks) >= 2:
+        uses = sum(s["max_damage"] - s["damage"] for s in picks[:2])
+        if uses + picks[0]["max_damage"] // 20 > PICKAXE_RETURN_RESERVE:
+            return picks[:2]
+    return None
+
+
+def _candidate(slots, selected, state=None):
     pack = slots[9:45]
-    return _pair(pack, spent_gear(pack, slots[5:9]), selected)
+    worn = slots[5:9]
+    protected = protected_gear_slots(state, pack, worn)
+    pair = _pair([s for s in pack if s["slot"] not in protected], spent_gear(pack, worn), selected)
+    return pair or _recoverable_picks(pack, selected)
 
 
 def _stores(client, state, anchor):
@@ -119,7 +138,7 @@ def select_gear_recycling(client, state, signals, cooldown_ready):
                 or getattr(state, "checkpoint_dir", None)):
             return None
         slots, selected = _read_pack(client)
-        pair = _candidate(slots, selected)
+        pair = _candidate(slots, selected, state)
         if pair or (sum(not s["count"] for s in slots[9:45]) >= 3 and _stores(client, state, anchor)):
             return LocalOpportunity(OpportunityKind.GEAR_RECYCLING, SCORE,
                                     "combine retired matching gear at home", location=anchor)
@@ -159,7 +178,7 @@ def _withdraw(client, state, anchor, slots):
         for source in stored:
             if _plain(source):
                 retired.update(spent_gear(carried + [source], slots[5:9]))
-        pair = _pair(stored, retired, None)
+        pair = _pair(stored, retired, None) or _recoverable_picks(stored, None)
         if pair is None:
             observe_open_container(client, pos, screen, state=state)
             raise ValueError("no_verified_chest_pair")
@@ -251,7 +270,10 @@ def _combine(client, slots, selected, pair):
         _require(fresh[1:] == slots[1:], "recipe_changed")
         slots = fresh
     result = slots[0]
+    from ..common.tunnel_miner import PICKAXE_RETURN_RESERVE
+    restoring = _recoverable_picks(pair, selected) is not None
     if not (_plain(result) and result["id"] == item
+            and (not restoring or result["max_damage"] - result["damage"] > PICKAXE_RETURN_RESERVE)
             and result["damage"] < min(s["damage"] for s in pair)):
         # Only an invalid preview after a fully verified sequence is reversible.
         # Never issue cleanup clicks on a timeout, a stale menu or a failed swap.
@@ -281,13 +303,13 @@ def run_gear_recycling(client, state):
         _require(anchor, "no_home")
         _safe(client, anchor)
         slots, selected = _read_pack(client)
-        if not _candidate(slots, selected):
+        if not _candidate(slots, selected, state):
             _withdraw(client, state, anchor, slots)
         with exclusive_combat_action(client, blocking=False) as acquired:
             _require(acquired, "controls_busy")
             _safe(client, anchor)
             slots, selected = _read_pack(client)
-            pair = _candidate(slots, selected)
+            pair = _candidate(slots, selected, state)
             _require(pair, "no_eligible_pair")
             item = pair[0]["id"]
             _combine(client, slots, selected, pair)

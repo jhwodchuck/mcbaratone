@@ -15,6 +15,7 @@ from .automation_utils import (
     clear_placement_volume, has_placement_support, place_block, recover_placed)
 from .blaze_spawners import (
     camp_blaze_spawner,
+    scan_blaze_blocks,
     publish_blaze_spawner as _publish_blaze_spawner,
     shared_blaze_spawners as _shared_blaze_spawners,
 )
@@ -27,6 +28,7 @@ from .combat import (
     hunt_mobs,
     safe_combat,
 )
+from .fortress_recovery import BlazeApproachRecovery, fortress_cell
 from .inventory import count_item, find_item_slot
 from .surface_egress import try_lower_surface_egress
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
@@ -718,6 +720,7 @@ def _travel_to(
     on_defense: Optional[Callable[[], bool]] = None,
     defense_check_interval: float = 0.5,
     require_nether: bool = False,
+    on_stall: Optional[Callable[[], None]] = None,
 ) -> bool:
     """Wait for a Nether goal with survival and defense supervision."""
     from .nether_travel import execute_nether_travel
@@ -728,7 +731,9 @@ def _travel_to(
         radius=radius,
         timeout=timeout,
         on_defense=on_defense,
-        defense_check_interval=defense_check_interval, require_nether=require_nether,
+        defense_check_interval=defense_check_interval,
+        require_nether=require_nether,
+        on_stall=on_stall,
     )
 
 
@@ -742,6 +747,7 @@ def _advance_blaze_frontier(
     center: tuple[int, int, int],
     frontier_index: int,
     deadline: float = float("inf"),
+    recovery: BlazeApproachRecovery | None = None,
 ) -> tuple[int, bool]:
     """Advance to an unvisited fortress cell or widen the search ring."""
     from .nether_travel import blaze_travel
@@ -751,19 +757,11 @@ def _advance_blaze_frontier(
     frontier = [
         block
         for block in fortress_blocks
-        if (
-            int(block[0]) // 10,
-            int(block[1]) // 5,
-            int(block[2]) // 10,
-        ) not in explored_positions
+        if fortress_cell(block) not in explored_positions
+        and (recovery is None or not recovery.blocked_cell(block))
     ]
     if frontier:
-        # Nearest unvisited cell, not the farthest. Picking the most distant
-        # frontier block guaranteed the bot could not reach it inside one scan
-        # interval, so the cell was never marked explored and the very same
-        # coordinate was chosen again on the next pass. Live 2026-08-03: Bot17
-        # re-issued a goto to (-260, 47, 131) every 10 seconds and covered 10
-        # blocks in three minutes. Frontier search expands from where you are.
+        # Expand from the nearest unvisited, reachable section of the fortress.
         target_x, target_y, target_z = min(
             frontier,
             key=lambda block: (
@@ -778,17 +776,15 @@ def _advance_blaze_frontier(
             target_y,
             target_z,
         )
-        reached = blaze_travel(client, (target_x, target_y, target_z), radius=4, deadline=deadline)
-        # A cell is normally marked explored by standing in it, so a frontier
-        # target the bot cannot reach stays on the list and is chosen again on
-        # every pass -- an endless retry against an impossible goal. Retire the
-        # cell either way: arriving is what the main loop records anyway, and
-        # failing to arrive is exactly what must not be repeated. Live
-        # 2026-08-03: Bot07 logged "Advancing blaze search to fortress frontier
-        # (709, 74, 550)" every ten seconds at precisely zero movement.
-        explored_positions.add(
-            (int(target_x) // 10, int(target_y) // 5, int(target_z) // 10)
-        )
+        target = target_x, target_y, target_z
+        travel = partial(blaze_travel, deadline=deadline)
+        if recovery is not None and recovery.data is not None:
+            reached = recovery.visit_cell(travel, client, target)
+        else:
+            reached = travel(client, target, radius=4)
+        # Retire an attempted cell for this hunt. Only a measured stall
+        # counts against the approach in a future hunt.
+        explored_positions.add(fortress_cell(target))
         if reached:
             exploration_stack.append(current)
         else:
@@ -831,6 +827,8 @@ def _camp_blaze_spawner(
     *,
     target_count: int,
     deadline: float,
+    recovery: BlazeApproachRecovery | None = None,
+    on_unobserved: Callable[[], None] | None = None,
 ) -> bool:
     from .nether_travel import blaze_travel
 
@@ -840,6 +838,7 @@ def _camp_blaze_spawner(
         target_count=target_count,
         deadline=deadline,
         travel_to=partial(blaze_travel, deadline=deadline),
+        recovery=recovery, on_unobserved=on_unobserved,
     )
 
 
@@ -867,6 +866,8 @@ def hunt_blazes(
     ``target_count`` is the desired total rod count, not additional rods.
     Assumes the player is near the center returned by find_nether_fortress.
     """
+    from .nether_travel import FortressDefenseInterrupted, fortress_search_center, nether_position
+
     try:
         logger.info("Starting systematic fortress blaze hunt for %d rods", target_count)
         start_time = time.time()
@@ -881,27 +882,40 @@ def hunt_blazes(
             )
             return rods_start
 
-        from .nether_travel import fortress_search_center, nether_position
         if nether_position(world_state) is None or time.time() >= deadline:
             return rods_start
 
-        # Shared sightings are normal world knowledge. Reuse them before
-        # making every controller independently rediscover the same fortress.
-        state_manager = state
-        for known_spawner in _shared_blaze_spawners(client, state_manager):
+        recovery = BlazeApproachRecovery(state, world_state)
+        attempted, unobserved = set(), set()
+
+        def eligible(position, *, locally_seen=False):
+            can_retry = locally_seen and position in unobserved
+            return not recovery.cooling(position) and (position not in attempted or can_retry)
+
+        def try_spawner(position):
+            attempted.add(position)
+            unobserved.discard(position)
+            return _camp_blaze_spawner(
+                client, position, target_count=target_count, deadline=deadline, recovery=recovery,
+                on_unobserved=lambda: unobserved.add(position),
+            )
+
+        for known_spawner in _shared_blaze_spawners(client, state):
             if time.time() >= deadline:
                 return count_item(client, "minecraft:blaze_rod")
-            logger.info("Trying shared blaze spawner at %s", known_spawner)
-            if _camp_blaze_spawner(
-                client,
-                known_spawner,
-                target_count=target_count,
-                deadline=deadline,
-            ):
+            if eligible(known_spawner) and try_spawner(known_spawner):
+                recovery.completed()
                 return count_item(client, "minecraft:blaze_rod")
 
-        # A failed approach may have stopped far from any fortress.
-        center = fortress_search_center(client, state_manager, deadline)
+        center, fresh_blocks = None, None
+        if recovery.prefer_local_scan() and time.time() < deadline:
+            here = nether_position(_unwrap(client.transport.dispatch("get_state", {})))
+            if here is not None:
+                scanned = scan_blaze_blocks(client, _found_blocks)
+                if any(_block_id(block) in ("minecraft:nether_bricks", "minecraft:nether_brick_stairs")
+                       for block in scanned):
+                    center, fresh_blocks = here, scanned
+        center = center or fortress_search_center(client, state, deadline)
         if center is None:
             logger.warning("Blaze search deferred: could not verify the fortress approach")
             return count_item(client, "minecraft:blaze_rod")
@@ -929,35 +943,14 @@ def hunt_blazes(
                 snapshot = _unwrap(client.transport.dispatch("get_state", {}))
                 if (position := nether_position(snapshot)) is None:
                     break
-                current_x, current_y, current_z = position
-
-                current_pos_key = (current_x // 10, current_y // 5, current_z // 10)  # Grid-based exploration
+                current_pos_key = fortress_cell(position)
 
                 # A targeted cell is already retired from the frontier. Scan
                 # it on arrival before deciding whether to backtrack.
                 explored_positions.add(current_pos_key)
 
-                # Scan for blaze spawners and fortress blocks
-                blocks = _found_blocks(
-                    client.transport.dispatch(
-                        "find_blocks",
-                        {
-                            "blocks": [
-                                "minecraft:spawner",
-                                "minecraft:nether_bricks",
-                                "minecraft:nether_brick_stairs",
-                            ],
-                            "radius": 20,
-                            "limit": 256,
-                        },
-                    )
-                )
-
-                if len(blocks) >= 256:
-                    # Near a bridge, brick hits can fill the entire result limit.
-                    blocks.extend(_found_blocks(client.transport.dispatch("find_blocks", {
-                        "blocks": ["minecraft:spawner"], "radius": 20, "limit": 16,
-                    })))
+                blocks = fresh_blocks if fresh_blocks is not None else scan_blaze_blocks(client, _found_blocks)
+                fresh_blocks = None
                 fortress_blocks = []
                 new_spawner = None
                 for block in blocks:
@@ -965,7 +958,8 @@ def hunt_blazes(
                     xyz = (block.get("x"), block.get("y"), block.get("z"))
                     if not all(type(n) is int for n in xyz):
                         continue
-                    if block_type == "minecraft:spawner" and xyz not in spawners_found:
+                    if (block_type == "minecraft:spawner" and xyz not in spawners_found
+                            and eligible(xyz, locally_seen=True)):
                         new_spawner = xyz
                         break
                     if block_type in ("minecraft:nether_bricks", "minecraft:nether_brick_stairs"):
@@ -978,15 +972,16 @@ def hunt_blazes(
                     if nether_position(fresh) is None or time.time() >= deadline:
                         break
                     spawners_found.append(new_spawner)
-                    _publish_blaze_spawner(client, state_manager, new_spawner)
-                    if _camp_blaze_spawner(client, new_spawner, target_count=target_count, deadline=deadline):
+                    _publish_blaze_spawner(client, state, new_spawner)
+                    if try_spawner(new_spawner):
+                        recovery.completed()
                         return count_item(client, "minecraft:blaze_rod")
                     continue
 
                 frontier_index, advanced = _advance_blaze_frontier(
                     client, fortress_blocks, explored_positions, exploration_stack,
                     current=position, center=center, frontier_index=frontier_index,
-                    deadline=deadline,
+                    deadline=deadline, recovery=recovery,
                 )
                 if advanced:
                     continue
@@ -995,6 +990,8 @@ def hunt_blazes(
 
         # Final count
         final_rods = count_item(client, "minecraft:blaze_rod")
+        if final_rods >= target_count:
+            recovery.completed()
         collected = final_rods - rods_start
         logger.info("Blaze hunt completed. Collected %d rods (target: %d)", collected, target_count)
 
@@ -1002,6 +999,9 @@ def hunt_blazes(
 
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
+    except FortressDefenseInterrupted as exc:
+        logger.info("Blaze hunt deferred after travel interruption: %s", exc)
+        return count_item(client, "minecraft:blaze_rod")
     except Exception as exc:
         logger.error("Blaze hunt failed: %s", exc)
         return count_item(client, "minecraft:blaze_rod")

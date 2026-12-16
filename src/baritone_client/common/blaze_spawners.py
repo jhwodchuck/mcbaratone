@@ -8,7 +8,9 @@ import time
 from typing import Any, Callable, List, Mapping, Tuple
 
 from .combat import hunt_mobs
+from .fortress_recovery import BlazeApproachRecovery
 from .inventory import count_item, has_full_armor
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +58,8 @@ def shared_blaze_spawners(client, state) -> List[Position]:
                 (pos[index] - here[index]) ** 2 for index in range(3)
             ),
         )
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         logger.debug("Shared blaze spawner lookup deferred: %s", exc)
         return []
@@ -75,6 +79,8 @@ def publish_blaze_spawner(client, state, position: Position) -> None:
             block_id="minecraft:spawner",
             metadata={"source": "blaze_hunt", "fortress_context": True},
         )
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         logger.debug("Shared blaze spawner publish deferred: %s", exc)
 
@@ -104,6 +110,20 @@ def _retreat_anchor(position: Position, approach: Position) -> Position:
     )
 
 
+def scan_blaze_blocks(client, found_blocks):
+    """Scan loaded fortress blocks, including spawners hidden by the result limit."""
+    blocks = found_blocks(client.transport.dispatch("find_blocks", {
+        "blocks": ["minecraft:spawner", "minecraft:nether_bricks", "minecraft:nether_brick_stairs"],
+        "radius": 20, "limit": 256,
+    }))
+    if len(blocks) >= 256:
+        # Near a bridge, brick hits can fill the entire result limit.
+        blocks.extend(found_blocks(client.transport.dispatch("find_blocks", {
+            "blocks": ["minecraft:spawner"], "radius": 20, "limit": 16,
+        })))
+    return blocks
+
+
 def camp_blaze_spawner(
     client,
     position: Position,
@@ -111,6 +131,8 @@ def camp_blaze_spawner(
     target_count: int,
     deadline: float,
     travel_to: Travel,
+    recovery: BlazeApproachRecovery | None = None,
+    on_unobserved: Callable[[], None] | None = None,
 ) -> bool:
     """Stay inside activation range and hunt until the total rod target is met."""
     if not has_full_armor(client, minimum_material="iron"):
@@ -121,19 +143,31 @@ def camp_blaze_spawner(
         return False
     approach = _position(client.transport.dispatch("get_state", {}))
     remaining = deadline - time.time()
+    travel_options = {}
+    if recovery is not None and recovery.data is not None:
+        travel_options["on_stall"] = lambda: recovery.record_stall(position)
     if remaining <= 0 or not travel_to(
-        client, position, radius=8, timeout=min(120.0, remaining)
+        client, position, radius=8, timeout=min(120.0, remaining), **travel_options,
     ):
         return False
     try:
         observed = _observed_block(client, position)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         logger.info("Could not verify shared spawner at %s: %s", position, exc)
+        observed = ""
+    if observed in ("", "minecraft:void_air"):
+        logger.info("Spawner block is unobserved at %s", position)
+        if on_unobserved is not None:
+            on_unobserved()
         return False
     if observed != "minecraft:spawner":
         logger.info("Skipping stale shared spawner at %s (%s)", position, observed)
         return False
 
+    if recovery is not None:
+        recovery.verified_approach(position)
     recovery_anchor = _retreat_anchor(position, approach)
     logger.info("Camping blaze spawner at %s until %d rods", position, target_count)
     while time.time() < deadline:

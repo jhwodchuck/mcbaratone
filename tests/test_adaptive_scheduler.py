@@ -485,6 +485,7 @@ def test_balanced_food_cooldown_holds_instead_of_selecting_nether(monkeypatch):
 
 
 def test_balanced_food_hold_clears_when_live_reserve_reaches_target(monkeypatch):
+    monkeypatch.setattr(adaptive, "nether_ward_hold_reason", lambda *_: "")
     planner = _post_food_planner()
     state = _state()
     scheduler = AdaptiveScheduler(SimpleNamespace(), SimpleNamespace(), state)
@@ -541,11 +542,12 @@ def test_the_food_hold_still_speaks_first_when_both_apply(monkeypatch):
     assert decision.role_hold and "prepared food reserve is 0/32" in decision.summary
 
 
-def test_an_unreadable_ward_does_not_hold_the_nether():
+def test_an_unreadable_ward_holds_departure_only():
     from baritone_client.common import piglin_ward
 
     broken = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: (_ for _ in ()).throw(OSError("down"))))
-    assert piglin_ward.nether_ward_hold_reason(broken, _state(), "minecraft:overworld") == ""
+    assert "verified" in piglin_ward.nether_ward_hold_reason(broken, _state(), "minecraft:overworld")
+    assert not piglin_ward.nether_ward_hold_reason(broken, _state(), "minecraft:the_nether")
 
 
 def test_village_food_role_recovers_hunger_before_production():

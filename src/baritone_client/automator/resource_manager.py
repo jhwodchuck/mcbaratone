@@ -404,31 +404,26 @@ class ResourceManager:
     
     def refresh_inventory(self) -> Dict[str, int]:
         """Refresh item totals and measure free pack slots before aggregation."""
-        from ..inventory_evidence import observed_free_slots
+        from ..inventory_evidence import inventory_counts, observed_free_slots, unwrap_inventory, valid_inventory
+        from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
-        # Never reuse slot capacity after falling back to cached item counts.
+        # Legacy callers may use the cache for estimates. A cached read
+        # cannot authorize travel, advance evidence, or establish capacity.
+        self.inventory_observed = False
         self.observed_free_slots = None
-        import time
-        start_time = time.time()
         try:
-            # Inventory requests should be immediate: if the bridge does not respond
-            # promptly, return the last cached inventory rather than retrying.
             data = self.client.transport.dispatch("get_inventory", {}, timeout=0.2)
-            elapsed = time.time() - start_time
-            print(f"DEBUG: refresh_inventory took {elapsed:.2f}s")
-        except Exception as e:
-            elapsed = time.time() - start_time
-            print(f"Failed to refresh inventory after {elapsed:.2f}s: {e}")
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception as exc:
+            print(f"Failed to refresh inventory: {exc}")
             return self.cached_inventory
-
-        counts: Dict[str, int] = {}
+        snapshot = unwrap_inventory(data)
+        if not valid_inventory(data) or not snapshot or "inventory" not in snapshot:
+            return self.cached_inventory
+        counts = inventory_counts(data)
         self.observed_free_slots = observed_free_slots(data)
-        for section in ["inventory", "armor", "offhand"]:
-            for item in data.get(section, []):
-                item_id = item.get("id", "")
-                count = item.get("count", 0)
-                if item_id and count > 0:
-                    counts[item_id] = counts.get(item_id, 0) + count
+        self.inventory_observed = True
         self.cached_inventory = counts
         if observer := getattr(self, "inventory_observer", None):
             observer(counts)

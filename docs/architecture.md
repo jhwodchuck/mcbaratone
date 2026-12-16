@@ -111,6 +111,57 @@ replenished equipment/resources, verified returns, and a new objective over a
 full day without operator repair. Heartbeats and harvest-only loops cannot
 establish that acceptance.
 
+## Planning through World Unlock
+
+The balanced controller works backward from World Unlock through the existing
+objective graph. A phase can run only when the graph says its prerequisites
+are complete. If a required phase is abandoned, the controller uses the
+existing paced recovery loop even when a village or enchanting job could run.
+Specialist assignments retain their role policy. Normal scheduling resumes
+after World Unlock.
+
+Before the expeditions, at most one optional job can run between attempts at
+the same prerequisite. The checkpoint retains that budget. During Nether
+and End preparation, the scheduler considers only work that supplies a
+current need. Emergency food and defense still preempt the plan. A ready
+Nether trip can allow one armor or pack-space job before departure. Storage
+and recycling protect the expedition kit while that goal is active.
+
+The provider list in `automator/gameplay_plan.py` connects needs to jobs
+and their inputs. Each job still checks its own safety and cooldown rules.
+After two attempts without a measured gain, another eligible provider gets
+priority. The last elapsed time breaks ties between equally scored providers.
+Every failed expedition returns to the scheduler for a fresh decision before
+another attempt. A failed inventory read cannot authorize a balanced
+departure from the Overworld. A bot already away can still attempt recovery.
+
+### Evidence and recovery
+
+The scheduler records `goal`, `goal_step` and `seconds_since_progress` in
+retained decision history. The age tracks new readiness milestones. A drop
+and recovery to an earlier high leaves it unchanged. Expedition retry logic
+separately compares phase-specific supplies and landmarks before and after
+each attempt. Routine food and iron fluctuations cannot reset its failure
+streak. The phase verifier remains responsible for completion.
+
+Two observed approach stalls within ten minutes defer that fortress section
+or spawner for ten minutes. Up to sixteen targets are remembered per world.
+A different deck or a spawner within a deferred section can still be tried.
+The controller can reconsider a shared spawner once if a fresh local scan
+finds it after an inconclusive block read.
+
+World Unlock budgets twelve Eyes plus two pearls for the gateway round trip.
+It credits carried Eyes and powder and checks nearby storage before requesting
+a supervised Nether trip for the outstanding rods. On a retry in the End, the
+controller skips Overworld preparation. Reusing an activated portal requires
+a matching strong world identity, the earlier Eye and stronghold evidence,
+and a current loaded portal block. Resuming an outer-island search requires
+the same strong identity, verified dragon and gateway milestones, and
+nearby live landmark evidence. Between landmarks, a grounded player with
+fresh evidence of nearby End terrain can resume a bounded local city search.
+An inconclusive outer-island observation never starts central dragon combat.
+A server address alone cannot authorize either shortcut. The controller does not travel to load distant chunks for this check.
+
 ## Nether progression
 
 A ready Nether departure takes priority over optional home construction.
@@ -126,8 +177,21 @@ A bot already in the Nether can return without meeting the departure thresholds.
 
 At home, the controller tries to restock iron-tier tools, a bow, 32 arrows
 and a water bucket using available materials. Missing End supplies do not
-create additional Nether holds. A lower-tier backup cannot retire the last
-iron-tier sword or pickaxe.
+create additional Nether holds. Bucket filling requires a verified dry bank,
+a renewable source and inventory confirmation. A worn tool can be banked
+with a working substitute. Two eligible worn picks can instead be combined.
+A durable iron-tier pick is still required to mine gold.
+
+Unknown helmet inventory holds departure until the next observation.
+A stronger spare can replace a worn gold helmet before departure. A safe
+Overworld return permits changing back to durable armor. This reduces
+unnecessary wear but cannot prevent breakage during a hunt.
+A partial gold delivery below quota earns a short retry. The full rest
+applies once the trip meets its gold quota.
+
+A defense interruption permits one guarded fortress approach retry after
+confirmed cancellation and a fresh, safe Nether observation. The retry
+uses the original deadline.
 
 Run this offline against one controller's telemetry directory.
 
@@ -138,10 +202,10 @@ python -m baritone_client.nether_report path/to/telemetry
 The report groups the retained job history by UTC day. Use `--utc-offset`
 with an integer hour offset for a fixed local day boundary. The first and
 last days can be partial. A hold counts a scheduler decision that explicitly
-held the Nether phase. A selection can lead to several attempts when the
-phase retries. Attempts count handler starts below six rods, hunts count
-calls to the blaze search, and peak rods is the largest observed carried
-count. Earlier history without execution events reports unknown values as
+held the Nether phase. Selections count direct Nether decisions. Attempts
+include starts below six rods and resupply departures requested by World
+Unlock. Hunts count calls to the blaze search. Peak rods is the largest
+observed carried count. Earlier history without execution events reports unknown values as
 `null`. A hunt or a high inventory count alone cannot prove a safe return.
 
 ## Uncertain mutations

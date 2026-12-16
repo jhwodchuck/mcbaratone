@@ -24,10 +24,11 @@ def _timestamp(value):
 
 
 def _local_ranking(offers, chosen):
-    ordered = sorted(offers or [chosen], key=lambda offer: -offer.score)
+    ordered = sorted(offers or [chosen], key=lambda offer: (offer is not chosen, -offer.score))
     return [
         dict(job=offer.kind.value, kind=offer.kind.value, score=offer.score, role=offer.assigned_role,
              reason=offer.reason[:180], result="selected" if offer is chosen else
+             "provider_backoff" if offer.score > chosen.score else
              "tie_later_offer" if offer.score == chosen.score else "lower_score")
         for offer in ordered[:5]
     ]
@@ -66,6 +67,7 @@ class DecisionTrace:
     phases: list = field(default_factory=list)
     now: float | None = None
     ward_gate: str = "not_evaluated"
+    plan: Any = None
     mining_reasons: dict[str, str] = field(default_factory=dict)
     mining_stock: int | None = None
     mining_blocker: str = ""
@@ -120,7 +122,7 @@ class DecisionTrace:
         else:
             if self.role is not FleetRole.BALANCED:
                 food["reason"] = "not_primary_role"
-            elif not s.observed:
+            elif not s.observed or reserve is None:
                 food["reason"] = "signals_unavailable"
             elif not (s.safe_for_local_work or survival_work_allowed(s)):
                 food["reason"] = "safety_gate"
@@ -143,9 +145,12 @@ class DecisionTrace:
             custom = getattr(self.state, "custom_data", {}) or {}
             stock = custom.get(iron_stockpile.KEY)
             stock = stock if isinstance(stock, Mapping) else {}
+            readiness = custom.get("end_readiness")
+            progress = _timestamp(readiness.get("last_progress_at")) if isinstance(readiness, Mapping) else None
             clocks = self._clocks(custom, now)
             s = self.signals
-            reserve = prepared_food_reserve(s.count) if s.observed else None
+            observed = s.observed and getattr(s, "inventory_observed", True)
+            reserve = prepared_food_reserve(s.count) if observed else None
             candidates = (_local_ranking(self.offers, local) if local else
                           _phase_ranking(self.phases, s, objective, hold))
             observability.emit_event(
@@ -158,11 +163,16 @@ class DecisionTrace:
                 local_blockers=list(local_work_blockers(s)), cooldown_until=clocks,
                 mining_stock=self.mining_stock,
                 gates=self._gates(now, local, clocks, stock, reserve),
-                signals_observed=s.observed, dimension=s.dimension, health=s.health, hunger=s.food,
-                blaze_rods=s.count("minecraft:blaze_rod") if s.observed else None,
+                goal=self.plan.phase.name if self.plan and self.plan.phase else None,
+                goal_step=self.plan.step if self.plan else None,
+                seconds_since_progress=max(0, int(now - progress)) if progress else None,
+                eye_shortfall=vars(self.plan.eyes) if self.plan and self.plan.eyes else None,
+                signals_observed=s.observed, inventory_observed=observed, dimension=s.dimension,
+                health=s.health, hunger=s.food,
+                blaze_rods=s.count("minecraft:blaze_rod") if observed else None,
                 reserve_before=reserve, reserve_target=food_opportunity.BALANCED_PREPARED_FOOD_TARGET,
-                wheat_before=s.count("minecraft:wheat") if s.observed else None,
-                carrots_before=s.count("minecraft:carrot") if s.observed else None,
+                wheat_before=s.count("minecraft:wheat") if observed else None,
+                carrots_before=s.count("minecraft:carrot") if observed else None,
             )
             from .production_status import observe
             observe(self.state, s, clocks, now)
