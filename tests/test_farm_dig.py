@@ -106,3 +106,18 @@ def test_changed_target_after_equip_never_dug(monkeypatch, world):
 
     monkeypatch.setattr(resources, "equip_best_pickaxe", replace_target)
     assert lay(world)[0] == 0 and not world.count("dig_block")
+
+
+def test_cancel_timeout_cannot_hide_survival_interruption(world, monkeypatch):
+    original = world.dispatch
+
+    def dispatch(route, packet):
+        if route == "dig_block":
+            raise farm_dig.PlayerDeathDetected("interrupted")
+        if route == "cancel":
+            raise TimeoutError
+        return original(route, packet)
+
+    monkeypatch.setattr(world, "dispatch", dispatch)
+    with pytest.raises(farm_dig.PlayerDeathDetected):
+        farm_dig.dig_rock(world, CELL, STONE, set())

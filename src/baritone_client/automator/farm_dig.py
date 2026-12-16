@@ -88,6 +88,7 @@ def _dig(client, cell, expected, keep_off):
         if not _dry(client, stand) or not _exposed(client, cell, expected) or _here(client) != stand:
             raise MineAbort("stand or target changed")
         xyz = dict(zip("xyz", cell))
+        interrupted = False
         try:
             ack = _read(client, "dig_block", **xyz, face="UP", max_ticks=60)
             if ack.get("started") is not True or any(ack.get(k) != v for k, v in xyz.items()):
@@ -103,9 +104,16 @@ def _dig(client, cell, expected, keep_off):
                     raise MineAbort("target changed during dig")
             else:
                 raise MineAbort("rock remained after dig")
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            interrupted = True
+            raise
         finally:
-            if _read(client, "cancel").get("cancelled") is not True:
-                raise MineAbort("dig stop unconfirmed")
+            try:
+                if _read(client, "cancel").get("cancelled") is not True:
+                    raise MineAbort("dig stop unconfirmed")
+            except Exception:
+                if not interrupted:
+                    raise
         if _block(client, *cell) not in AIR:
             raise MineAbort("air not confirmed")
 
