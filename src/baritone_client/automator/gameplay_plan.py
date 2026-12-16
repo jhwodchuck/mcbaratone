@@ -25,7 +25,7 @@ def eye_needs(eyes: int, pearls: int, powder: int, rods: int) -> EyeNeeds:
 
 
 EXPEDITIONS = (Phase.NETHER_AND_BLAZE, Phase.WORLD_UNLOCK)
-URGENT = frozenset((Kind.SELF_DEFENSE, Kind.FOOD_RECOVERY))
+URGENT = frozenset((Kind.SELF_DEFENSE, Kind.FOOD_RECOVERY, Kind.PREVENTIVE_SLEEP))
 
 
 def focus_frontier(planner, candidates, completed, role):
