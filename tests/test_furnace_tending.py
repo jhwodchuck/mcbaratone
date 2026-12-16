@@ -145,6 +145,7 @@ class Kitchen:
                     self.burn[pos] = 8
                 self.burn[pos] -= 1
                 product = {RAW: INGOT, GOLD: "minecraft:gold_ingot",
+                           "minecraft:porkchop": "minecraft:cooked_porkchop",
                            "minecraft:raw_copper": "minecraft:copper_ingot"}[furnace[0][0]]
                 furnace[0][1] -= 1
                 furnace[0] = furnace[0] if furnace[0][1] else None
@@ -291,3 +292,32 @@ def test_missing_output_without_matching_pack_gain_is_not_production(monkeypatch
     monkeypatch.setattr(kitchen, "_stow", lambda *a: None)
     visit = _tend(kitchen)
     assert not visit.collected and "not verified" in visit.problem
+
+
+def test_changed_screen_during_loading_never_receives_fuel_or_credit(monkeypatch):
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 8), (COAL, 1)])
+    change = kitchen._change
+
+    def switch(route, payload):
+        result = change(route, payload)
+        if route == "smelt_items":
+            kitchen.sync += 1
+        return result
+
+    kitchen._change = switch
+    visit = _tend(kitchen)
+    assert not visit.loaded and not visit.fuelled and "screen changed" in visit.problem
+    assert "inventory_click" not in kitchen.calls
+
+
+def test_unverified_transfer_gets_no_loading_credit(monkeypatch):
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 8), (COAL, 1)])
+    change = kitchen._change
+
+    def reject(route, payload):
+        change(route, payload)
+        return {"moved": False}
+
+    kitchen._change = reject
+    visit = _tend(kitchen)
+    assert not visit.loaded and not visit.fuelled and "not verified" in visit.problem

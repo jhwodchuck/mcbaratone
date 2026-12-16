@@ -409,3 +409,116 @@ def test_load_later_reports_only_verified_output_once(monkeypatch):
     furnace_bank.load_later(bank.client, state)
     assert [kw for name, kw in events if name == "production_yield"] == [
         {"source": "furnace_bank", "items": {INGOT: 8}}]
+
+
+def _damaged_bank(monkeypatch):
+    from baritone_client.common import combat, container_reads
+
+    bank = Bank(monkeypatch, pack=[(FURNACE, 2), ("minecraft:porkchop", 3), (COAL, 6)])
+    cells = furnace_bank.furnaces(BANK_ORIGIN)
+    blocks = dict(zip(cells, [FURNACE, "minecraft:torch", AIR, AIR]))
+    blocks.update({(x, y-1, z): "minecraft:stone" for x, y, z in cells})
+    monkeypatch.setattr(container_reads, "_stand_block", lambda _, *p: blocks.get(p, ""))
+    monkeypatch.setattr(inventory, "select_item", lambda *a, **kw: True)
+    monkeypatch.setattr(combat, "scan_for_threats", lambda *a, **kw: [])
+    placed = []
+
+    def dispatch(route, payload):
+        if route == "get_state":
+            return dict(block_position=dict(zip("xyz", furnace_bank.stand(BANK_ORIGIN))),
+                        dimension="minecraft:overworld", health=20, food_level=20,
+                        is_on_ground=True, is_pathing=False, is_dead=False)
+        if route == "place_block":
+            pos = tuple(payload[a] for a in "xyz")
+            assert payload["expected_item"] == FURNACE and payload["support_face"] == "up"
+            assert blocks[pos] == AIR
+            placed.append(pos)
+            blocks[pos] = FURNACE
+            return {}
+        return bank.dispatch(route, payload)
+
+    bank.client.transport.dispatch = dispatch
+    return bank, cells, blocks, placed
+
+
+def test_finished_bank_repairs_only_empty_cells_and_collects_small_food_batch(monkeypatch):
+    from baritone_client import observability
+
+    bank, cells, blocks, placed = _damaged_bank(monkeypatch)
+    events = []
+    monkeypatch.setattr(observability, "emit_diagnostic", lambda name, **kw: events.append((name, kw)))
+    stale = ",".join(map(str, cells[1]))
+    state = _built_state(furnaces={stale: {"item": RAW, "count": 48, "ready_at": 900}})
+    ok, detail, _, loaded = furnace_bank.tend_bank(bank.client, state, now=1000)
+    assert ok and loaded == 3 and placed == cells[2:][::-1]
+    assert stale not in state.custom_data[furnace_bank.KEY]["furnaces"]
+    assert blocks[cells[1]] == "minecraft:torch" and "torch" in detail
+    assert state.custom_data[furnace_bank.KEY]["next_check"] == 1060
+    assert sum(n == "furnace_station" and e["status"] == "repaired" for n, e in events) == 2
+    assert not any(n == "production_yield" for n, _ in events)
+    bank.smelt(60)
+    assert furnace_bank.tend_bank(bank.client, state, now=1060)[0]
+    assert bank.carried("minecraft:cooked_porkchop") == 3
+    assert [e["items"] for n, e in events if n == "production_yield"] == [{"minecraft:cooked_porkchop": 3}]
+
+
+def test_unknown_or_unsupported_cells_are_never_repaired(monkeypatch):
+    bank, cells, blocks, placed = _damaged_bank(monkeypatch)
+    blocks[cells[2]] = ""
+    x, y, z = cells[3]
+    blocks[x, y-1, z] = AIR
+    ok, detail, _, _ = furnace_bank.tend_bank(bank.client, _built_state())
+    assert ok and not placed and "unreadable" in detail and "minecraft:air" in detail
+
+
+def test_threat_stops_placement_and_menu_actions(monkeypatch):
+    from baritone_client.common import combat
+
+    bank, cells, blocks, placed = _damaged_bank(monkeypatch)
+    monkeypatch.setattr(combat, "scan_for_threats", lambda *a, **kw: [{"type": "zombie"}])
+    assert not furnace_bank.tend_bank(bank.client, _built_state())[0]
+    assert not placed and not bank.calls
+
+
+@pytest.mark.parametrize("fault", ["switch", "rejected", "timeout", "fuel_switch"])
+def test_unknown_slots_keep_prior_evidence_and_verified_yield_without_stale_fuel(monkeypatch, fault):
+    from baritone_client import observability
+    from baritone_client.core.exceptions import TransportError
+
+    bank = Bank(monkeypatch, pack=[(RAW, 3), (COAL, 6)])
+    cell = furnace_bank.furnaces(BANK_ORIGIN)[0]
+    key = ",".join(map(str, cell))
+    prior = {"item": RAW, "count": 2, "ready_at": 995}
+    state = _built_state(furnaces={key: prior.copy()})
+    bank.furnaces[cell] = {0: [RAW, 2], 1: None, 2: [INGOT, 4]}
+    events = []
+    monkeypatch.setattr(observability, "emit_diagnostic", lambda name, **kw: events.append((name, kw)))
+    change = bank._change
+
+    def interrupted(route, payload):
+        result = change(route, payload)
+        if route == "smelt_items":
+            if fault == "switch":
+                bank.sync += 1
+            elif fault == "timeout":
+                raise TransportError("timeout")
+            elif fault == "rejected":
+                return {"moved": False}
+        if fault == "fuel_switch" and payload.get("type") == "PICKUP" and not bank.cursor:
+            bank.sync += 1
+        return result
+
+    bank._change = interrupted
+    ok, detail, _, _ = furnace_bank.tend_bank(bank.client, state, now=1000)
+    assert ok and "collected 4 iron_ingot" in detail
+    record = state.custom_data[furnace_bank.KEY]
+    assert record["furnaces"][key] == {"unverified": True, "last_known": prior, "ready_at": 1060}
+    assert record["next_check"] == 1060
+    event = next(e for n, e in events if n == "furnace_station" and e["station"] == cell)
+    assert event["status"] == "unverified" and event["collected"] == 4 and event["fuelled"] == 0
+    if fault != "fuel_switch":
+        assert bank.carried(COAL) == 6 and event["loaded"] == 0
+    bank._change = change
+    furnace_bank.tend_bank(bank.client, state, now=1060)
+    assert record["furnaces"][key]["count"] == 5
+    assert [e["items"] for n, e in events if n == "production_yield"] == [{INGOT: 4}]

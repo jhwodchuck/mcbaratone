@@ -42,6 +42,7 @@ class FurnaceVisit:
     fuel_count: int = 0
     output_left: int = 0
     problem: str = ""
+    slots_verified: bool = False
 
     @property
     def seconds_left(self) -> float:
@@ -97,11 +98,11 @@ def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -
         _click(client, sync_id, 1, 1)
     _click(client, sync_id, source, 0)
     _sync, after = _read(client)
-    if not after:
-        return 0, slots, "the furnace screen closed while fuelling"
+    if not after or _sync != sync_id:
+        return 0, {}, "the furnace screen closed while fuelling"
     gained = _count(after[1]) - before_fuel
     if _count(after.get(source)) != before_source - wanted or not wanted - 1 <= gained <= wanted:
-        return max(0, gained), after, "the fuel transfer was not verified"
+        return 0, after, "the fuel transfer was not verified"
     return wanted, after, ""
 
 
@@ -110,6 +111,7 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
     """One visit: collect, load, fuel, close. Never waits for smelting."""
     from . import container_reads, harness_ops
     from ..observability import emit_diagnostic
+    from ..core.exceptions import CommandError, TransportError
 
     visit = FurnaceVisit()
     if (not container_reads.approach_container(client, position)
@@ -172,24 +174,34 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
             payload: Dict[str, Any] = {"sync_id": sync_id, "input_slot": source}
             if output:
                 payload["expected_output"] = output
+            expected_sync = sync_id
             response = client.transport.dispatch("smelt_items", payload)
             result = response.get("data", response) if isinstance(response, Mapping) else {}
             sync_id, slots = _read(client)
-            if sync_id is None:
-                visit.problem = "the furnace screen closed"
+            if sync_id != expected_sync:
+                visit.problem = "the furnace screen changed"
+                return visit
+            if (not isinstance(result, Mapping) or result.get("moved") is not True or result.get("postcondition_verified") is False
+                    or (_count(slots[0]) and slots[0].get("id") != load)):
+                visit.problem = "the furnace load was not verified"
                 return visit
             visit.loaded = max(0, _count(slots[0]) - before) or (1 if result.get("input_consumed") else 0)
-            if result.get("moved") is not True:
-                visit.problem = "the furnace load was not verified"
+        problem = ""
         if can_fuel:
             # Fuel for what waits in the input (none for an empty one): a lit furnace's current item is paid for.
             wanted = math.ceil(_count(slots[0]) / burn) - _count(slots[1])
             visit.fuelled, slots, problem = _add_fuel(client, sync_id, slots, str(fuel), wanted)
             visit.problem = visit.problem or problem
+            if not slots:
+                return visit
         visit.input_item = str(slots[0].get("id", "")) if _count(slots[0]) else ""
         visit.input_count = _count(slots[0])
         visit.fuel_count = _count(slots[1])
         visit.output_left = _count(slots[2])
+        visit.slots_verified = not problem
+        return visit
+    except (CommandError, TransportError, TypeError, ValueError, OverflowError) as exc:
+        visit.problem = f"furnace state unverified ({type(exc).__name__})"
         return visit
     finally:
         try:

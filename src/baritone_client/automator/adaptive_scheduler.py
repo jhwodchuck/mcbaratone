@@ -568,13 +568,14 @@ class AdaptiveScheduler:
         specialty_candidates = trace.offers if trace is not None else []
         if primary is not None and primary.kind is OpportunityKind.FOOD_RECOVERY:
             return primary
-        # The bed window can close during a trip or a long optional job.
         if signals.observed and "overworld" in str(signals.dimension):
             if reason := storm_rest.sleep_due(self.client, self.state):
                 return LocalOpportunity(OpportunityKind.PREVENTIVE_SLEEP, 300, reason)
         if primary is not None and primary.kind is OpportunityKind.SELF_DEFENSE:
             return primary
         if preparing and not plan.allowed:
+            if plan.step == "rearm" and role is FleetRole.BALANCED:
+                return local_upkeep.rearm_work(self.state, signals, current_time, self._cooldown_ready, trace)
             return None
         if preparing and plan.step in ("make_room", "blaze_supply"):
             return local_upkeep.departure_work(self.client, self.state, signals, current_time,

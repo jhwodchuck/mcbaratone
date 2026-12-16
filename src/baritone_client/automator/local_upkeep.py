@@ -61,8 +61,63 @@ def add_offers(offers, client, state, signals, now, ready, trace, *, plan=None, 
         offers[:] = [job for job in offers if plan.allows(job)]
 
 
+def production_due(state, signals, now, ready, trace):
+    """Maintain existing producers near home. Never start an unrelated build here."""
+    from . import furnace_bank
+
+    anchor = _base_anchor(state)
+    if (not anchor or not getattr(signals, "inventory_observed", False)
+            or not getattr(signals, "safe_for_local_work", False)
+            or not pack_upkeep._at_home(getattr(signals, "position", None), anchor)):
+        return None
+    custom = state.custom_data
+    offers = []
+    if furnace_bank.built(state):
+        bank = furnace_bank.select_furnace_bank(state, signals, ready(Kind.FURNACE_BANK, now), now=now)
+        if bank:
+            offers.append(bank)
+    pen = custom.get("animal_pen")
+    structures = custom.get("structures")
+    registered = structures.get("animal_pen") if isinstance(structures, dict) else None
+    if (isinstance(pen, dict) and animal_pen.origin_of(state) is not None
+            and (pen.get("finished") is True or (isinstance(registered, dict)
+                 and registered.get("origin") == pen.get("origin")))):
+        job = animal_pen.select_pen_opportunity(state, signals, ready(Kind.ANIMAL_PEN, now))
+        if job:
+            offers.append(job)
+    if trace is not None:
+        trace.offers.extend(offers)
+    # Load carried raw materials or collect a booked batch before looking for animals.
+    # Otherwise alternate by last visit so an empty bank cannot crowd out the herd.
+    history = scheduler_runtime(state).get("opportunities", {})
+
+    slots = (custom.get("furnace_bank") or {}).get("furnaces") if furnace_bank.built(state) else {}
+    batches = slots.values() if isinstance(slots, dict) else ()
+
+    def priority(job):
+        prior = history.get(job.kind.value) if isinstance(history, dict) else None
+        stamp = prior.get("last_attempt") if isinstance(prior, dict) else None
+        batch = job.kind is Kind.FURNACE_BANK and (
+            any(signals.count(item) for item, _ in furnace_bank.SMELTS)
+            or any(isinstance(slot, dict) and slot.get("count") for slot in batches))
+        return bool(batch), -(stamp if type(stamp) in (int, float) else 0)
+
+    return max(offers, key=priority, default=None)
+
+
+def rearm_work(state, signals, now, ready, trace):
+    """Always return control to objective recovery after one producer visit."""
+    runtime = scheduler_runtime(state)
+    if runtime.pop("producer_before_rearm", False):
+        return None
+    job = production_due(state, signals, now, ready, trace)
+    if job is not None:
+        runtime["producer_before_rearm"] = True
+    return job
+
+
 def departure_work(client, state, signals, now, ready, trace, plan):
-    """Use one departure turn for protection or pack space, never ordinary sorting."""
+    """Spend one turn on urgent kit work or an overdue producer at home."""
     offers = trace.offers if trace is not None else []
     pack = pack_upkeep.select_pack_opportunity(client, state, signals, ready(Kind.PACK_UPKEEP, now))
     if pack is not None and plan.allows(pack):
@@ -71,7 +126,20 @@ def departure_work(client, state, signals, now, ready, trace, plan):
         armor = armor_upkeep.select_armor_opportunity(client, signals, ready(Kind.ARMOR_UPKEEP, now), state)
         if armor is not None and plan.allows(armor):
             offers.append(armor)
-    return gameplay_plan.select_provider(plan, offers, scheduler_runtime(state))
+    runtime = scheduler_runtime(state)
+    chosen = gameplay_plan.select_provider(plan, offers, runtime)
+    if chosen is None:
+        return production_due(state, signals, now, ready, trace)
+    # A tidy which could not open another slot must not take every home visit.
+    # One open slot suffices for fence withdrawal or collecting one smelted stack.
+    history = runtime.get("opportunities")
+    prior = history.get(Kind.PACK_UPKEEP.value) if isinstance(history, dict) else None
+    if (chosen.kind is Kind.PACK_UPKEEP and isinstance(prior, dict)
+            and prior.get("target") == "pack_space" and prior.get("success") is False
+            and type(signals.free_pack_slots) is int and signals.free_pack_slots > 0):
+        armor = next((job for job in offers if job.kind is Kind.ARMOR_UPKEEP), None)
+        return armor or production_due(state, signals, now, ready, trace) or chosen
+    return chosen
 
 
 def ward_work(client, state, signals, now, ready, trace, plan=None):
@@ -111,6 +179,9 @@ def ward_work(client, state, signals, now, ready, trace, plan=None):
         return chosen
     # Only when no departure prerequisite can run, spend one turn on
     # a gated home job. Collect finished gold before unrelated work.
+    production = production_due(state, signals, now, ready, trace)
+    if production:
+        return production
     home = home_works.select(state, signals, ready, now)
     offers.extend(home)
     return (gameplay_plan.select_provider(plan, home, runtime)
