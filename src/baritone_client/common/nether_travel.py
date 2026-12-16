@@ -5,6 +5,7 @@ import time
 from typing import Callable, Optional
 
 from . import nether as api
+from .combat_action import exclusive_combat_action
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -108,6 +109,26 @@ def _resume_after_defense(client, goal, deadline, retried):
         raise FortressDefenseInterrupted("resume goal rejected")
 
 
+def _arrived(client, require_nether, defense_retried):
+    # Our arrival tolerance is wider than GoalNear. Release the
+    # previous goal before camping, even if path flags are missing.
+    if require_nether:
+        try:
+            result = api._unwrap(client.transport.dispatch("cancel", {}))
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception as exc:
+            api.logger.warning("Cannot confirm fortress travel cancellation: %s", exc)
+            if defense_retried:
+                raise FortressDefenseInterrupted("cannot release resumed goal") from exc
+            return False
+        released = result.get("cancelled") is True and result.get("success") is not False
+        if defense_retried and not released:
+            raise FortressDefenseInterrupted("resumed path still active")
+        return released
+    return True
+
+
 def execute_nether_travel(
     client,
     target: tuple[int, int, int],
@@ -124,8 +145,9 @@ def execute_nether_travel(
     deadline = time.time() + timeout
     interval = max(0.1, float(defense_check_interval))
     goal = {"x": x, "y": y, "z": z, "radius": int(radius)}
-    if not _dispatch_travel_goal(client, goal):
-        return False
+    with exclusive_combat_action(client, blocking=False) as acquired:
+        if not acquired or not _dispatch_travel_goal(client, goal):
+            return False
 
     best_distance = math.inf
     stalled = 0
@@ -133,69 +155,63 @@ def execute_nether_travel(
     approach_stalled = False
     defense_retried = False
     while time.time() < deadline:
-        try:
-            state = api._unwrap(client.transport.dispatch("get_state", {}))
-            from .combat import survival_tick
-            from .navigation import run_navigation_defense
-
-            if survival_tick(client, state):
-                client.transport.dispatch("cancel", {})
-                if require_nether and defense_retried:
-                    raise FortressDefenseInterrupted("survival intervention after retry")
-                return False
-            if require_nether and nether_position(state) is None:
-                break
-            if run_navigation_defense(client, on_defense):
-                if not require_nether:
-                    client.transport.dispatch("cancel", {})
-                    return False
-                _resume_after_defense(client, goal, deadline, defense_retried)
-                defense_retried = True
-                best_distance = math.inf
-                stalled = 0
-                continue
-        except FortressDefenseInterrupted:
-            raise
-        except (PlayerDeathDetected, SurvivalRecoveryRequired):
-            try:
-                client.transport.dispatch("cancel", {})
-            except Exception:
-                pass
-            raise
-        except Exception as exc:
-            api.logger.warning("Travel supervision failed: %s", exc)
-            try:
-                client.transport.dispatch("cancel", {})
-            except Exception:
-                pass
-            if require_nether:
-                raise FortressDefenseInterrupted("travel supervision failed") from exc
-            return False
-
-        pos = observed_position(state)
-        if pos is None:
-            break
-        # A different deck of the fortress can be directly above a spawner.
-        # Count vertical progress and allow active paths time for stair bends.
-        remaining = math.dist(pos, (x, y, z))
-        if remaining <= radius + 2:
-            # Our arrival tolerance is wider than GoalNear. Release the
-            # previous goal before camping, even if path flags are missing.
-            if require_nether:
+        # Own the entire decision, including any cancel, safety recheck and
+        # retry. The navigation callback takes the same reentrant transport lock.
+        with exclusive_combat_action(client, blocking=False) as acquired:
+            defense = None
+            if acquired:
                 try:
-                    result = api._unwrap(client.transport.dispatch("cancel", {}))
+                    state = api._unwrap(client.transport.dispatch("get_state", {}))
+                    from .combat import survival_tick
+                    from .navigation import run_navigation_defense
+
+                    if survival_tick(client, state):
+                        client.transport.dispatch("cancel", {})
+                        if require_nether and defense_retried:
+                            raise FortressDefenseInterrupted("survival intervention after retry")
+                        return False
+                    if require_nether and nether_position(state) is None:
+                        break
+                    defense = run_navigation_defense(client, on_defense)
+                    if defense:
+                        if not require_nether:
+                            client.transport.dispatch("cancel", {})
+                            return False
+                        _resume_after_defense(client, goal, deadline, defense_retried)
+                        defense_retried = True
+                        best_distance = math.inf
+                        stalled = 0
+                        continue
+                except FortressDefenseInterrupted:
+                    raise
                 except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                    try:
+                        client.transport.dispatch("cancel", {})
+                    except Exception:
+                        pass
                     raise
                 except Exception as exc:
-                    api.logger.warning("Cannot confirm fortress travel cancellation: %s", exc)
-                    if defense_retried:
-                        raise FortressDefenseInterrupted("cannot release resumed goal") from exc
+                    api.logger.warning("Travel supervision failed: %s", exc)
+                    try:
+                        client.transport.dispatch("cancel", {})
+                    except Exception:
+                        pass
+                    if require_nether:
+                        raise FortressDefenseInterrupted("travel supervision failed") from exc
                     return False
-                released = result.get("cancelled") is True and result.get("success") is not False
-                if defense_retried and not released:
-                    raise FortressDefenseInterrupted("resumed path still active")
-                return released
-            return True
+
+                if defense is not None:
+                    pos = observed_position(state)
+                    if pos is None:
+                        break
+                    # A different deck of the fortress can be directly above a spawner.
+                    # Count vertical progress and allow active paths time for stair bends.
+                    remaining = math.dist(pos, (x, y, z))
+                    if remaining <= radius + 2:
+                        return _arrived(client, require_nether, defense_retried)
+        if defense is None:
+            time.sleep(min(interval, max(0.0, deadline - time.time())))
+            continue
         if remaining < best_distance:
             best_distance = remaining
             stalled = 0
@@ -224,12 +240,14 @@ def execute_nether_travel(
             approach_stalled = True
             break
         time.sleep(interval)
-    try:
-        client.transport.dispatch("cancel", {})
-    except (PlayerDeathDetected, SurvivalRecoveryRequired):
-        raise
-    except Exception as exc:
-        api.logger.warning("Could not cancel unfinished travel: %s", exc)
+    with exclusive_combat_action(client, blocking=False) as acquired:
+        if acquired:
+            try:
+                client.transport.dispatch("cancel", {})
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
+            except Exception as exc:
+                api.logger.warning("Could not cancel unfinished travel: %s", exc)
     if approach_stalled and on_stall is not None:
         on_stall()
     return False

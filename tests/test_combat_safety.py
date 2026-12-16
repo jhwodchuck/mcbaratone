@@ -2536,11 +2536,7 @@ def test_full_armor_and_shield_engages_small_close_blaze_pack(
         "get_equipped_armor",
         lambda _client: {slot: {} for slot in ("head", "chest", "legs", "feet")},
     )
-    monkeypatch.setattr(
-        combat,
-        "count_item",
-        lambda _client, item: 1 if item == "minecraft:shield" else 0,
-    )
+    monkeypatch.setattr(combat, "equip_expedition_shield", lambda _client: True)
     monkeypatch.setattr(combat, "has_durable_full_armor", lambda *_a, **_k: True)
     monkeypatch.setattr(combat, "equip_best_weapon", lambda _client: True)
     escaped = []

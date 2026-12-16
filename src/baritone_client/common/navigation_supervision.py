@@ -112,6 +112,18 @@ def _sleep_until(navigation, seconds: float, deadline: float) -> None:
     )
 
 
+def _navigation_timeout(client, cancelled, last_state, defense_deferred: bool) -> bool:
+    if not defense_deferred:
+        return _end_navigation(client, cancelled, "timeout", last_state=last_state)
+    from .combat_action import exclusive_combat_action
+
+    with exclusive_combat_action(client, blocking=False) as acquired:
+        if acquired:
+            return _end_navigation(client, cancelled, "timeout", last_state=last_state)
+        _finish_navigation(client, "unknown", {"requested_outcome": "timeout"})
+        return False
+
+
 @protect_home_route(safe_movement=True)
 def goto(client, x: int, y: int, z: int, timeout: int = 120,
          check_interval: float = 2.0, tolerance: float = 3.0,
@@ -161,10 +173,11 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
         last_position = None
         last_state = initial_state
         idle_unpathing_checks = 0
+        defense_deferred = False
         while True:
             now = navigation.time.monotonic()
             if now >= deadline:
-                return _end_navigation(client, cancelled, "timeout", last_state=last_state)
+                return _navigation_timeout(client, cancelled, last_state, defense_deferred)
             if on_tick:
                 on_tick()
             state = state_window.read(client)
@@ -185,7 +198,12 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
             if survival_tick(client, state):
                 client._last_navigation_survival_abort = True
                 return _end_navigation(client, cancelled, "survival_abort", last_state=state)
-            if navigation.run_navigation_defense(client, on_defense):
+            defense = navigation.run_navigation_defense(client, on_defense)
+            defense_deferred = defense is None
+            if defense_deferred:
+                _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
+                continue
+            if defense:
                 return _end_navigation(client, cancelled, "defense_abort", last_state=state)
             position = state["block_position"]
             px, py, pz = position["x"], position["y"], position["z"]
@@ -267,10 +285,11 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
         last_position = None
         last_state = initial_state
         idle_unpathing_checks = 0
+        defense_deferred = False
         while True:
             now = navigation.time.monotonic()
             if now >= deadline:
-                return _end_navigation(client, cancelled, "timeout", last_state=last_state)
+                return _navigation_timeout(client, cancelled, last_state, defense_deferred)
             state = state_window.read(client)
             if state is None:
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
@@ -285,7 +304,12 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
             if survival_tick(client, state):
                 client._last_navigation_survival_abort = True
                 return _end_navigation(client, cancelled, "survival_abort", last_state=state)
-            if navigation.run_navigation_defense(client, on_defense):
+            defense = navigation.run_navigation_defense(client, on_defense)
+            defense_deferred = defense is None
+            if defense_deferred:
+                _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
+                continue
+            if defense:
                 return _end_navigation(client, cancelled, "defense_abort", last_state=state)
             position = state["block_position"]
             px, pz = float(position["x"]), float(position["z"])

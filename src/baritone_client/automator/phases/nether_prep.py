@@ -24,6 +24,11 @@ from ...common.combat import (
     acquire_emergency_food,
     eat_until_hunger,
 )
+from ...common.combat_loadout import (
+    SHIELD,
+    equip_expedition_shield,
+    expedition_shield_status,
+)
 from ...common.landmark_scanner import import_shared_landmarks
 from ...common.health_recovery import recover_health
 from ...common.piglin_ward import preserve_returned_ward, put_on_ward
@@ -435,9 +440,9 @@ class NetherAndBlazeHandler(PhaseHandler):
             and food >= 18
             and has_full_armor(client, minimum_material="iron")
             and has_durable_full_armor(client, minimum_material="iron")
-            and count_item(client, "minecraft:shield") >= 1
             and _emergency_food_count(client) >= 6
             and equip_best_weapon(client)
+            and equip_expedition_shield(client)
         )
 
     def _ensure_nether_readiness(self, client, state: StateManager) -> bool:
@@ -562,7 +567,7 @@ class NetherAndBlazeHandler(PhaseHandler):
             return False
         equip_best_armor(client)
 
-        if not self._provision_iron_gear(client, state, "minecraft:shield", 1):
+        if not self._ensure_expedition_shield(client, state):
             return False
 
         if _emergency_food_count(client) < 6:
@@ -582,10 +587,20 @@ class NetherAndBlazeHandler(PhaseHandler):
         verified = self._nether_loadout_ready(client)
         if not verified:
             print(
-                "  Nether loadout verification failed (full iron, shield, "
+                "  Nether loadout verification failed (full iron, durable offhand shield, "
                 "6 food, 18 health/hunger required)."
             )
         return verified
+
+    def _ensure_expedition_shield(self, client, state: StateManager) -> bool:
+        status = expedition_shield_status(client)
+        if status is None:
+            return False
+        worn, spare, count = status
+        if not worn and spare is None:
+            if not self._provision_iron_gear(client, state, SHIELD, 1, force_replacement=count > 0):
+                return False
+        return equip_expedition_shield(client)
 
     @staticmethod
     def _craft_armor_from_carried_iron(client) -> int:

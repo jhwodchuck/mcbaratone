@@ -308,6 +308,8 @@ def test_nether_rearm_provisions_and_equips_armor_incrementally(monkeypatch, tmp
     calls = []
     events = []
     counts = {}
+    monkeypatch.setattr(nether_prep, "expedition_shield_status", lambda *_a: (False, None, 0))
+    monkeypatch.setattr(nether_prep, "equip_expedition_shield", lambda *_a: counts.get("minecraft:shield") == 1)
     readiness = iter((False, True))
     monkeypatch.setattr(handler, "_nether_loadout_ready", lambda *_a: next(readiness))
     monkeypatch.setattr(
@@ -388,6 +390,7 @@ def test_nether_rearm_requests_a_six_item_food_reserve(
     monkeypatch, tmp_path, advancing_clock
 ):
     handler, client, state = _portal_reuse_handler(tmp_path)
+    monkeypatch.setattr(handler, "_ensure_expedition_shield", lambda *_a: True)
     readiness = iter((False, True))
     requested = []
     monkeypatch.setattr(
@@ -424,6 +427,7 @@ def test_nether_rearm_falls_back_to_known_food_source_when_local_search_fails(
     FOOD_AND_IRON's own hunger gate already uses.
     """
     handler, client, state = _portal_reuse_handler(tmp_path)
+    monkeypatch.setattr(handler, "_ensure_expedition_shield", lambda *_a: True)
     readiness = iter((False, True))
     monkeypatch.setattr(handler, "_nether_loadout_ready", lambda *_a: next(readiness))
     monkeypatch.setattr(handler, "_provision_iron_gear", lambda *_a, **_k: True)
@@ -474,6 +478,8 @@ def test_nether_rearm_equips_recovered_armor_before_any_mining(monkeypatch, tmp_
         "minecraft:iron_leggings": 1,
         "minecraft:iron_sword": 1,
     }
+    monkeypatch.setattr(nether_prep, "expedition_shield_status", lambda *_a: (False, None, 0))
+    monkeypatch.setattr(nether_prep, "equip_expedition_shield", lambda *_a: counts.get("minecraft:shield") == 1)
     readiness = iter((False, True))
     monkeypatch.setattr(handler, "_nether_loadout_ready", lambda *_a: next(readiness))
     monkeypatch.setattr(

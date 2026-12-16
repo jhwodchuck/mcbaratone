@@ -1,0 +1,163 @@
+"""Replay synthetic combat journal and blackbox records offline."""
+
+import json
+from datetime import datetime, timezone
+
+from baritone_client.common.combat_report import main, report
+
+
+def event(name, timestamp, encounter="fight", session="run", **fields):
+    return {
+        "event": name,
+        "unix_time": timestamp,
+        "session_id": session,
+        "encounter_id": encounter,
+        **fields,
+    }
+
+
+def test_replayed_blackbox_overlap_and_death():
+    start = event(
+        "combat_start", 100, player={"health": 16},
+        threats=[{"type": "zombie"}, {"type": "skeleton"}, {"type": "skeleton"}],
+    )
+    action = event("combat_action", 102, action="melee_attack", outcome="dispatched")
+    damage = event("combat_damage", 104, damage=4, player={"health": 12})
+    death = {
+        "event": "death_state",
+        "session_id": "run",
+        "timestamp": datetime.fromtimestamp(105, tz=timezone.utc).isoformat(),
+    }
+    records = [
+        damage,
+        start,
+        event("combat_decision", 101, decision="engage", reason="single threat", target={"type": "zombie"}),
+        action,
+        event("combat_target_damage", 103, damage=3),
+        death,
+        damage,
+        dict(reversed(list(action.items()))),
+    ]
+
+    summary = report(records, since=100, until=106)
+    encounter, = summary["encounters"]
+    assert summary["duplicate_records"] == 2
+    assert summary["open_encounters"] == 1
+    assert summary["death_records"] == 1
+    assert summary["unassigned_deaths"] == 0
+    assert summary["outcomes"] == {}
+    assert encounter["death_observed"]
+    assert encounter["outcome"] is None
+    assert encounter["target_types"] == ["zombie"]
+    assert encounter["decisions"] == {"engage": 1}
+    assert encounter["action_outcomes"] == {"melee_attack": {"dispatched": 1}}
+    assert encounter["observed_target_health_loss"] == 3
+    assert encounter["observed_player_health_loss"] == 4
+    assert encounter["minimum_sampled_player_health"] == 12
+    assert summary["observed_target_health_loss"] == 3
+    assert summary["observed_player_health_loss"] == 4
+    assert summary["action_counts"] == {"melee_attack": 1}
+    assert summary["decision_reasons"] == {"single threat": 1}
+    assert summary["encounters_by_observed_target_type"] == {"zombie": 1}
+    assert summary["encounters_by_observed_threat_type"] == {"zombie": 1, "skeleton": 1}
+
+
+def test_window_can_contain_end_without_start_and_separates_sessions():
+    summary = report(
+        [
+            event("combat_start", 100),
+            event("combat_end", 103, outcome="escape_failed"),
+            event("combat_start", 102, session="other"),
+            event("combat_end", 105, session="other", outcome="target_killed"),
+            event("death_state", 104, session="unrelated"),
+        ],
+        since=102,
+        until=105,
+    )
+    assert summary["outcomes"] == {"escape_failed": 1}
+    assert summary["failed_escape_outcomes"] == 1
+    assert summary["failed_escape_attempts"] == 0
+    assert summary["unassigned_deaths"] == 1
+    assert summary["open_encounters"] == 1
+    assert summary["encounters_missing_start"] == 1
+    assert {row["session_id"] for row in summary["encounters"]} == {"run", "other"}
+
+
+def test_death_is_unassigned_when_multiple_encounters_are_open():
+    summary = report([
+        event("combat_start", 100),
+        event("combat_start", 101, encounter="second"),
+        event("death_state", 102),
+    ])
+    assert summary["unassigned_deaths"] == 1
+    assert all(not row["death_observed"] for row in summary["encounters"])
+
+
+def test_old_incomplete_encounter_is_not_assigned_to_a_later_death():
+    summary = report([
+        event("combat_start", 100),
+        event("death_state", 161),
+    ])
+    assert summary["unassigned_deaths"] == 1
+    assert not summary["encounters"][0]["death_observed"]
+
+
+def test_nested_escape_failure_and_ranged_observations_are_action_counts():
+    failed = event("combat_action", 101, action="escape_route", outcome="failed")
+    summary = report([
+        event("combat_start", 100),
+        failed,
+        event("combat_action", 102, action="escape_route", outcome="verified"),
+        event("combat_action", 103, action="ranged_attack_observation", outcome="target_disappeared"),
+        event("combat_end", 104, outcome="area_clear"),
+        failed,
+    ])
+    assert summary["outcomes"] == {"area_clear": 1}
+    assert summary["failed_escape_outcomes"] == 0
+    assert summary["failed_escape_attempts"] == 1
+    assert summary["action_counts"] == {"escape_route": 2, "ranged_attack_observation": 1}
+    assert summary["action_outcomes"]["ranged_attack_observation"] == {"target_disappeared": 1}
+
+
+def test_cli_accepts_rotated_logs_with_truncated_lines(tmp_path, monkeypatch, capsys):
+    journal = tmp_path / "events.jsonl"
+    journal.write_text(
+        json.dumps(event("combat_end", 2, outcome="area_clear")) + "\n{\"ev",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("sys.argv", ["combat_report", str(journal)])
+    main()
+    assert json.loads(capsys.readouterr().out)["outcomes"] == {"area_clear": 1}
+
+
+def test_open_standoff_span_and_explicit_completed_durations():
+    summary = report([
+        event("combat_start", 100, encounter="standoff"),
+        event("combat_snapshot", 120, encounter="standoff"),
+        event("combat_snapshot", 320, encounter="standoff"),
+        event("combat_end", 322, encounter="closed", duration_s=17),
+        event("combat_end", 323, encounter="missing_duration"),
+        event("combat_snapshot", 330, encounter="standoff"),
+    ], since=110, until=330)
+    standoff, closed, missing = summary["encounters"]
+    assert standoff["open_observation_span_lower_bound_s"] == 200
+    assert standoff["duration_s"] is None
+    assert closed["duration_s"] == 17
+    assert closed["open_observation_span_lower_bound_s"] is None
+    assert missing["duration_s"] is None
+    assert summary["completed_duration_count"] == 1
+    assert summary["completed_duration_total_s"] == 17
+    assert summary["completed_duration_max_s"] == 17
+    assert summary["open_observation_span_count"] == 1
+    assert summary["open_observation_span_total_lower_bound_s"] == 200
+    assert summary["open_observation_span_max_lower_bound_s"] == 200
+
+
+def test_out_of_range_health_and_duration_do_not_break_replay():
+    summary = report([
+        event("combat_start", 100, player={"health": 10**400}),
+        event("combat_end", 200, duration_s=10**400),
+    ])
+    encounter, = summary["encounters"]
+    assert encounter["minimum_sampled_player_health"] is None
+    assert summary["completed_duration_count"] == 0

@@ -95,6 +95,88 @@ def remaining_durability(item: dict) -> int | None:
     return maximum - int(item.get("damage", 0) or 0)
 
 
+SHIELD = "minecraft:shield"
+EXPEDITION_SHIELD_MIN_USES = 24
+
+
+def expedition_shield_status(client: Any) -> tuple[bool, int | None, int] | None:
+    """Observe a ready offhand, the best ready spare's slot, and total shields."""
+    from ..inventory_evidence import unwrap_inventory, valid_inventory
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    try:
+        response = client.transport.dispatch("get_inventory", {})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return None
+    inventory = unwrap_inventory(response)
+    if not valid_inventory(inventory) or inventory.get("error"):
+        return None
+    carried, offhand = inventory.get("inventory"), inventory.get("offhand")
+    if (
+        not isinstance(carried, list)
+        or not isinstance(offhand, list)
+        or len(offhand) > 1
+        or any("id" not in item or "count" not in item for item in carried + offhand)
+    ):
+        return None
+
+    count = 0
+    worn_ready = False
+    best = None
+    for entries, worn in ((carried, False), (offhand, True)):
+        for item in entries:
+            if item.get("id") != SHIELD or not item.get("count"):
+                continue
+            maximum, damage = item.get("max_damage"), item.get("damage")
+            if type(maximum) is not int or type(damage) is not int or maximum <= 0 or not 0 <= damage <= maximum:
+                return None
+            count += item["count"]
+            uses = maximum - damage
+            if uses < EXPEDITION_SHIELD_MIN_USES:
+                continue
+            if worn:
+                worn_ready = True
+            else:
+                slot = item.get("slot")
+                if type(slot) is not int or not 0 <= slot < 36:
+                    return None
+                if best is None or uses > best[0]:
+                    best = (uses, slot)
+    return worn_ready, best[1] if best else None, count
+
+
+def equip_expedition_shield(client: Any) -> bool:
+    """Place the observed durable shield in the offhand and verify the result."""
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    with exclusive_combat_action(client) as acquired:
+        if not acquired:
+            return False
+        status = expedition_shield_status(client)
+        if status is None:
+            return False
+        worn, slot, _ = status
+        if worn or slot is None:
+            return worn
+        # Vanilla's SWAP button 40 exchanges the clicked stack with the
+        # offhand in one operation, including when every carried slot is full.
+        try:
+            client.transport.dispatch(
+                "inventory_click",
+                {"slot": slot + 36 if slot < 9 else slot, "button": 40, "type": "SWAP", "sync_id": 0},
+            )
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception:
+            # A timeout can follow a completed swap. Reconcile from inventory
+            # before any later attempt rather than repeating the click here.
+            pass
+        after = expedition_shield_status(client)
+        return after is not None and after[0]
+
+
 def weapon_score(item: dict, target_type: object = "") -> float:
     """Score sustained melee damage with target enchantments and durability."""
     stats = _WEAPON_STATS.get(str(item.get("id", "")))

@@ -30,7 +30,7 @@ PIECES = ("helmet", "chestplate", "leggings", "boots")
 ARMOR_SLOTS = {5: "helmet", 6: "chestplate", 7: "leggings", 8: "boots"}
 WORN_SLOT = {"helmet": 39, "chestplate": 38, "leggings": 37, "boots": 36}
 MAX = {"iron_helmet": 165, "iron_chestplate": 240, "iron_leggings": 225,
-       "iron_boots": 195, "golden_helmet": 77, "golden_boots": 91}
+       "iron_boots": 195, "golden_helmet": 77, "golden_boots": 91, "shield": 336}
 NETHER = "minecraft:the_nether"
 OVERWORLD = "minecraft:overworld"
 
@@ -50,6 +50,7 @@ class Bot:
         self.main[0] = stack("minecraft:iron_sword", 1)
         self.worn = {piece: stack(f"minecraft:iron_{piece}", 1) for piece in PIECES}
         self.worn["helmet"] = stack(helmet, 1, helmet_damage)
+        self.offhand = stack()
         self.clicks = []
         self.routes = []
 
@@ -66,6 +67,7 @@ class Bot:
             return deepcopy({
                 "inventory": [dict(s, slot=i) for i, s in enumerate(self.main) if s["count"]],
                 "armor": [dict(s, slot=WORN_SLOT[p]) for p, s in self.worn.items() if s["count"]],
+                "offhand": [dict(self.offhand, slot=40)] if self.offhand["count"] else [],
             })
         if route == "inventory_click":
             assert payload["type"] == "SWAP" and payload["button"] == 0
@@ -376,7 +378,7 @@ def test_nether_readiness_accepts_the_ward(monkeypatch):
     """A retry inside the Nether must not send a warded bot home to rearm."""
     monkeypatch.setattr(nether_prep, "equip_best_weapon", lambda _client: True)
     bot = Bot(helmet=WARD, helmet_damage=30)
-    bot.put(5, "minecraft:shield")
+    bot.offhand = stack("minecraft:shield", 1)
     bot.put(6, "minecraft:cooked_porkchop", count=8)
     client = client_for(bot)
     state = {"health": 20.0, "food_level": 20, "is_dead": False}

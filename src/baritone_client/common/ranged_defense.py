@@ -17,6 +17,8 @@ that the ordinary evade runs again. A target that dies leaves its drops for
 from __future__ import annotations
 
 import time
+from dataclasses import dataclass
+from math import isfinite
 from typing import Any, Callable, Mapping, Sequence
 
 #: Closest each target may be when shot. A creeper walks about four blocks
@@ -34,13 +36,20 @@ MIN_ARMOR = 4
 MAX_NEARBY = 2
 CROWD_RADIUS = 16.0
 MAX_ARROWS_PER_TARGET = 6
+MAX_SHOTS_WITHOUT_PROGRESS = 2
 #: How long to wait for the bow release and the arrow's flight.
 RELEASE_WAIT = 2.5
 FLIGHT_WAIT = 0.6
 _SHOTS = "_ranged_defense_shots"
 
 
-def _shots(client: Any) -> dict:
+@dataclass
+class _ShotHistory:
+    fired: int = 0
+    without_progress: int = 0
+
+
+def _shots(client: Any) -> dict[Any, _ShotHistory]:
     shots = getattr(client, _SHOTS, None)
     if not isinstance(shots, dict):
         shots = {}
@@ -70,28 +79,67 @@ def shot_allowed(primary: Any, assessments: Sequence[Any], state: Mapping[str, A
     return ""
 
 
-def _target_alive(client: Any, target_id: Any) -> bool:
-    """True while the target is still listed with health; unknown counts as alive."""
-    from .combat import get_nearby_entities
+def _observed_health(entity: Mapping[str, Any]) -> float | None:
+    health = entity.get("health")
+    if type(health) not in (int, float) or not isfinite(health) or health < 0:
+        return None
+    return float(health)
+
+
+def _shot_outcome(
+    client: Any, target: Mapping[str, Any]
+) -> tuple[str, Mapping[str, Any] | None]:
+    """Classify evidence from a post-shot observation of the same target."""
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     try:
-        entities = get_nearby_entities(client, radius=48, raise_on_error=True)
+        response = client.transport.dispatch("get_entities", {"radius": 48})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
-        return True
+        return "unknown", None
+    if not isinstance(response, Mapping) or response.get("error"):
+        return "unknown", None
+    entities = response.get("entities")
+    skipped = response.get("skipped_count")
+    if (
+        not isinstance(entities, list)
+        or type(skipped) is not int
+        or skipped != 0
+        or response.get("serialization_errors")
+        or response.get("count", len(entities)) != len(entities)
+        or any(not isinstance(entity, Mapping) or entity.get("id") is None
+               for entity in entities)
+    ):
+        return "unknown", None
+    uuid = target.get("uuid")
     for entity in entities:
-        if entity.get("id") == target_id:
-            return float(entity.get("health", 1) or 0) > 0
-    return False
+        if entity.get("id") != target["id"]:
+            continue
+        if uuid and entity.get("uuid") != uuid:
+            continue
+        before, after = _observed_health(target), _observed_health(entity)
+        if after is None:
+            return "unknown", entity
+        if after == 0:
+            return "target_dead", entity
+        if before is None:
+            return "unknown", entity
+        return ("damage_observed" if after < before else "no_damage"), entity
+    return "target_disappeared", None
 
 
-def _await_hit(client: Any, sleep: Callable[[float], None]) -> None:
+def _await_hit(client: Any, sleep: Callable[[float], None]) -> bool:
     from .combat_ranged import ranged_attack_in_flight
 
     waited = 0.0
     while ranged_attack_in_flight(client) and waited < RELEASE_WAIT:
         sleep(0.1)
         waited += 0.1
+    if ranged_attack_in_flight(client):
+        return False
     sleep(FLIGHT_WAIT)
+    return True
 
 
 def shoot_instead_of_evading(
@@ -103,28 +151,44 @@ def shoot_instead_of_evading(
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
     """Fire one arrow at the evade target; True when the tick was spent shooting."""
+    from .combat_telemetry import record_combat_action
     from .combat_ranged import fire_best_ranged_attack, ranged_loadout_ready
     from .kill_drops import collect_kill_drops
 
     primary = getattr(decision, "primary", None)
     if primary is None or shot_allowed(primary, assessments, state):
         return False
-    target_id = primary.entity.get("id")
+    target = primary.entity
+    target_id = target.get("id")
+    if target_id is None or _observed_health(target) == 0:
+        return False
+    target_key = target.get("uuid") or target_id
     shots = _shots(client)
-    if shots.get(target_id, 0) >= MAX_ARROWS_PER_TARGET:
+    history = shots.get(target_key) or _ShotHistory()
+    if (history.fired >= MAX_ARROWS_PER_TARGET
+            or history.without_progress >= MAX_SHOTS_WITHOUT_PROGRESS):
         return False
     if not ranged_loadout_ready(client):
         return False
-    if not fire_best_ranged_attack(client, primary.entity):
+    if not fire_best_ranged_attack(client, target):
         return False
-    shots[target_id] = shots.get(target_id, 0) + 1
+    shots[target_key] = history
+    history.fired += 1
     print(f"DEFENSE: shot {primary.entity_type} at {primary.distance:.1f}m "
-          f"(arrow {shots[target_id]}/{MAX_ARROWS_PER_TARGET})")
-    _await_hit(client, sleep)
-    if not _target_alive(client, target_id):
-        shots.pop(target_id, None)
-        print(f"DEFENSE: {primary.entity_type} gone after a bow hit")
-        collect_kill_drops(client, primary.entity.get("position") or {})
+          f"(arrow {history.fired}/{MAX_ARROWS_PER_TARGET})")
+    outcome, observed = (
+        _shot_outcome(client, target) if _await_hit(client, sleep) else ("unknown", None)
+    )
+    record_combat_action(client, "ranged_attack_observation", outcome=outcome,
+                         target=target, observed_health=_observed_health(observed or {}))
+    if outcome == "target_dead":
+        shots.pop(target_key, None)
+        print(f"DEFENSE: observed {primary.entity_type} dead after shooting")
+        collect_kill_drops(client, (observed or {}).get("position") or target.get("position") or {})
+    elif outcome == "damage_observed":
+        history.without_progress = 0
+    else:
+        history.without_progress += 1
     return True
 
 

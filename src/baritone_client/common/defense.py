@@ -5,64 +5,12 @@ Minecraft I/O while this module turns snapshots into deterministic decisions.
 """
 
 from dataclasses import dataclass, field
-from enum import Enum
 import math
 import time
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from .defense_evidence import AttackStyle, DefenseDecision, DefenseMode, ThreatAssessment, ThreatProfile
 from .projectile_rest import at_rest
-
-
-class DefenseMode(str, Enum):
-    """Persistent self-defense states."""
-
-    CLEAR = "clear"
-    ALERT = "alert"
-    EVADE = "evade"
-    ENGAGE = "engage"
-    RECOVER = "recover"
-
-
-class AttackStyle(str, Enum):
-    """Coarse attack style used by the Milestone A policy."""
-
-    MELEE = "melee"
-    RANGED = "ranged"
-    EXPLOSIVE = "explosive"
-    BOSS = "boss"
-
-
-@dataclass(frozen=True)
-class ThreatProfile:
-    """Static defaults for one hostile entity type."""
-
-    severity: float
-    style: AttackStyle
-    always_evade: bool = False
-    conditional: bool = False
-
-
-@dataclass(frozen=True)
-class ThreatAssessment:
-    """Scored view of a nearby hostile entity."""
-
-    entity: Dict
-    entity_type: str
-    distance: float
-    closing_speed: float
-    score: float
-    style: AttackStyle
-    always_evade: bool
-    reasons: Tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class DefenseDecision:
-    """One policy decision and the evidence used to make it."""
-
-    mode: DefenseMode
-    reason: str
-    primary: Optional[ThreatAssessment] = None
 
 
 @dataclass
@@ -91,9 +39,30 @@ class DefenseRuntime:
     # Highest protected escape floor during the current threat episode. Keep
     # repeated failed routes from ratcheting the next floor downward.
     escape_floor: Optional[float] = None
+    failed_melee_entity: Optional[int] = None
+    failed_melee_attempts: int = 0
+
+    def record_melee_result(self, entity_id: Optional[int], resolved: bool) -> None:
+        """Remember failed ordinary melee while its target remains a threat."""
+        if resolved or entity_id is None:
+            self.forget_failed_melee()
+        elif entity_id == self.failed_melee_entity:
+            self.failed_melee_attempts += 1
+        else:
+            self.failed_melee_entity = entity_id
+            self.failed_melee_attempts = 1
+
+    def melee_failed_repeatedly(self, entity_id: Optional[int]) -> bool:
+        return self.failed_melee_entity == entity_id and self.failed_melee_attempts >= 2
+
+    def forget_failed_melee(self) -> None:
+        self.failed_melee_entity = None
+        self.failed_melee_attempts = 0
 
     def record_evade_result(self, entity_id: Optional[int], escaped: bool) -> None:
         """Track a run_away() outcome against one specific threat."""
+        if escaped and entity_id == self.failed_melee_entity:
+            self.forget_failed_melee()
         self.consecutive_evade_failures = (
             0 if escaped else self.consecutive_evade_failures + 1
         )
@@ -603,6 +572,10 @@ def choose_defense_action(
 ) -> DefenseDecision:
     """Choose a conservative action while retaining post-fight hysteresis."""
     now = time.monotonic() if now is None else now
+    if runtime.failed_melee_entity is not None and not any(
+        threat.entity.get("id") == runtime.failed_melee_entity for threat in threats
+    ):
+        runtime.forget_failed_melee()
     if not threats:
         runtime.escape_floor = None
     if health < 12.0:
@@ -655,6 +628,8 @@ def choose_defense_action(
         return DefenseDecision(DefenseMode.EVADE, f"health only {health:.1f}", primary)
     if not has_weapon:
         return DefenseDecision(DefenseMode.EVADE, "no usable weapon", primary)
+    if runtime.melee_failed_repeatedly(primary.entity.get("id")):
+        return DefenseDecision(DefenseMode.EVADE, "repeated bounded melee failure", primary)
     return DefenseDecision(DefenseMode.ENGAGE, "equipped for bounded melee", primary)
 
 

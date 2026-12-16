@@ -208,6 +208,11 @@ Unlock. Hunts count calls to the blaze search. Peak rods is the largest
 observed carried count. Earlier history without execution events reports unknown values as
 `null`. A hunt or a high inventory count alone cannot prove a safe return.
 
+## Combat strategy and evidence
+
+See [combat policy and evidence](combat.md) for shared defense, strategy
+selection, verified outcomes, and offline encounter reporting.
+
 ## Uncertain mutations
 
 Read operations may be retried within a bound. Mutating operations require
