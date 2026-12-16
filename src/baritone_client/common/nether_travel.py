@@ -75,15 +75,20 @@ class FortressDefenseInterrupted(Exception):
     """Stop the hunt before it can dispatch an alternate goal into danger."""
 
 
-def _resume_after_defense(client, goal, deadline, retried):
+#: Longest wait, after a won fight, for eating and regeneration to bring the
+#: bot back above the resume floor. Live A1 2026-12-16: five blaze hunts were
+#: dropped as "unsafe or expired after defense" with no hostile left nearby.
+RECOVER_SECONDS = 45.0
+_RECOVER_POLL = 3.0
+_RESUME_HEALTH = 16
+_RESUME_FOOD = 14
+
+
+def _post_defense_state(client, deadline):
+    """Observe once after defence. Returns (problem, only_needs_recovery)."""
     from .defense import assess_threats, is_projectile_threat
     from .navigation import _verified_navigation_state
 
-    reply = api._unwrap(client.transport.dispatch("cancel", {}))
-    if reply.get("cancelled") is not True or reply.get("success") is False:
-        raise FortressDefenseInterrupted("unconfirmed path cancellation")
-    if retried or time.time() >= deadline or getattr(client, "_last_defense_intervention", None):
-        raise FortressDefenseInterrupted("defense retry unavailable")
     snapshot = api._unwrap(client.transport.dispatch("get_combat_snapshot", {"radius": 16}))
     entities = snapshot.get("entities")
     if (snapshot.get("success") is False or snapshot.get("snapshot_version") != 1
@@ -96,14 +101,51 @@ def _resume_after_defense(client, goal, deadline, retried):
                    or type(e.get("distance")) not in (int, float) or not 0 <= e["distance"] < math.inf
                    or is_projectile_threat(e["type"])
                    for e in entities)):
-        raise FortressDefenseInterrupted("incomplete combat observation")
+        return "incomplete combat observation", False
     state = _verified_navigation_state(snapshot.get("player"))
     if (nether_position(state) is None or state.get("is_dead") is not False
             or state.get("is_on_ground") is not True or state.get("on_fire") is not False
             or state.get("is_pathing") is not False or state.get("path_calculating") is not False
-            or state["health"] < 16 or state["food_level"] < 14 or assess_threats(entities, state)
-            or time.time() >= deadline):
-        raise FortressDefenseInterrupted("unsafe or expired after defense")
+            or assess_threats(entities, state) or time.time() >= deadline):
+        return "unsafe or expired after defense", False
+    if state["health"] < _RESUME_HEALTH or state["food_level"] < _RESUME_FOOD:
+        return "unsafe or expired after defense", True
+    return "", False
+
+
+def _recover_after_defense(client, deadline):
+    """Eat and wait out regeneration while the area stays clear and grounded.
+
+    Only low health or hunger may be waited out. Any threat, fire, fall,
+    movement or incomplete observation ends the wait and the hunt as before.
+    """
+    from .combat import eat_until_hunger
+
+    limit = min(deadline, time.time() + RECOVER_SECONDS)
+    api.logger.info("Recovering health after defense before resuming the fortress approach")
+    eat_until_hunger(client, minimum_food=18)  # full hunger lets health regenerate
+    while time.time() < limit:
+        time.sleep(_RECOVER_POLL)
+        problem, recovering = _post_defense_state(client, deadline)
+        if not problem:
+            return
+        if not recovering:
+            raise FortressDefenseInterrupted(problem)
+        eat_until_hunger(client, minimum_food=18)
+    raise FortressDefenseInterrupted("unsafe or expired after defense")
+
+
+def _resume_after_defense(client, goal, deadline, retried):
+    reply = api._unwrap(client.transport.dispatch("cancel", {}))
+    if reply.get("cancelled") is not True or reply.get("success") is False:
+        raise FortressDefenseInterrupted("unconfirmed path cancellation")
+    if retried or time.time() >= deadline or getattr(client, "_last_defense_intervention", None):
+        raise FortressDefenseInterrupted("defense retry unavailable")
+    problem, recovering = _post_defense_state(client, deadline)
+    if problem and not recovering:
+        raise FortressDefenseInterrupted(problem)
+    if problem:
+        _recover_after_defense(client, deadline)
     api.logger.info("Resuming fortress approach once after defense: %s", goal)
     if not _dispatch_travel_goal(client, goal):
         raise FortressDefenseInterrupted("resume goal rejected")

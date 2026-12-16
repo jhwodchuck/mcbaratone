@@ -890,7 +890,8 @@ def hunt_blazes(
 
         def eligible(position, *, locally_seen=False):
             can_retry = locally_seen and position in unobserved
-            return not recovery.cooling(position) and (position not in attempted or can_retry)
+            return (not recovery.cooling(position) and not recovery.deadly(position)
+                    and (position not in attempted or can_retry))
 
         def try_spawner(position):
             attempted.add(position)

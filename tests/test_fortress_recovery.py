@@ -406,3 +406,69 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
     assert goals[0]["x"] == (190 if case == "fortress" else FAILED[0])
     assert cancellations[0] == 1 and cancellations[-1] == attempts
     assert not BlazeApproachRecovery(state, SNAPSHOT).targets
+
+
+def _deadly_camp(recovery, monkeypatch):
+    def hunt(*_, **__):
+        raise PlayerDeathDetected("slain by Blaze")
+
+    def dispatch(route, _):
+        if route == "get_state":
+            return SNAPSHOT
+        if route == "get_block":
+            return {"id": "minecraft:spawner"}
+        pytest.fail(route)
+
+    monkeypatch.setattr(blaze_spawners, "has_full_armor", lambda *_, **__: True)
+    monkeypatch.setattr(blaze_spawners, "hunt_mobs", hunt)
+    monkeypatch.setattr(blaze_spawners, "count_item", lambda *_: 0)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    with pytest.raises(PlayerDeathDetected):
+        blaze_spawners.camp_blaze_spawner(
+            client, FAILED, target_count=6, deadline=nether.time.time() + 20,
+            travel_to=lambda *_, **__: True, recovery=recovery,
+        )
+
+
+def test_two_deaths_at_a_spawner_rest_it_across_reload(monkeypatch):
+    """Live A1 2026-12-16: six deaths at one open spawner in 22 minutes, no rods."""
+    state = _state()
+    recovery = BlazeApproachRecovery(state, SNAPSHOT)
+    _deadly_camp(recovery, monkeypatch)
+    assert not recovery.deadly(FAILED)  # one death is not yet a pattern
+    _deadly_camp(BlazeApproachRecovery(state, SNAPSHOT), monkeypatch)
+    reloaded = BlazeApproachRecovery(_state(json.loads(json.dumps(state.custom_data))), SNAPSHOT)
+    assert reloaded.deadly(FAILED) and not reloaded.deadly(ALTERNATE)
+
+
+def test_spawner_death_rest_expires_and_is_per_world(monkeypatch):
+    from baritone_client.common import fortress_recovery
+
+    state = _state()
+    now = {"t": 10_000.0}
+    monkeypatch.setattr(fortress_recovery.time, "time", lambda: now["t"])
+    recovery = BlazeApproachRecovery(state, SNAPSHOT)
+    recovery.record_death(FAILED)
+    recovery.record_death(FAILED)
+    assert recovery.deadly(FAILED)
+    assert not BlazeApproachRecovery(_state(state.custom_data, seed=19), SNAPSHOT).deadly(FAILED)
+    now["t"] += fortress_recovery.DEATH_WINDOW + 1
+    assert not BlazeApproachRecovery(state, SNAPSHOT).deadly(FAILED)
+
+
+def test_hunt_skips_a_deadly_shared_spawner(monkeypatch):
+    state = _state()
+    recovery = BlazeApproachRecovery(state, SNAPSHOT)
+    recovery.record_death(FAILED)
+    recovery.record_death(FAILED)
+    camped = []
+    monkeypatch.setattr(nether, "_shared_blaze_spawners", lambda *_: [FAILED])
+    monkeypatch.setattr(nether, "_camp_blaze_spawner", lambda _c, position, **_: camped.append(position))
+    from baritone_client.common import nether_travel
+
+    monkeypatch.setattr(nether_travel, "fortress_search_center", lambda *_: None)
+    monkeypatch.setattr(nether, "scan_blaze_blocks", lambda *_: [])
+    monkeypatch.setattr(nether, "count_item", lambda *_: 0)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda route, _: SNAPSHOT))
+    nether.hunt_blazes(client, target_count=6, timeout=5, state=state)
+    assert camped == []

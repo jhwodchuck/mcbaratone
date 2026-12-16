@@ -170,3 +170,73 @@ def test_fortress_cannot_replace_or_cancel_an_ambient_goal():
 
         assert navigation.run_navigation_defense(other, ambient) is False
     assert not calls
+
+
+def _post_fight_client(players, entities_after=None):
+    """Snapshots report each queued player in turn; the last one repeats."""
+    calls = []
+    queue = list(players)
+
+    def dispatch(command, payload):
+        calls.append(command)
+        if command == "cancel":
+            return {"cancelled": True}
+        if command == "goto":
+            return {"accepted": True}
+        assert command == "get_combat_snapshot"
+        player = queue.pop(0) if len(queue) > 1 else queue[0]
+        entities = list(entities_after or []) if len(calls) > 3 else []
+        return dict(player=player, entities=entities, count=len(entities), skipped_count=0,
+                    radius=16, snapshot_version=1, tick=123)
+
+    return SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch)), calls
+
+
+_CALM = dict(dimension="the_nether", block_position=dict(x=0, y=64, z=0),
+             health=20, food_level=20, is_on_ground=True, is_dead=False,
+             is_pathing=False, path_calculating=False, on_fire=False)
+
+
+def test_a_won_fight_waits_for_regeneration_then_resumes_the_hunt(monkeypatch):
+    """Live A1 2026-12-16: five hunts dropped after defence with nothing left nearby."""
+    eaten = []
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda _c, minimum_food: eaten.append(minimum_food) or True)
+    monkeypatch.setattr(nether_travel.time, "sleep", lambda _s: None)
+    hurt = dict(_CALM, health=9)
+    client, calls = _post_fight_client([hurt, hurt, _CALM])
+    nether_travel._resume_after_defense(client, dict(x=5, y=64, z=0, radius=8), 1e18, False)
+    assert eaten and eaten[0] == 18
+    assert calls.count("get_combat_snapshot") == 3 and calls[-1] == "goto"
+
+
+def test_recovery_wait_is_bounded(monkeypatch):
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: True)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(nether_travel.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(nether_travel.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + s))
+    client, calls = _post_fight_client([dict(_CALM, health=9)])
+    with pytest.raises(nether_travel.FortressDefenseInterrupted, match="unsafe or expired"):
+        nether_travel._resume_after_defense(client, dict(x=5, y=64, z=0, radius=8), 1e18, False)
+    assert "goto" not in calls
+    assert clock["now"] - 1000.0 <= nether_travel.RECOVER_SECONDS + nether_travel._RECOVER_POLL
+
+
+@pytest.mark.parametrize("change", [dict(on_fire=True), dict(is_on_ground=False)])
+def test_recovery_never_waits_out_fire_or_falls(monkeypatch, change):
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: pytest.fail("must not wait"))
+    client, calls = _post_fight_client([dict(_CALM, health=9, **change)])
+    with pytest.raises(nether_travel.FortressDefenseInterrupted, match="unsafe or expired"):
+        nether_travel._resume_after_defense(client, dict(x=5, y=64, z=0, radius=8), 1e18, False)
+    assert "goto" not in calls
+
+
+def test_a_threat_during_recovery_ends_the_wait(monkeypatch):
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: True)
+    monkeypatch.setattr(nether_travel.time, "sleep", lambda _s: None)
+    import baritone_client.common.defense as defense
+    monkeypatch.setattr(defense, "assess_threats", lambda entities, _state: list(entities))
+    blaze = {"type": "minecraft:blaze", "distance": 6.0}
+    client, calls = _post_fight_client([dict(_CALM, health=9)], entities_after=[blaze])
+    with pytest.raises(nether_travel.FortressDefenseInterrupted, match="unsafe or expired"):
+        nether_travel._resume_after_defense(client, dict(x=5, y=64, z=0, radius=8), 1e18, False)
+    assert "goto" not in calls
