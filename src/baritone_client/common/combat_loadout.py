@@ -131,9 +131,18 @@ def choose_best_weapon(
     ]
     if not candidates:
         return None
+    from ..automator.weapon_upkeep import WORN_OUT_USES
+
+    # Prefer a travel-ready melee weapon. A worn blade still beats using
+    # a pick as a weapon when no sound sword or axe remains.
+    def ready(item):
+        uses = remaining_durability(item)
+        return _WEAPON_STATS[item["id"]].kind != "tool" and uses is not None and uses > WORN_OUT_USES
+
     return max(
         candidates,
         key=lambda item: (
+            ready(item),
             weapon_score(item, target_type),
             remaining_durability(item) or 10**9,
             str(item.get("id", "")),

@@ -24,7 +24,7 @@ def test_scheduler_can_reach_home_preparation_then_mine(worn, home, crafted, mon
     ok, _, goals, record = _gold_trip(worn, monkeypatch, dug_gold=1, mined_iron=0)
     assert ok and goals == [piglin_ward.WARD_GOLD]
     assert crafted == [(trips.IRON_PICKAXE, 1)]
-    assert record["gold_next"] == 1000 + trips.GOLD_TRIP_REST
+    assert "gold_next" not in record and record["gold_retry"] == 1000 + trips.SUCCESS_REST
 
 
 @pytest.mark.parametrize("case", ["rest", "unsafe", "satisfied", "no_wood", "no_iron", "unknown"])

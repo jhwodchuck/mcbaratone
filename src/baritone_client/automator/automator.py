@@ -10,17 +10,18 @@ from .phase_executor import PhaseExecutor, PhaseHandler
 from .phase_verifier import PhaseVerifier
 from .objective import ObjectivePlanner, default_objectives
 from .adaptive_scheduler import AdaptiveScheduler
+from . import goal_reservations
 from .machine_config import configure_machines
 from .postgame_lifecycle import PersistentPostgameLifecycle
 from .objective_survival import recover_survival_before_objective
 from .pacing import hold_between_turns
-from .progress_control import progression_fingerprint
+from .progress_control import baseline_objective_evidence, record_attempt_evidence
 from .coordination_hub import CoordinationHub, SystemEvent, EventType
 from .systems import SafetySystem, HungerSystem, MappingSystem
 from .telemetry import TelemetrySystem
 from .strategic_state import StrategicState, strategy_for
 from ..common.nether import find_nearest_portal
-from ..common.tasks import PlayerDeathDetected, TaskResult
+from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired, TaskResult
 from ..actions.death_recovery_action import DeathRecoveryAction
 from ..core.interfaces import ActionContext, ActionResult
 from ..actions.base import BaseAction
@@ -351,10 +352,7 @@ class EndGameAutomator:
 
         from .stall_recovery import rearm_abandoned_objectives
 
-        reopened = rearm_abandoned_objectives(
-            self.planner,
-            self.state.custom_data,
-        )
+        reopened = rearm_abandoned_objectives(self.planner, self.state.custom_data)
         if reopened:
             print(
                 "OBJECTIVE REPAIR: re-opened abandoned objectives for "
@@ -363,14 +361,12 @@ class EndGameAutomator:
             self._persist_objective_progress()
             self._save_checkpoint()
         
-        # Record Spawn Location
         try:
-             state = self.client.transport.dispatch("get_state", {})
-             pos = state.get("block_position", {})
-             if pos:
-                 self.state.add_location("spawn", int(pos.get("x")), int(pos.get("y")), int(pos.get("z")), tags=["start"], client=self.client)
-        except:
-             pass
+            pos = self.client.transport.dispatch("get_state", {}).get("block_position")
+            if pos:
+                self.state.add_location("spawn", int(pos["x"]), int(pos["y"]), int(pos["z"]), tags=["start"], client=self.client)
+        except Exception:
+            pass
         # Start background systems
         for system in self.systems:
             system.start()
@@ -406,9 +402,13 @@ class EndGameAutomator:
                     hold_between_turns(self.client, duration=5.0)
                     continue
 
-                # The adaptive scheduler may run one cooldown-protected local
-                # farm action, or rank the dependency-ready objective frontier.
-                decision = self.scheduler.next_step(self.planner)
+                try:
+                    decision = self.scheduler.next_step(self.planner)
+                except PlayerDeathDetected:
+                    continue
+                except SurvivalRecoveryRequired:
+                    hold_between_turns(self.client, duration=5.0)
+                    continue
                 if decision.local_work:
                     print(decision.summary)
                     self._persist_objective_progress()
@@ -427,7 +427,13 @@ class EndGameAutomator:
                 phase = obj.phase
                 self._stall_reported = False
                 print(decision.summary)
-                self._activate_objective(obj)
+                try:
+                    inventory_baselined = self._activate_objective(obj)
+                except PlayerDeathDetected:
+                    continue
+                except SurvivalRecoveryRequired:
+                    time.sleep(max(1.0, min(5.0, self.executor.retry_delay)))
+                    continue
 
                 if self.on_phase_start:
                     self.on_phase_start(phase)
@@ -435,23 +441,12 @@ class EndGameAutomator:
                 self.telemetry.start_timer(f"phase_{phase.name}")
                 success = self.executor.execute_phase(phase)
                 self.telemetry.stop_timer(f"phase_{phase.name}", success=success)
+                success, interruption = record_attempt_evidence(self, obj, success, inventory_baselined)
 
-                if (
-                    not success
-                    and self.executor.interruption_reason
-                    in {
-                        "player_death",
-                        "progress_recovery",
-                        "survival_recovery",
-                        "incremental_progress",
-                        "pacing_hold",
-                    }
-                ):
-                    interruption = self.executor.interruption_reason
-                    if interruption != "pacing_hold":
-                        self.planner.record_evidence(
-                            obj, progression_fingerprint(self.state)
-                        )
+                if not success and interruption in {
+                    "player_death", "progress_recovery", "survival_recovery",
+                    "incremental_progress", "pacing_hold",
+                }:
                     if interruption == "incremental_progress":
                         requeued = self.planner.mark_incremental_yield(
                             obj,
@@ -484,10 +479,8 @@ class EndGameAutomator:
                     continue
 
                 if success:
-                    self.planner.record_evidence(
-                        obj, progression_fingerprint(self.state)
-                    )
                     self.planner.mark_done(obj)
+                    goal_reservations.set_goal(self.state, None)
                     self._record_verified_objective_completion(phase)
                     if self.on_phase_complete:
                         self.on_phase_complete(phase)
@@ -504,9 +497,6 @@ class EndGameAutomator:
 
                     # Non-fatal: re-queue for a later pass, or abandon and move on to
                     # other objectives instead of killing the whole run.
-                    self.planner.record_evidence(
-                        obj, progression_fingerprint(self.state)
-                    )
                     obj.last_failure = "phase_failed"
                     requeued = self.planner.mark_failed(obj)
                     if requeued:
@@ -520,7 +510,9 @@ class EndGameAutomator:
 
             return False
         finally:
-             self.stop()
+            goal_reservations.set_goal(self.state, None)
+            self.stop()
+
     def run_suite(self, suite_name: str) -> bool:
         """
         Run a specific test suite/mission action.
@@ -742,12 +734,14 @@ class EndGameAutomator:
         self.state.custom_data["objective_runtime"] = self.planner.runtime_state()
         strategy_for(self).refresh(current=self.state.get_current_phase(), completed=self.planner.completed_phases())
 
-    def _activate_objective(self, objective) -> None:
+    def _activate_objective(self, objective) -> bool:
         """Persist ownership and its consumed attempt before gameplay starts."""
+        inventory_baselined = baseline_objective_evidence(self, objective)
         self.planner.mark_active(objective)
         self.state.set_phase(objective.phase)
         self._persist_objective_progress()
         self._save_checkpoint()
+        return inventory_baselined
 
     def _handle_death_recovery(self) -> bool:
         """Handle death and stop the run if recovery cannot be proven safe."""

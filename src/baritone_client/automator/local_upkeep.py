@@ -1,16 +1,42 @@
-"""Restrict local work to outstanding expedition needs while the Nether is next."""
-
+"""Gather already gated local offers for the current objective."""
+from ..common.food_supply import _base_anchor
+from . import food_opportunity, gameplay_plan
 from . import animal_pen, armor_upkeep, bow_kit, gear_recycling, home_works, house_upkeep
 from . import iron_stockpile, mining_prep, pack_upkeep, station_jobs, utility_jobs
-from .local_opportunity import OpportunityKind as Kind, scheduler_runtime
+from .common.crop_opportunity import CROP_ITEMS, PLANTABLE_ITEMS
+from .local_opportunity import LocalOpportunity, OpportunityKind as Kind, scheduler_runtime
 from .work_retry import prioritize_recovery
 
-FOOD_WORK = {Kind.FOOD_PRODUCTION, Kind.CROP_FARM, Kind.WOOD_FARM, Kind.PACK_UPKEEP,
-             Kind.ARMOR_UPKEEP, Kind.GOLD_TRIP, Kind.FARM_PLOT, Kind.FURNACE_BANK, Kind.CHARCOAL_SUPPLY}
+
+def add_crop_offer(candidates, signals, current_time, ready):
+    crop_location = food_opportunity.reachable_farm_location(signals)
+    crop_reserve = sum(signals.count(item) for item in CROP_ITEMS)
+    plantable = sum(signals.count(item) for item in PLANTABLE_ITEMS)
+    # Low wheat sends the job only to wheat: on a home whose wheat had failed it farmed the carrots (see pack_upkeep).
+    crop_useful = crop_reserve < 32 or (signals.count("minecraft:wheat") < 18 and signals.crop_block == "minecraft:wheat")
+    crop_useful = crop_useful and not pack_upkeep.at_limit(signals.inventory, CROP_ITEMS)
+    if (
+        crop_location is not None
+        and crop_useful
+        and (signals.crop_location is not None or plantable > 0)
+        and ready(Kind.CROP_FARM, current_time)
+    ):
+        candidates.append(
+            LocalOpportunity(
+                Kind.CROP_FARM,
+                80 + max(0, 32 - crop_reserve),
+                "a nearby crop patch can replenish renewable food",
+                location=crop_location,
+            )
+        )
 
 
-def add_offers(offers, client, state, signals, now, ready, trace, *, food_hold):
+
+def add_offers(offers, client, state, signals, now, ready, trace, *, plan=None, food_hold=False):
     """Keep normal rankings, skipping optional surveys during a food hold."""
+    if food_hold and plan is None:
+        plan = gameplay_plan.TurnPlan(step="meals", allowed=gameplay_plan.providers("meals"))
+    food_hold = plan is not None and plan.allowed is not None
     jobs = [
         armor_upkeep.select_armor_opportunity(client, signals, ready(Kind.ARMOR_UPKEEP, now), state),
         iron_stockpile.select_mining_job(client, state, signals, now, ready, trace),
@@ -25,16 +51,30 @@ def add_offers(offers, client, state, signals, now, ready, trace, *, food_hold):
             station_jobs.select(client, state, signals, ready(Kind.WORKSTATION, now), trace),
             gear_recycling.select_gear_recycling(client, state, signals, ready(Kind.GEAR_RECYCLING, now)),
         ])
-    jobs.extend(home_works.select(state, signals, ready, now))
+    if not food_hold or _base_anchor(state) is not None:
+        jobs.extend(home_works.select(state, signals, ready, now))
     jobs.append(pack_upkeep.select_pack_opportunity(client, state, signals, ready(Kind.PACK_UPKEEP, now)))
     if not food_hold:
         jobs.append(bow_kit.select_bow_kit(client, state, signals, ready(Kind.BOW_KIT, now)))
     offers.extend(job for job in jobs if job is not None)
     if food_hold:
-        offers[:] = [job for job in offers if job.kind in FOOD_WORK]
+        offers[:] = [job for job in offers if plan.allows(job)]
 
 
-def ward_work(client, state, signals, now, ready, trace):
+def departure_work(client, state, signals, now, ready, trace, plan):
+    """Use one departure turn for protection or pack space, never ordinary sorting."""
+    offers = trace.offers if trace is not None else []
+    pack = pack_upkeep.select_pack_opportunity(client, state, signals, ready(Kind.PACK_UPKEEP, now))
+    if pack is not None and plan.allows(pack):
+        offers.append(pack)
+    if Kind.ARMOR_UPKEEP in plan.allowed:
+        armor = armor_upkeep.select_armor_opportunity(client, signals, ready(Kind.ARMOR_UPKEEP, now), state)
+        if armor is not None and plan.allows(armor):
+            offers.append(armor)
+    return gameplay_plan.select_provider(plan, offers, scheduler_runtime(state))
+
+
+def ward_work(client, state, signals, now, ready, trace, plan=None):
     """Do not spend a mining window on routine upgrades or pack balancing."""
     offers = trace.offers if trace is not None else []
     armor = armor_upkeep.select_armor_opportunity(client, signals, ready(Kind.ARMOR_UPKEEP, now), state)
@@ -64,9 +104,14 @@ def ward_work(client, state, signals, now, ready, trace):
     offers.extend(job for job in (trip, prep) if job is not None)
     if pack is not None and pack.target_item == "pack_space":
         offers.append(pack)
-    # Use otherwise idle holds for one bounded production job. Re-evaluate
-    # departure first next pass so these jobs cannot consume a mining window.
-    if not offers:
-        offers.extend(home_works.select(state, signals, ready, now))
-    prioritize_recovery(scheduler_runtime(state), offers, signals)
-    return max(offers, key=lambda job: job.score, default=None)
+    runtime = scheduler_runtime(state)
+    prioritize_recovery(runtime, offers, signals)
+    chosen = gameplay_plan.select_provider(plan, offers, runtime)
+    if chosen is not None or _base_anchor(state) is None:
+        return chosen
+    # Only when no departure prerequisite can run, spend one turn on
+    # a gated home job. Collect finished gold before unrelated work.
+    home = home_works.select(state, signals, ready, now)
+    offers.extend(home)
+    return (gameplay_plan.select_provider(plan, home, runtime)
+            or gameplay_plan.select_provider(None, home, runtime))

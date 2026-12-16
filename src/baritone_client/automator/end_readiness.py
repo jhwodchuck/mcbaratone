@@ -19,6 +19,9 @@ from .role_profile import load_role_profile
 from .state_manager import Phase
 
 
+GATEWAY_PEARLS = 2
+
+
 class FleetRole(str, Enum):
     """Stable post-iron work assignments for the active fleet."""
 
@@ -286,6 +289,34 @@ def readiness_snapshot(
     }
 
 
+def _readiness_progress(snapshot: Mapping[str, Any]) -> dict[str, int]:
+    """Measure bounded expedition supplies and capabilities independently."""
+    supplies = snapshot.get("supplies", {})
+    supplies = supplies if isinstance(supplies, Mapping) else {}
+    loadout = snapshot.get("combat_loadout", {})
+    loadout = loadout if isinstance(loadout, Mapping) else {}
+    completed = snapshot.get("verified_objectives", ())
+    completed = completed if isinstance(completed, (list, tuple)) else ()
+    rods = _count(supplies, "blaze_rods")
+    blaze_supply = 2 * rods + _count(supplies, "blaze_powder")
+    eyes = _count(supplies, "eyes")
+    pearls = _count(supplies, "ender_pearls")
+    return {
+        "nether_objective": int(Phase.NETHER_AND_BLAZE.name in completed),
+        "end_objective": int(Phase.WORLD_UNLOCK.name in completed),
+        "blaze_rods": min(6, rods),
+        "blaze_supply": min(12, blaze_supply),
+        "eyes": min(12, eyes),
+        "eye_pearls": min(12 + GATEWAY_PEARLS, eyes + pearls),
+        "craftable_eye_total": min(12, eyes + min(pearls, blaze_supply)),
+        "portal": int(bool(snapshot.get("known_portal") or _count(supplies, "obsidian") >= 10)),
+        "known_portal": int(snapshot.get("known_portal") is True),
+        "iron_reserve": int(_count(supplies, "iron") >= 24),
+        "food_reserve": int(_count(supplies, "prepared_food") >= 64),
+        **{name: int(ready is True) for name, ready in loadout.items()},
+    }
+
+
 def record_readiness(
     state: Any,
     inventory: Mapping[str, Any],
@@ -329,20 +360,21 @@ def record_readiness(
     snapshot["net_verified_objectives"] = (
         snapshot["verified_objective_count"] - baseline_objectives
     )
-    try:
-        previous_score = int(previous.get("score", -1))
-    except (TypeError, ValueError):
-        previous_score = -1
-    try:
-        previous_objectives = int(previous.get("verified_objective_count", 0))
-    except (TypeError, ValueError):
-        previous_objectives = 0
+    previous_high_water = previous.get("progress_high_water")
+    if not isinstance(previous_high_water, Mapping):
+        # Older checkpoints retained only a baseline and the latest sample.
+        previous_high_water = _readiness_progress(previous)
+        for key, value in _readiness_progress(baseline).items():
+            previous_high_water[key] = max(value, previous_high_water.get(key, 0))
+    observed = _readiness_progress(snapshot)
+    high_water = {
+        key: max(value, _count(previous_high_water, key))
+        for key, value in observed.items()
+    }
     last_progress_at = previous.get("last_progress_at", observed_at)
-    if (
-        snapshot["score"] > previous_score
-        or snapshot["verified_objective_count"] > previous_objectives
-    ):
+    if any(value > _count(previous_high_water, key) for key, value in observed.items()):
         last_progress_at = observed_at
+    snapshot["progress_high_water"] = high_water
     snapshot["last_progress_at"] = float(last_progress_at)
     snapshot["updated_at"] = observed_at
     custom["end_readiness"] = snapshot

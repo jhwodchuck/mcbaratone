@@ -2,11 +2,19 @@
 Phase 9: End Game Logic
 """
 
+from math import dist, hypot, isfinite
+
+from ..blaze_resupply import clear_resupply, pending, request_resupply, service_resupply
+from ..gameplay_plan import GATEWAY_PEARLS, EyeNeeds, eye_needs
+from ..expedition_observation import observed_data, verified_active_portal
 from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
 from ..state_manager import Phase, StateManager
 from ...common import TaskResult, SequentialTask, ActionTask
+from ...common.combat import ensure_alive
 from ...common.resources import ensure_supplies
+from ...common.tasks import PacingHoldRequired
+from ...world_identity import WorldIdentity
 from ...common.inventory import (
     count_item,
     withdraw_required_from_catalog,
@@ -27,6 +35,10 @@ from ...common.end import (
     triangulate_stronghold,
 )
 
+_CENTRAL_END_RADIUS = 256
+_OUTER_END_MIN_RADIUS = 768
+
+
 class WorldUnlockHandler(PhaseHandler):
     """Phase 9: End dimension access - Hour 8-9."""
     
@@ -34,17 +46,67 @@ class WorldUnlockHandler(PhaseHandler):
         return "End Unlock (Hour 8-9)"
     
     def execute(self, client, resources: ResourceManager, state: StateManager) -> TaskResult:
-        tasks = [
-            ActionTask("Craft Eyes of Ender", lambda c: self._craft_eyes(c, state, resources)),
-            ActionTask("Locate stronghold", lambda c: self._locate_stronghold(c, state, resources)),
-            ActionTask("Find and activate End portal", lambda c: self._activate_portal(c, state, resources)),
-            ActionTask("Enter The End", lambda c: self._enter_end(c, state, resources)),
-            ActionTask("Kill Ender Dragon (one-cycle)", lambda c: self._kill_dragon(c, state, resources)),
-            ActionTask("Loot End City", lambda c: self._loot_end_city(c, state, resources)),
+        snapshot = observed_data(client.transport.dispatch("get_state", {}))
+        if snapshot is None:
+            return TaskResult.fail("Player dimension unavailable for End Unlock")
+        ensure_alive(client, snapshot)
+        active_portal = verified_active_portal(client, state, snapshot)
+        if active_portal:
+            clear_resupply(state)
+        elif pending(state):
+            resupply = service_resupply(client, state)
+            if resupply is not None:
+                return resupply
+            snapshot = observed_data(client.transport.dispatch("get_state", {}))
+            if snapshot is None:
+                return TaskResult.fail("Player dimension unavailable after blaze resupply")
+            ensure_alive(client, snapshot)
+            active_portal = verified_active_portal(client, state, snapshot)
+        dimension = str(snapshot.get("dimension", "")).lower()
+        tasks = []
+        outer_resume = False
+        if dimension in ("overworld", "minecraft:overworld"):
+            if active_portal:
+                tasks.append(ActionTask(
+                    "Provision gateway pearls",
+                    lambda c: self._craft_eyes(c, state, resources, active_portal=True),
+                ))
+            else:
+                tasks.extend([
+                    ActionTask(
+                        "Craft Eyes of Ender",
+                        lambda c: self._craft_eyes(c, state, resources, queue_resupply=True),
+                    ),
+                    ActionTask("Locate stronghold", lambda c: self._locate_stronghold(c, state, resources)),
+                    ActionTask("Find and activate End portal", lambda c: self._activate_portal(c, state, resources)),
+                ])
+            tasks.append(ActionTask(
+                "Enter The End", lambda c: self._enter_end(c, state, resources, active_portal=active_portal),
+            ))
+        elif dimension in ("the_end", "minecraft:the_end"):
+            position = self._position(snapshot)
+            if position is None:
+                return TaskResult.fail("End position unavailable for resume")
+            if hypot(position[0], position[2]) >= _CENTRAL_END_RADIUS:
+                # An unknown location cannot authorize central combat or gateway use.
+                if not self._verify_outer_resume(client, state, snapshot):
+                    return TaskResult.fail("Outer End resume lacks verified world, gateway or landmark")
+                outer_resume = True
+            self._record_end_entry(state, resources)
+        else:
+            return TaskResult.fail("End Unlock requires an observed Overworld or End dimension")
+        if not outer_resume:
+            tasks.append(ActionTask(
+                "Kill Ender Dragon (one-cycle)", lambda c: self._kill_dragon(c, state, resources),
+            ))
+        tasks.extend([
+            ActionTask(
+                "Loot End City", lambda c: self._loot_end_city(c, state, resources, already_outer=outer_resume),
+            ),
             ActionTask("Acquire 5+ shulker boxes", lambda c: self._acquire_shulkers(c, state, resources)),
             ActionTask("Grab Elytra", lambda c: self._grab_elytra(c, state, resources)),
             ActionTask("Return to Overworld", lambda c: self._return_overworld(c, state, resources)),
-        ]
+        ])
         
         executor = SequentialTask("End Unlock", tasks)
         return executor.run(client)
@@ -55,25 +117,17 @@ class WorldUnlockHandler(PhaseHandler):
         state.save_checkpoint(resources.get_summary()["inventory"])
 
     def _craft_eyes(
-        self, client, state: StateManager, resources: ResourceManager
+        self, client, state: StateManager, resources: ResourceManager, *,
+        queue_resupply: bool = False, active_portal: bool = False,
     ) -> bool:
-        """Acquire missing pearls, then craft 12 Eyes of Ender.
-
-        The old phase asked the generic recipe loop to craft Eyes for ten
-        minutes even when no pearls existed.  Pearl acquisition was stranded
-        in an unregistered legacy handler, so the production objective graph
-        had no executable path from blaze rods to the End.
-        """
-        eyes = count_item(client, "minecraft:ender_eye")
-        if eyes >= 12:
-            return self._record_eyes_ready(state, resources, 12)
-
-        needed = 12 - eyes
-        bank_requirements = {"minecraft:ender_pearl": needed}
-        carried_powder = count_item(client, "minecraft:blaze_powder")
-        rods_needed = max(0, (needed - carried_powder + 1) // 2)
-        if rods_needed:
-            bank_requirements["minecraft:blaze_rod"] = rods_needed
+        """Check stored ingredients, acquire missing pearls, and craft the eyes."""
+        plan, pearls = self._eye_material_needs(client, active_portal)
+        pearl_target = plan.eyes_needed + GATEWAY_PEARLS
+        if not plan.eyes_needed and pearls >= pearl_target:
+            return active_portal or self._record_eyes_ready(state, resources, 12)
+        bank_requirements = {"minecraft:ender_pearl": pearl_target}
+        if plan.rods_missing:
+            bank_requirements["minecraft:blaze_rod"] = plan.rods_needed
         withdraw_required_from_catalog(
             client,
             bank_requirements,
@@ -82,8 +136,10 @@ class WorldUnlockHandler(PhaseHandler):
             max_travel_distance=96.0,
             max_vertical_distance=32.0,
         )
-        pearls = count_item(client, "minecraft:ender_pearl")
-        if pearls < needed:
+        plan, pearls = self._eye_material_needs(client, active_portal)
+        if plan.rods_missing:
+            return self._blaze_shortfall(state, plan, queue_resupply)
+        if pearls < plan.eyes_needed + GATEWAY_PEARLS:
             # Rearm BEFORE hunting, never after dying. A completed earlier
             # phase proves historical progress, not the gear the bot is
             # actually wearing after a death, and the hunt itself now refuses
@@ -95,33 +151,61 @@ class WorldUnlockHandler(PhaseHandler):
                     "are restored."
                 )
                 return False
-            print(f"  Acquiring Ender pearls for Eyes ({pearls}/{needed}).")
-            pearls = hunt_endermen(client, target_count=needed, timeout=1200)
-        if pearls < needed:
-            print(f"  Eye crafting blocked: Ender pearls remain {pearls}/{needed}.")
-            return False
-
-        powder = count_item(client, "minecraft:blaze_powder")
-        rods = count_item(client, "minecraft:blaze_rod")
-        if powder + rods * 2 < needed:
-            print(
-                "  Eye crafting blocked: blaze supply cannot produce "
-                f"{needed} powder ({powder} powder, {rods} rods)."
-            )
-            return False
-        if not ensure_supplies(
+            plan, pearls = self._eye_material_needs(client, active_portal)
+        if plan.rods_missing:
+            return self._blaze_shortfall(state, plan, queue_resupply)
+        pearl_target = plan.eyes_needed + GATEWAY_PEARLS
+        if pearls < pearl_target:
+            print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
+            hunt_endermen(client, target_count=pearl_target, timeout=1200)
+            plan, pearls = self._eye_material_needs(client, active_portal)
+            if plan.rods_missing:
+                return self._blaze_shortfall(state, plan, queue_resupply)
+            pearl_target = plan.eyes_needed + GATEWAY_PEARLS
+            if pearls < pearl_target:
+                print(f"  Eye crafting blocked: Ender pearls remain {pearls}/{pearl_target}.")
+                return False
+        if plan.eyes_needed and not ensure_supplies(
             client,
-            {"minecraft:blaze_powder": needed},
+            {"minecraft:blaze_powder": plan.eyes_needed},
             timeout=120,
         ).success:
             return False
-        if not ensure_supplies(
+        if plan.eyes_needed and not ensure_supplies(
             client,
             {"minecraft:ender_eye": 12},
             timeout=120,
         ).success:
             return False
+        if count_item(client, "minecraft:ender_pearl") < GATEWAY_PEARLS:
+            return False
+        if active_portal:
+            return True
+        if count_item(client, "minecraft:ender_eye") < 12:
+            return False
         return self._record_eyes_ready(state, resources, 12)
+
+    @staticmethod
+    def _eye_material_needs(client, active_portal: bool) -> tuple[EyeNeeds, int]:
+        pearls = count_item(client, "minecraft:ender_pearl")
+        if active_portal:
+            return EyeNeeds(0, 0, 0, 0), pearls
+        plan = eye_needs(
+            count_item(client, "minecraft:ender_eye"),
+            pearls,
+            count_item(client, "minecraft:blaze_powder"),
+            count_item(client, "minecraft:blaze_rod"),
+        )
+        return plan, pearls
+
+    @staticmethod
+    def _blaze_shortfall(state: StateManager, plan: EyeNeeds, queue_resupply: bool) -> bool:
+        reason = f"Eye crafting requires {plan.rods_missing} more blaze rods."
+        if queue_resupply:
+            request_resupply(state, plan.rods_needed)
+            raise PacingHoldRequired(reason)
+        print(f"  {reason}")
+        return False
 
     @staticmethod
     def _ensure_combat_readiness(client, state: StateManager) -> bool:
@@ -207,20 +291,34 @@ class WorldUnlockHandler(PhaseHandler):
         return True
 
     def _enter_end(
-        self, client, state: StateManager, resources: ResourceManager
+        self, client, state: StateManager, resources: ResourceManager, *, active_portal: bool = False,
     ) -> bool:
         if not self._ensure_end_fight_readiness(client, state):
             print("  End entry deferred until the dragon combat kit is verified.")
             return False
+        if active_portal:
+            snapshot = observed_data(client.transport.dispatch("get_state", {}))
+            if snapshot is None:
+                return False
+            ensure_alive(client, snapshot)
+            if (
+                not verified_active_portal(client, state, snapshot)
+                or count_item(client, "minecraft:ender_pearl") < GATEWAY_PEARLS
+            ):
+                return False
         portal = state.custom_data.get("end_portal")
         if not enter_end_portal(client, portal=portal):
             return False
-        state.custom_data.setdefault("milestones", {})["end_entered"] = True
+        self._record_end_entry(state, resources)
+        return True
+
+    def _record_end_entry(self, state: StateManager, resources: ResourceManager) -> None:
+        milestones = state.custom_data.setdefault("milestones", {})
         payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
+        milestones["end_entered"] = True
         payload["end_entered"] = True
         state.record_phase_payload(Phase.WORLD_UNLOCK, payload)
         self._checkpoint(state, resources)
-        return True
 
     @staticmethod
     def _ensure_end_fight_readiness(client, state: StateManager) -> bool:
@@ -271,41 +369,160 @@ class WorldUnlockHandler(PhaseHandler):
         print("Fighting Ender Dragon...")
         if not fight_ender_dragon(client):
             return False
+        snapshot = client.transport.dispatch("get_state", {})
+        ensure_alive(client, snapshot)
         state.custom_data.setdefault("milestones", {})["dragon_defeated"] = True
         payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
         payload["dragon_defeated"] = True
+        world = self._strong_end_world(snapshot)
+        position = self._position(snapshot)
+        payload.pop("dragon_verified_world", None)
+        if world and position and hypot(position[0], position[2]) < _CENTRAL_END_RADIUS:
+            payload["dragon_verified_world"] = world
         state.record_phase_payload(Phase.WORLD_UNLOCK, payload)
         self._checkpoint(state, resources)
         return True
 
+    @staticmethod
+    def _strong_end_world(snapshot: dict) -> str | None:
+        if not isinstance(snapshot, dict) or snapshot.get("dimension") not in (
+            "the_end", "minecraft:the_end",
+        ):
+            return None
+        try:
+            identity = WorldIdentity.from_state(snapshot)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return identity.stable_hash if identity.strength == "strong" else None
+
+    @staticmethod
+    def _coords(value) -> tuple[float, float, float] | None:
+        if isinstance(value, dict):
+            value = [value.get(axis) for axis in ("x", "y", "z")]
+        if isinstance(value, (list, tuple)) and len(value) == 3 and all(
+            type(axis) in (int, float) and isfinite(axis) for axis in value
+        ):
+            return tuple(value)
+        return None
+
+    @classmethod
+    def _position(cls, snapshot) -> tuple[float, float, float] | None:
+        if not isinstance(snapshot, dict):
+            return None
+        return cls._coords(snapshot.get("block_position", snapshot.get("position")))
+
+    def _verify_outer_resume(self, client, state: StateManager, snapshot: dict) -> bool:
+        """Continue outer-island work only when live landmarks corroborate both checkpoints."""
+        position = self._position(snapshot)
+        world = self._strong_end_world(snapshot)
+        if not position or hypot(position[0], position[2]) < _OUTER_END_MIN_RADIUS or not world:
+            return False
+        payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
+        bound = getattr(state, "bound_world_identity", None)
+        if (not bound or bound.strength != "strong" or bound.stable_hash != world
+                or payload.get("dragon_defeated") is not True
+                or world != payload.get("dragon_verified_world")
+                or world != payload.get("outer_gateway_verified_world")):
+            return False
+        gateway = self._coords(state.custom_data.get("outer_end_gateway"))
+        if not gateway or hypot(gateway[0], gateway[2]) < _OUTER_END_MIN_RADIUS:
+            return False
+        city = self._coords(state.custom_data.get("end_city"))
+        if dist(position, gateway) <= 48:
+            return self._live_outer_landmark(client, gateway, ["minecraft:end_gateway"], 16, 1)
+        if city and dist(position, city) <= 48:
+            return self._live_outer_landmark(
+                client, city, ["minecraft:purpur_block", "minecraft:purpur_pillar"], 32, 20,
+            )
+        # Exploration can be interrupted between landmarks. Reacquire loaded
+        # island terrain locally before allowing a short search. This does
+        # not establish a city, a gateway position or a successful return.
+        return (snapshot.get("is_on_ground") is True and dist(position, gateway) < 4096
+                and self._live_outer_landmark(client, position, ["minecraft:end_stone"], 16, 20))
+
+    def _live_outer_landmark(self, client, anchor, blocks, radius, minimum) -> bool:
+        response = client.transport.dispatch(
+            "find_blocks", {"blocks": blocks, "radius": 64, "limit": 256},
+        )
+        data = observed_data(response)
+        found = data.get("found", []) if data else []
+        if not isinstance(found, list):
+            return False
+        matching = set()
+        for block in found:
+            if isinstance(block, dict) and block.get("block") in blocks:
+                coords = self._coords(block)
+                if coords and dist(anchor, coords) <= radius:
+                    matching.add(coords)
+        return len(matching) >= minimum
+
     def _loot_end_city(
-        self, client, state: StateManager, resources: ResourceManager
+        self, client, state: StateManager, resources: ResourceManager, *, already_outer: bool = False,
     ) -> bool:
         """Find and loot an End City."""
         print("Searching for End City...")
-        existing = state.custom_data.get("end_city")
-        if isinstance(existing, (list, tuple)) and len(existing) == 3:
-            return goto(client, *existing, timeout=900, tolerance=24.0)
-        gateway = traverse_end_gateway(client)
-        if gateway is None:
-            return False
-        arrival_state = client.transport.dispatch("get_state", {})
-        arrival = arrival_state.get(
-            "block_position", arrival_state.get("position", {})
-        )
-        if not all(axis in arrival for axis in ("x", "y", "z")):
-            return False
-        arrival_coords = [
-            int(arrival["x"]), int(arrival["y"]), int(arrival["z"])
-        ]
-        state.custom_data["outer_end_gateway"] = arrival_coords
-        state.add_location(
-            "end_gateway",
-            *arrival_coords,
-            dimension="the_end",
-            tags=["outer_islands", "return"],
-        )
-        city = find_end_city(client)
+        if not already_outer:
+            departure = observed_data(client.transport.dispatch("get_state", {}))
+            if not departure or departure.get("dimension") not in ("the_end", "minecraft:the_end"):
+                return False
+            ensure_alive(client, departure)
+            position = self._position(departure)
+            if not position or hypot(position[0], position[2]) >= _CENTRAL_END_RADIUS:
+                return False
+            if traverse_end_gateway(client) is None:
+                return False
+            arrival = observed_data(client.transport.dispatch("get_state", {}))
+            if not arrival:
+                return False
+            ensure_alive(client, arrival)
+            position = self._position(arrival)
+            if (not position or hypot(position[0], position[2]) < _OUTER_END_MIN_RADIUS
+                    or arrival.get("dimension") not in ("the_end", "minecraft:the_end")):
+                return False
+            arrival_coords = [int(value) for value in position]
+            state.custom_data["outer_end_gateway"] = arrival_coords
+            state.add_location(
+                "end_gateway", *arrival_coords, dimension="the_end", tags=["outer_islands", "return"],
+            )
+            payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
+            payload.pop("outer_gateway_verified_world", None)
+            arrival_world = self._strong_end_world(arrival)
+            if arrival_world and arrival_world == payload.get("dragon_verified_world"):
+                payload["outer_gateway_verified_world"] = arrival_world
+            state.record_phase_payload(Phase.WORLD_UNLOCK, payload)
+            self._checkpoint(state, resources)
+        if already_outer:
+            # Never reset the distance budget at every interrupted exploration.
+            live = observed_data(client.transport.dispatch("get_state", {}))
+            if not live:
+                return False
+            ensure_alive(client, live)
+            position = self._position(live)
+            gateway = self._coords(state.custom_data.get("outer_end_gateway"))
+            world = self._strong_end_world(live)
+            verified = state.get_phase_payload(Phase.WORLD_UNLOCK).get("outer_gateway_verified_world")
+            if (not position or not gateway or hypot(position[0], position[2]) < _OUTER_END_MIN_RADIUS
+                    or not world or world != verified):
+                return False
+            remaining = 4096 - hypot(position[0] - gateway[0], position[2] - gateway[2])
+            if remaining <= 0:
+                return False
+            city = find_end_city(client, timeout=180, max_distance=min(remaining, 512))
+            # A stale city return must not earn a milestone or start navigation.
+            if not self._coords(city) or hypot(city[0] - gateway[0], city[2] - gateway[2]) > 4096:
+                return False
+            current = observed_data(client.transport.dispatch("get_state", {}))
+            if not current or self._strong_end_world(current) != world:
+                return False
+            ensure_alive(client, current)
+            here = self._position(current)
+            if (not here or hypot(here[0], here[2]) < _OUTER_END_MIN_RADIUS
+                    or not self._live_outer_landmark(
+                        client, city, ["minecraft:purpur_block", "minecraft:purpur_pillar"], 32, 20,
+                    )):
+                return False
+        else:
+            city = find_end_city(client)
         if city is None:
             return False
         state.custom_data["end_city"] = list(city)

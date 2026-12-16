@@ -11,6 +11,7 @@ from .piglin_ward import WARD_FLOOR, kept_ward_pieces
 from .storage_safety import remember_unreachable_storage, storage_retry_ready
 from .storage_diagnostics import report_transfer
 from .storage_machines import general_rows, reserved_output
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 logger = logging.getLogger(__name__)
 
@@ -29,25 +30,22 @@ def reset_inventory_cache() -> None:
 
 
 def get_inventory(client) -> Dict[str, int]:
-    """
-    Get aggregated inventory counts.
-    
-    Returns:
-        Dict of item_id -> count
-    """
+    """Read current inventory totals or raise after three unavailable snapshots."""
+    from ..inventory_evidence import inventory_counts, valid_inventory
+
     global _last_inventory
     for attempt in range(3):
         try:
             response = client.transport.dispatch("get_inventory", {})
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception:
             response = None
-        from ..inventory_evidence import inventory_counts, unwrap_inventory, valid_inventory
-        data = unwrap_inventory(response)
-        if not valid_inventory(data):
+        if not valid_inventory(response):
             if attempt < 2:
                 time.sleep(0.3)
             continue
-        counts = inventory_counts(data)
+        counts = inventory_counts(response)
         _last_inventory = dict(counts)
         return counts
     raise RuntimeError("Current inventory unavailable after bounded reads; last-known state is not current evidence")
@@ -1110,15 +1108,16 @@ def deposit_excess_to_chest(
 ) -> int:
     """Deposit selected player stacks into a verified base chest.
 
-    Returns the number of stacks moved, or ``-1`` when the chest could not be
-    verified/opened.  The allow-list makes this safe at phase boundaries:
-    ores, tools, food, fuel, and future progression materials stay carried.
+    Returns the number of stacks moved, or ``-1`` for an unverified chest.
+    The allow-list and active expedition carry floors govern what can move.
     """
+    from ..automator.goal_reservations import protected_gear_slots, retain_counts as goal_retain_counts
+    from .container_transfer import deposit_stack_respecting_reserve
     from .storage_safety import storage_travel_safe
-
     deposit_items = set(deposit_items or EARLY_GAME_EXCESS_ITEMS)
     keep_items = None if keep_items is None else set(keep_items)
     retain_counts = {item_id: max(0, int(count)) for item_id, count in (retain_counts or {}).items()}
+    retain_counts = goal_retain_counts(state, retain_counts)
     cx, cy, cz = (int(value) for value in chest_pos)
 
     initial_state = client.transport.dispatch("get_state", {})
@@ -1159,6 +1158,7 @@ def deposit_excess_to_chest(
     sync_id = data.get("sync_id", screen.get("sync_id"))
     deposited = 0
     player_totals = {}
+    protected = protected_gear_slots(state, (item for item in slots if int(item.get("slot", -1)) >= container_slots))
     for item in slots:
         slot = int(item.get("slot", -1))
         item_id = item.get("id")
@@ -1168,15 +1168,13 @@ def deposit_excess_to_chest(
     for item in slots:
         slot = int(item.get("slot", -1))
         item_id = item.get("id")
-        if slot < container_slots or int(item.get("count", 0)) <= 0:
+        if slot < container_slots or slot in protected or int(item.get("count", 0)) <= 0:
             continue
         if keep_items is not None and item_id in keep_items:
             continue
         if keep_items is None and item_id not in deposit_items:
             continue
         count = int(item.get("count", 0) or 0)
-        from .container_transfer import deposit_stack_respecting_reserve
-
         moved_count = deposit_stack_respecting_reserve(
             client, slot=slot, item_id=item_id, count=count,
             totals=player_totals, retains=retain_counts, sync_id=sync_id,
