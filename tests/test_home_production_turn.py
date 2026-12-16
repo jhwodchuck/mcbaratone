@@ -89,3 +89,22 @@ def test_history_keeps_proof_separate_from_repairs_and_attempts(monkeypatch, tmp
     assert jobs["animal_pen"]["output"] == {"offspring": 1, "minecraft:porkchop": 2}
     assert jobs["furnace_bank"]["station_checks"] == {"repaired": 1, "opened": 1}
     assert jobs["furnace_bank"]["output"] == {"minecraft:cooked_porkchop": 3}
+
+
+def test_stalled_cleanup_yields_one_turn_only_with_space_and_no_armor_need(home, monkeypatch):
+    state, signals = home
+    state.custom_data["adaptive_scheduler"]["opportunities"]["pack_upkeep"] = {
+        "target": "pack_space", "success": False}
+    pack = adaptive.LocalOpportunity(Kind.PACK_UPKEEP, 189, "tidy", target_item="pack_space")
+    armor = adaptive.LocalOpportunity(Kind.ARMOR_UPKEEP, 140, "armor")
+    monkeypatch.setattr(local_upkeep.pack_upkeep, "select_pack_opportunity", lambda *_: pack)
+    monkeypatch.setattr(local_upkeep.armor_upkeep, "select_armor_opportunity", lambda *_: None)
+    def choose_departure(free):
+        turn = plan.TurnPlan(Phase.NETHER_AND_BLAZE, "blaze_supply",
+                             allowed=plan.providers("space", "protection"))
+        return local_upkeep.departure_work(None, state, replace(signals, free_pack_slots=free),
+                                            1000, lambda *_: True, None, turn)
+    assert choose_departure(0) == pack
+    assert choose_departure(2).kind is Kind.ANIMAL_PEN
+    monkeypatch.setattr(local_upkeep.armor_upkeep, "select_armor_opportunity", lambda *_: armor)
+    assert choose_departure(2) == armor

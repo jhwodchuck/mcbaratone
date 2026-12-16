@@ -115,10 +115,20 @@ def departure_work(client, state, signals, now, ready, trace, plan):
         armor = armor_upkeep.select_armor_opportunity(client, signals, ready(Kind.ARMOR_UPKEEP, now), state)
         if armor is not None and plan.allows(armor):
             offers.append(armor)
-    chosen = gameplay_plan.select_provider(plan, offers, scheduler_runtime(state))
-    if chosen is not None:
-        return chosen
-    return production_due(state, signals, now, ready, trace)
+    runtime = scheduler_runtime(state)
+    chosen = gameplay_plan.select_provider(plan, offers, runtime)
+    if chosen is None:
+        return production_due(state, signals, now, ready, trace)
+    # A tidy which could not open another slot must not take every home visit.
+    # One open slot suffices for fence withdrawal or collecting one smelted stack.
+    history = runtime.get("opportunities")
+    prior = history.get(Kind.PACK_UPKEEP.value) if isinstance(history, dict) else None
+    if (chosen.kind is Kind.PACK_UPKEEP and isinstance(prior, dict)
+            and prior.get("target") == "pack_space" and prior.get("success") is False
+            and type(signals.free_pack_slots) is int and signals.free_pack_slots > 0):
+        armor = next((job for job in offers if job.kind is Kind.ARMOR_UPKEEP), None)
+        return armor or production_due(state, signals, now, ready, trace) or chosen
+    return chosen
 
 
 def ward_work(client, state, signals, now, ready, trace, plan=None):
