@@ -167,17 +167,18 @@ class SafetySystem(BackgroundSystem):
         """
         from ..common.combat import defend_or_flee
         from ..common.combat_melee import SUPERVISED_COMBAT_FLAG
-        from ..common.navigation import _DEFENSE_GUARD
+        from ..common.navigation import navigation_defense_active
 
         if getattr(self.client, SUPERVISED_COMBAT_FLAG, False):
             return
-        if getattr(self.client, _DEFENSE_GUARD, False):
+        if navigation_defense_active(self.client):
             return
         try:
             defend_or_flee(self.client)
         except Exception as e:
             logger.error(f"Defense Check Failed: {e}")
 
+    @exclusive_client_action
     def _clear_entanglements(self, state: dict):
         """Check if stuck in vines/webs and clear them."""
         try:

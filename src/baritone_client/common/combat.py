@@ -13,6 +13,7 @@ from .food_recovery import (
 )
 from .combat_targeting import matches_requested_mob
 from .combat_intent import exclude_authorized_threats
+from .combat_loadout import equip_expedition_shield
 from .combat_action import dispatch_held_item_use, exclusive_client_function
 from .stationary_defense import fight_without_pursuit
 from .emergency_food import (
@@ -1377,25 +1378,27 @@ def _choose_supervised_defense(
         if alert is not None:
             return alert, False
         primary = assessments[0]
-        urgent_count = sum(item.distance <= 10.0 for item in assessments)
         urgent = [item for item in assessments if item.distance <= 10.0]
         shielded_blaze = (
             1 <= len(urgent) <= 2
-            and all(item.entity_type == "blaze" for item in urgent)
+            and all(item.entity_type == "blaze" for item in assessments)
+            and not runtime.melee_failed_repeatedly(urgent[0].entity.get("id"))
             and health >= 12.0
             and armor_count >= 4
             and has_durable_full_armor(client, minimum_remaining=16)
-            and count_item(client, "minecraft:shield") > 0
+            and equip_expedition_shield(client)
         )
         if (
             (health >= 16.0 or shielded_blaze)
             and armor_count >= 3
-            and primary.distance <= 10.0
-            and (urgent_count <= 1 or shielded_blaze)
+            and (primary.distance <= 10.0 or shielded_blaze)
+            and (len(urgent) <= 1 or shielded_blaze)
             and (not primary.always_evade or shielded_blaze)
         ):
             try:
-                has_weapon = equip_best_weapon(client, primary.entity_type)
+                has_weapon = equip_best_weapon(
+                    client, "blaze" if shielded_blaze else primary.entity_type,
+                )
             except TypeError:  # compatibility with injected one-argument fakes
                 has_weapon = equip_best_weapon(client)
     decision = choose_defense_action(
@@ -1408,10 +1411,10 @@ def _choose_supervised_defense(
     if shielded_blaze and has_weapon:
         decision = DefenseDecision(
             DefenseMode.ENGAGE,
-            "full armor and shield against one close blaze",
-            assessments[0],
+            "durable armor and shield against nearby blazes",
+            urgent[0],
         )
-    return decision, shielded_blaze
+    return decision, shielded_blaze and has_weapon
 
 
 def defend_or_flee(
@@ -1576,6 +1579,7 @@ def defend_or_flee(
             else {"retreat_health": 12.0, "abort_on_other_hostiles": True}
         ),
     )
+    escaped = False
     if not defeated:
         escape_target = primary.entity
         latest = _get_combat_snapshot(client)
@@ -1586,6 +1590,7 @@ def defend_or_flee(
             )
             if updated:
                 escape_target = updated[0].entity
-        run_away(client, escape_target)
+        escaped = run_away(client, escape_target)
+    runtime.record_melee_result(primary.entity.get("id"), defeated or escaped)
     runtime.hold_recovery(6.0 if defeated else 10.0)
     return True

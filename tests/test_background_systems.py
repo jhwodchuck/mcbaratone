@@ -1,8 +1,33 @@
 """Regression coverage for low-priority autonomous background systems."""
 
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from baritone_client.automator import systems
+from baritone_client.common.combat_action import exclusive_combat_action
+
+
+def test_entanglement_clearing_defers_to_foreground_input_owner():
+    calls = []
+
+    def dispatch(route, payload):
+        calls.append(route)
+        if route == "get_block" and payload["y"] == 64:
+            return {"id": "minecraft:cobweb"}
+        return {}
+
+    transport = SimpleNamespace(dispatch=dispatch)
+    foreground_client = SimpleNamespace(transport=transport)
+    safety = systems.SafetySystem(SimpleNamespace(transport=transport), None)
+    state = {"block_position": {"x": 0, "y": 64, "z": 0}}
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with exclusive_combat_action(foreground_client):
+            worker.submit(safety._clear_entanglements, state).result(timeout=2)
+            assert calls == []
+        worker.submit(safety._clear_entanglements, state).result(timeout=2)
+
+    assert calls == ["get_block", "attack_block", "swing_hand", "get_block"]
 
 
 class _Transport:

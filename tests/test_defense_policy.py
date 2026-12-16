@@ -775,3 +775,83 @@ def test_a_wither_skeleton_outranks_a_plain_skeleton_at_the_same_range():
 def test_a_cornered_wither_skeleton_is_fought_in_place():
     threats = assess_threats([_entity(9300, "wither_skeleton", 1.4, 1, 0)], {"entity_id": 7})
     assert cornered_defense.engageable(threats[0])
+
+
+def test_repeated_failed_melee_switches_to_evasion_until_verified_escape(monkeypatch):
+    zombie = _entity(1, "zombie", 4, 4, 0)
+    player = {"health": 20, "armor_count": 4, "position": {"x": 0, "y": 64, "z": 0}}
+    snapshot = {"player": player, "entities": [zombie]}
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: {}))
+    fights = []
+    escapes = iter((False, False, True, True))
+    monkeypatch.setattr(combat, "equip_best_weapon", lambda *_: True)
+    monkeypatch.setattr(
+        combat, "safe_combat", lambda _, target_id, **kw: fights.append(target_id) or False,
+    )
+    monkeypatch.setattr(combat, "run_away", lambda *_: next(escapes))
+    monkeypatch.setattr(combat, "_get_combat_snapshot", lambda *_: snapshot)
+
+    for _ in range(3):
+        assert combat.defend_or_flee(client, observed_snapshot=snapshot)
+    assert fights == [1, 1]
+    runtime = combat._defense_runtime(client)
+    assert runtime.mode == DefenseMode.RECOVER
+    assert runtime.failed_melee_attempts == 0
+
+    assert combat.defend_or_flee(client, observed_snapshot=snapshot)
+    assert fights == [1, 1, 1]
+
+
+def test_melee_failure_memory_expires_when_target_leaves_observation():
+    runtime = DefenseRuntime()
+    runtime.record_melee_result(1, False)
+    runtime.record_melee_result(1, False)
+    replacement = assess_threats([_entity(2, "zombie", 4, 4, 0)], {})
+
+    decision = choose_defense_action(
+        replacement, health=20, armor_count=4, has_weapon=True, runtime=runtime,
+    )
+
+    assert decision.mode == DefenseMode.ENGAGE
+    assert runtime.failed_melee_entity is None
+
+
+@pytest.mark.parametrize("distant_type, shield_ready", [("blaze", True), ("creeper", True), ("blaze", False)])
+def test_shielded_blaze_override_targets_urgent_blaze(monkeypatch, distant_type, shield_ready):
+    threats = assess_threats(
+        [_entity(1, distant_type, 11, 11, 0), _entity(2, "blaze", 7, 7, 0)], {},
+    )
+    distant = next(threat for threat in threats if threat.entity["id"] == 1)
+    nearby = next(threat for threat in threats if threat.entity["id"] == 2)
+    equipped = []
+    monkeypatch.setattr(combat, "has_durable_full_armor", lambda *_args, **_kwargs: True)
+    monkeypatch.setattr(combat, "equip_expedition_shield", lambda _: shield_ready)
+    monkeypatch.setattr(combat, "equip_best_weapon", lambda _, target: equipped.append(target) or True)
+
+    decision, shielded_blaze = combat._choose_supervised_defense(
+        SimpleNamespace(), [distant, nearby], health=16, armor_count=4, runtime=DefenseRuntime(),
+    )
+
+    if distant_type != "blaze" or not shield_ready:
+        assert not shielded_blaze
+        assert decision.mode == DefenseMode.EVADE
+        assert decision.primary == nearby
+        assert not equipped
+        return
+
+    assert shielded_blaze
+    assert decision.mode == DefenseMode.ENGAGE
+    assert decision.primary == nearby
+    assert equipped == ["blaze"]
+
+    runtime = DefenseRuntime()
+    runtime.record_melee_result(2, False)
+    runtime.record_melee_result(2, False)
+    decision, shielded_blaze = combat._choose_supervised_defense(
+        SimpleNamespace(), [distant, nearby], health=16, armor_count=4, runtime=runtime,
+    )
+
+    assert not shielded_blaze
+    assert decision.mode == DefenseMode.EVADE
+    assert decision.primary == nearby
+    assert equipped == ["blaze"]

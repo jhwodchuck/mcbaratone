@@ -6,6 +6,7 @@ from functools import wraps
 from typing import Callable, Iterable, Optional, Tuple
 
 from ..core.exceptions import BridgeResponseTimeout
+from .combat_action import exclusive_combat_action
 from .tasks import PlayerDeathDetected, TaskResult
 
 
@@ -19,6 +20,17 @@ _REGEN_FOOD_FLOOR = 18
 _MAX_CRITICAL_TRAVEL_DISTANCE = 48.0
 _MAX_CONSECUTIVE_STATE_MISSES = 2
 _VERIFIED_STATE_FRESH_SECONDS = 30.0
+
+
+def _defense_session(client):
+    transport = getattr(client, "transport", None)
+    return client if transport is None else transport
+
+
+def navigation_defense_active(client) -> bool:
+    """Check whether a callback is active on this input session."""
+    return (getattr(client, _DEFENSE_GUARD, False) is True
+            or getattr(_defense_session(client), _DEFENSE_GUARD, False) is True)
 
 
 class _UnsafeNavigationTelemetry(RuntimeError):
@@ -151,30 +163,37 @@ def allow_recovery_navigation(function):
 def run_navigation_defense(
     client,
     on_defense: Optional[DefenseCallback] = None,
-) -> bool:
+) -> Optional[bool]:
     """Run one guarded defense tick during a long navigation operation.
 
     The lazy import avoids the combat/navigation module cycle. Nested
     navigation started by the defense policy still performs survival checks,
     but it does not recursively start another defense policy invocation.
+    Return None when another thread owns input and the caller must re-poll.
     """
-    if getattr(client, _DEFENSE_GUARD, False):
-        return False
-    if on_defense is None:
-        from .combat import defend_or_flee
+    with exclusive_combat_action(client, blocking=False) as acquired:
+        if not acquired:
+            return None
+        if navigation_defense_active(client):
+            return False
+        if on_defense is None:
+            from .combat import defend_or_flee
 
-        on_defense = lambda: defend_or_flee(
-            client,
-            allow_safe_recovery_movement=bool(
-                getattr(client, _RECOVERY_DEPTH, 0)
-            ),
-        )
+            on_defense = lambda: defend_or_flee(
+                client,
+                allow_safe_recovery_movement=bool(
+                    getattr(client, _RECOVERY_DEPTH, 0)
+                ),
+            )
 
-    setattr(client, _DEFENSE_GUARD, True)
-    try:
-        return bool(on_defense())
-    finally:
-        setattr(client, _DEFENSE_GUARD, False)
+        session = _defense_session(client)
+        setattr(session, _DEFENSE_GUARD, True)
+        try:
+            setattr(client, _DEFENSE_GUARD, True)
+            return bool(on_defense())
+        finally:
+            setattr(session, _DEFENSE_GUARD, False)
+            setattr(client, _DEFENSE_GUARD, False)
 
 
 def recovery_navigation_defense(client) -> bool:

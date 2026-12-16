@@ -5,6 +5,7 @@ import time
 from typing import Callable, Optional
 
 from . import nether as api
+from .combat_action import exclusive_combat_action
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -89,7 +90,11 @@ def execute_nether_travel(
                 return False
             if require_nether and nether_position(state) is None:
                 break
-            if run_navigation_defense(client, on_defense):
+            defense = run_navigation_defense(client, on_defense)
+            if defense is None:
+                time.sleep(min(interval, max(0.0, deadline - time.time())))
+                continue
+            if defense:
                 client.transport.dispatch("cancel", {})
                 return False
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -153,8 +158,10 @@ def execute_nether_travel(
             api.logger.info("Travel to (%d, %d, %d) stopped closing", x, y, z)
             break
         time.sleep(interval)
-    try:
-        client.transport.dispatch("cancel", {})
-    except Exception as exc:
-        api.logger.warning("Could not cancel unfinished travel: %s", exc)
+    with exclusive_combat_action(client, blocking=False) as acquired:
+        if acquired:
+            try:
+                client.transport.dispatch("cancel", {})
+            except Exception as exc:
+                api.logger.warning("Could not cancel unfinished travel: %s", exc)
     return False

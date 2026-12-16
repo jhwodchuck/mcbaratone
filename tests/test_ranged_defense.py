@@ -9,12 +9,13 @@ import baritone_client.common.combat_ranged as combat_ranged
 import baritone_client.common.kill_drops as kill_drops
 import baritone_client.common.ranged_defense as ranged
 from baritone_client.common.defense import DefenseRuntime
+from baritone_client.common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 STATE = {"health": 20.0, "armor_count": 4, "block_position": {"x": 0, "y": 64, "z": 0}}
 
 
 def _threat(kind="skeleton", distance=12.0, see=True, entity_id=7):
-    entity = {"id": entity_id, "type": f"minecraft:{kind}", "distance": distance,
+    entity = {"id": entity_id, "type": f"minecraft:{kind}", "distance": distance, "health": 20.0,
               "position": {"x": distance, "y": 64, "z": 0}, "can_see_player": see}
     return SimpleNamespace(entity_type=kind, distance=distance, entity=entity)
 
@@ -40,19 +41,24 @@ def test_shooting_needs_range_sight_health_armour_and_a_small_crowd(threat, othe
 @pytest.fixture
 def bow(monkeypatch):
     fired, collected = [], []
-    world = SimpleNamespace(ready=True, alive=True, fired=fired, collected=collected)
+    world = SimpleNamespace(ready=True, entity={"id": 7, "health": 12.0},
+                            fired=fired, collected=collected, outcomes=[])
     monkeypatch.setattr(combat_ranged, "ranged_loadout_ready", lambda _c: world.ready)
     monkeypatch.setattr(combat_ranged, "fire_best_ranged_attack",
                         lambda _c, target: fired.append(target["id"]) or True)
     monkeypatch.setattr(combat_ranged, "ranged_attack_in_flight", lambda _c: False)
-    monkeypatch.setattr(combat, "get_nearby_entities", lambda *_a, **_k: (
-        [{"id": 7, "health": 12.0}] if world.alive else [{"id": 8, "health": 20.0}]))
+    world.transport = SimpleNamespace(dispatch=lambda *_a: {
+        "entities": [world.entity] if world.entity else [], "skipped_count": 0,
+    })
+    monkeypatch.setattr(combat.combat_telemetry, "record_combat_action",
+                        lambda _c, _action, **fields: world.outcomes.append(fields["outcome"]))
     monkeypatch.setattr(kill_drops, "collect_kill_drops",
                         lambda _c, spot: collected.append(spot) or 1)
     return world
 
 
-def _shoot(client, threat=None):
+def _shoot(bow, client, threat=None):
+    client.transport = getattr(client, "transport", bow.transport)
     threat = threat or _threat()
     return ranged.shoot_instead_of_evading(
         client, SimpleNamespace(primary=threat), [threat], STATE, sleep=lambda _s: None)
@@ -60,31 +66,97 @@ def _shoot(client, threat=None):
 
 def test_a_safe_shot_spends_the_tick_and_a_kill_collects_drops(bow):
     client = SimpleNamespace()
-    assert _shoot(client) and bow.fired == [7] and bow.collected == []
-    bow.alive = False
-    assert _shoot(client) and bow.fired == [7, 7]
-    assert bow.collected == [{"x": 12.0, "y": 64, "z": 0}]
+    assert _shoot(bow, client) and bow.fired == [7] and bow.collected == []
+    bow.entity = {"id": 7, "health": 0.0, "position": {"x": 14.0, "y": 64, "z": 0}}
+    assert _shoot(bow, client) and bow.fired == [7, 7]
+    assert bow.collected == [{"x": 14.0, "y": 64, "z": 0}]
+    assert bow.outcomes == ["damage_observed", "target_dead"]
+
+
+@pytest.mark.parametrize("entity,outcome", [
+    (None, "target_disappeared"),
+    ({"id": 7, "health": None}, "unknown"),
+    ({"id": 7, "health": float("nan")}, "unknown"),
+    ({"id": 7, "health": False}, "unknown"),
+    ({"id": 7, "health": 20.0}, "no_damage"),
+])
+def test_unverified_shots_do_not_collect_loot_and_limit_retries(bow, entity, outcome):
+    bow.entity = entity
+    client = SimpleNamespace()
+    for _ in range(ranged.MAX_SHOTS_WITHOUT_PROGRESS):
+        assert _shoot(bow, client)
+    assert not _shoot(bow, client)
+    assert bow.outcomes == [outcome] * ranged.MAX_SHOTS_WITHOUT_PROGRESS
+    assert bow.collected == []
+
+
+def test_reused_entity_id_cannot_confirm_death(bow):
+    threat = _threat()
+    threat.entity["uuid"] = "original"
+    bow.entity = {"id": 7, "uuid": "replacement", "health": 0}
+    assert _shoot(bow, SimpleNamespace(), threat)
+    assert bow.outcomes == ["target_disappeared"]
+    assert bow.collected == []
+
+
+@pytest.mark.parametrize("reply", [
+    {},
+    {"entities": None},
+    {"entities": []},
+    {"entities": [], "skipped_count": 1},
+    {"entities": [{"id": 7, "health": 0}], "skipped_count": 1},
+    {"entities": [], "skipped_count": 0, "serialization_errors": [{"id": 7}]},
+    {"entities": [None], "skipped_count": 0},
+    {"entities": [], "skipped_count": 0, "count": 1},
+])
+def test_incomplete_post_shot_query_is_unknown(bow, reply):
+    bow.transport.dispatch = lambda *_args: reply
+    assert _shoot(bow, SimpleNamespace())
+    assert bow.outcomes == ["unknown"]
+    assert bow.collected == []
+
+
+def test_failed_post_shot_query_is_unknown(bow):
+    def fail_query(command, params):
+        assert (command, params) == ("get_entities", {"radius": 48})
+        raise OSError("bridge unavailable")
+
+    bow.transport.dispatch = fail_query
+    assert _shoot(bow, SimpleNamespace())
+    assert bow.outcomes == ["unknown"]
+    assert bow.collected == []
+
+
+@pytest.mark.parametrize("signal", [PlayerDeathDetected, SurvivalRecoveryRequired])
+def test_post_shot_query_propagates_recovery_signals(bow, signal):
+    def fail_query(*_args):
+        raise signal("recovery required")
+
+    bow.transport.dispatch = fail_query
+    with pytest.raises(signal):
+        _shoot(bow, SimpleNamespace())
+    assert bow.collected == []
 
 
 def test_no_bow_or_a_refused_shot_falls_back_to_evading(bow, monkeypatch):
     bow.ready = False
-    assert not _shoot(SimpleNamespace()) and bow.fired == []
+    assert not _shoot(bow, SimpleNamespace()) and bow.fired == []
     bow.ready = True
     monkeypatch.setattr(combat_ranged, "fire_best_ranged_attack", lambda *_a: False)
-    assert not _shoot(SimpleNamespace())
+    assert not _shoot(bow, SimpleNamespace())
 
 
 def test_each_target_gets_a_bounded_number_of_arrows(bow):
     client = SimpleNamespace()
     for _ in range(ranged.MAX_ARROWS_PER_TARGET):
-        assert _shoot(client)
-    assert not _shoot(client)
-    assert _shoot(client, _threat(entity_id=9))
+        assert _shoot(bow, client)
+    assert not _shoot(bow, client)
+    assert _shoot(bow, client, _threat(entity_id=9))
     assert len(bow.fired) == ranged.MAX_ARROWS_PER_TARGET + 1
 
 
 def test_unsafe_target_is_never_shot(bow):
-    assert not _shoot(SimpleNamespace(), _threat(see=False))
+    assert not _shoot(bow, SimpleNamespace(), _threat(see=False))
     assert bow.fired == []
 
 
