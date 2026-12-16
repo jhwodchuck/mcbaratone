@@ -485,7 +485,9 @@ def test_portal_approach_survives_a_defence_cancel(monkeypatch, results, health,
     calls = []
     monkeypatch.setattr(nether, "_leave_water_before_travelling", lambda *_: None)
     monkeypatch.setattr(nether, "_travel_to", lambda *_a, **_k: calls.append(1) or next(queue))
-    monkeypatch.setattr(nether.time, "sleep", lambda _s: None)
+    from baritone_client.common import nether_safety
+
+    monkeypatch.setattr(nether_safety.time, "sleep", lambda _s: None)
     client = SimpleNamespace(transport=SimpleNamespace(
         dispatch=lambda route, _p: dict(SNAPSHOT, health=health)))
     assert nether._approach_and_relocate(client, (-50, 82, -7)) is expected

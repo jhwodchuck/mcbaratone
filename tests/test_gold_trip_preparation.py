@@ -22,7 +22,7 @@ def test_scheduler_can_reach_home_preparation_then_mine(worn, home, crafted, mon
     assert trips.supply_due(worn, state(), signals, now=1000)
     assert not crafted
     ok, _, goals, record = _gold_trip(worn, monkeypatch, dug_gold=1, mined_iron=0)
-    assert ok and goals == [trips.WARD_STOCK * piglin_ward.WARD_GOLD]
+    assert ok and goals == [piglin_ward.WARD_STOCK * piglin_ward.WARD_GOLD]
     assert crafted == [(trips.IRON_PICKAXE, 1)]
     assert "gold_next" not in record and record["gold_retry"] == 1000 + trips.SUCCESS_REST
 

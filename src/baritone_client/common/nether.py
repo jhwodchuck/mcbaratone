@@ -348,33 +348,13 @@ def _approach_and_relocate(client, portal: PortalPosition, radius: int = 3) -> b
     """
     x, y, z = portal
     _leave_water_before_travelling(client)
-    # Use the same progress-aware primitive as fortress travel. Besides
-    # avoiding a blind 90-second wait, this gives an idle bot one bounded
-    # shelf/pillar escape before the portal candidate is rejected.
-    #
-    # Live A1 2026-12-16: twice a defence cancel one second into the walk to
-    # the return portal ended the attempt, and the bot stayed among wither
-    # skeletons and magma cubes until a hoglin killed it. A defended walk out
-    # of the Nether is retried a bounded number of times while health holds.
-    for attempt in range(PORTAL_APPROACH_ATTEMPTS):
-        if attempt:
-            time.sleep(PORTAL_RETRY_SETTLE)
-            live = _unwrap(client.transport.dispatch("get_state", {}))
-            if float(live.get("health", 0) or 0) < PORTAL_RETRY_MIN_HEALTH:
-                logger.warning("Not retrying the portal approach at %s below %.0f health",
-                               portal, PORTAL_RETRY_MIN_HEALTH)
-                return False
-            logger.info("Retrying the portal approach at %s (%d/%d)",
-                        portal, attempt + 1, PORTAL_APPROACH_ATTEMPTS)
-        if _travel_to(client, (int(x), int(y), int(z)), radius=int(radius), timeout=90.0):
-            return True
-    return False
-
-
-#: Walks toward a portal, each up to 90 s, before giving the candidate up.
-PORTAL_APPROACH_ATTEMPTS = 3
-PORTAL_RETRY_SETTLE = 3.0
-PORTAL_RETRY_MIN_HEALTH = 10.0
+    # Progress-aware fortress travel, with a bounded shelf/pillar escape.
+    from .nether_safety import approach_with_retries
+    return approach_with_retries(
+        client, portal,
+        lambda: _travel_to(client, (int(x), int(y), int(z)), radius=int(radius), timeout=90.0),
+        lambda: _unwrap(client.transport.dispatch("get_state", {})),
+    )
 
 
 def enter_portal(
