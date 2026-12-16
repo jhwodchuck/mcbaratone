@@ -575,7 +575,7 @@ class AdaptiveScheduler:
             return primary
         if preparing and not plan.allowed:
             if plan.step == "rearm" and role is FleetRole.BALANCED:
-                return local_upkeep.production_due(self.state, signals, current_time, self._cooldown_ready, trace)
+                return local_upkeep.rearm_work(self.state, signals, current_time, self._cooldown_ready, trace)
             return None
         if preparing and plan.step in ("make_room", "blaze_supply"):
             return local_upkeep.departure_work(self.client, self.state, signals, current_time,

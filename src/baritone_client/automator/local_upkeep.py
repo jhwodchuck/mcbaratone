@@ -105,6 +105,17 @@ def production_due(state, signals, now, ready, trace):
     return max(offers, key=priority, default=None)
 
 
+def rearm_work(state, signals, now, ready, trace):
+    """Always return control to objective recovery after one producer visit."""
+    runtime = scheduler_runtime(state)
+    if runtime.pop("producer_before_rearm", False):
+        return None
+    job = production_due(state, signals, now, ready, trace)
+    if job is not None:
+        runtime["producer_before_rearm"] = True
+    return job
+
+
 def departure_work(client, state, signals, now, ready, trace, plan):
     """Spend one turn on urgent kit work or an overdue producer at home."""
     offers = trace.offers if trace is not None else []

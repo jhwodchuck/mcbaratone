@@ -66,7 +66,9 @@ def test_predeparture_tends_loaded_bank_once_and_respects_retry(home, monkeypatc
     plan.remember_action(scheduler._runtime(), turn(False), adaptive.OpportunityResult(job, False, "busy"), 1)
     assert scheduler._runtime()["optional_before_phase"] == phase.name
     assert pick(turn(True)) is None
-    assert pick(plan.TurnPlan(step="rearm", allowed=frozenset())).kind is Kind.FURNACE_BANK
+    rearm = plan.TurnPlan(step="rearm", allowed=frozenset())
+    assert pick(rearm).kind is Kind.FURNACE_BANK
+    assert pick(rearm) is None  # the graph must rearm even if another job is due
     state.custom_data["furnace_bank"]["next_check"] = 9999999999
     assert pick(turn(False)).kind is Kind.ANIMAL_PEN
 
