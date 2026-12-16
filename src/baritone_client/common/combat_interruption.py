@@ -7,7 +7,7 @@ from ..observability import emit_diagnostic
 from ..core.exceptions import BridgeResponseTimeout
 from ..world_identity import WorldIdentity
 from .combat_action import exclusive_combat_action
-from .defense import assess_threats
+from .defense import assess_threats, is_projectile_threat
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -27,6 +27,12 @@ def _generation(state):
     return goal_id if type(goal_id) is int and goal_id >= 0 else None
 
 
+def _unwrap(reply):
+    if isinstance(reply, dict) and isinstance(reply.get("data"), dict):
+        return {**reply, **reply["data"]}
+    return reply
+
+
 class RouteInterruption:
     """Retain the intended dispatch and spend at most one resume per route."""
 
@@ -44,6 +50,8 @@ class RouteInterruption:
         """Reject any later arrival frame outside the scope used to replan."""
         if not self.resumed:
             return True
+        if not isinstance(state, dict):
+            return False
         try:
             tick = state.get("world_time")
             return (self.client.transport is self.transport and _scope(state) == self.resume_scope
@@ -63,7 +71,7 @@ class RouteInterruption:
         except (RuntimeError, TypeError, ValueError):
             pass
 
-    def recover(self, before, *, permitted, within_deadline, verify, route_safe):
+    def recover(self, before, *, permitted, within_deadline, verify, route_safe, confirm_stop=False):
         interruption_id = uuid.uuid4().hex
 
         def record(outcome, reason):
@@ -75,12 +83,25 @@ class RouteInterruption:
         try:
             if not permitted:
                 reason = "custom_defense_abort"
+                if confirm_stop:
+                    with exclusive_combat_action(self.client, blocking=False) as acquired:
+                        scope, generation = _scope(before), _generation(before)
+                        if (acquired and self.client.transport is self.transport and scope is not None
+                                and generation is not None and generation > 0):
+                            current = _unwrap(self.transport.dispatch("get_state", {}))
+                            if (isinstance(current, dict) and _scope(current) == scope
+                                    and _generation(current) == generation):
+                                self.transport.dispatch("cancel", {})
                 return False
             if self.route == "goto_xz":
                 reason = "goal_acknowledgement_unavailable"
                 return False
             if self.resumed:
                 reason = "retry_budget_spent"
+                if confirm_stop:
+                    with exclusive_combat_action(self.client, blocking=False) as acquired:
+                        if acquired and self.accepts(_unwrap(self.transport.dispatch("get_state", {}))):
+                            self.transport.dispatch("cancel", {})
                 return False
             if not within_deadline():
                 reason = "route_deadline"
@@ -92,8 +113,9 @@ class RouteInterruption:
                 scope = _scope(before)
                 if scope is None or self.client.transport is not self.transport:
                     return False
-                snapshot = self.transport.dispatch("get_combat_snapshot", {"radius": 16})
+                snapshot = _unwrap(self.transport.dispatch("get_combat_snapshot", {"radius": 16}))
                 if (not isinstance(snapshot, dict) or snapshot.get("error")
+                        or snapshot.get("success") is False
                         or type(snapshot.get("snapshot_version")) is not int or snapshot["snapshot_version"] != 1
                         or type(snapshot.get("radius")) is not int or snapshot["radius"] != 16
                         or type(snapshot.get("tick")) is not int or snapshot["tick"] < 0
@@ -102,6 +124,8 @@ class RouteInterruption:
                         or not isinstance(snapshot.get("entities"), list)
                         or type(snapshot.get("count")) is not int or snapshot["count"] != len(snapshot["entities"])
                         or any(not isinstance(entity, dict) or not isinstance(entity.get("type"), str)
+                               or not entity["type"] or type(entity.get("distance")) not in (int, float)
+                               or not 0 <= entity["distance"] < math.inf
                                for entity in snapshot["entities"])):
                     return False
                 after = verify(snapshot.get("player"))
@@ -122,7 +146,8 @@ class RouteInterruption:
                              tuple(after["block_position"][axis] for axis in "xyz")) > 12:
                     reason = "anchor_displaced"
                     return False
-                if assess_threats(snapshot["entities"], after):
+                if (any(is_projectile_threat(entity["type"]) for entity in snapshot["entities"])
+                        or assess_threats(snapshot["entities"], after)):
                     reason = "hostile_present"
                     return False
                 if not route_safe(after):
@@ -135,9 +160,18 @@ class RouteInterruption:
                 if generation is None:
                     reason = "goal_generation_unknown"
                     return False
+                if confirm_stop:
+                    cancelled = _unwrap(self.transport.dispatch("cancel", {}))
+                    if (not isinstance(cancelled, dict) or cancelled.get("cancelled") is not True
+                            or cancelled.get("success") is False):
+                        reason = "cancellation_unconfirmed"
+                        return False
+                    if not within_deadline():
+                        reason = "route_deadline"
+                        return False
                 reason = "replan_failed"
                 try:
-                    result = self.transport.dispatch("goto", self.goal)
+                    result = _unwrap(self.transport.dispatch("goto", self.goal))
                 except BridgeResponseTimeout as exc:
                     if exc.request_sent:
                         self._cancel_uncertain(scope, generation)

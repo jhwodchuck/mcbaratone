@@ -104,10 +104,10 @@ def test_emitted_decision_distinguishes_prep_from_trip(worn, monkeypatch):
     assert prep is not None
     trace.offers.append(prep)
     events = []
-    monkeypatch.setattr(observability, "emit_event", lambda name, **fields: events.append(fields))
+    monkeypatch.setattr(observability, "emit_event", lambda name, **fields: events.append((name, fields)))
     monkeypatch.setattr(worn, "dispatch", lambda *args: pytest.fail("extra read during logging"))
     trace.emit(local=prep)
-    event, = events
+    event, = [fields for name, fields in events if name == "scheduler_decision"]
     assert event["selected"] == "mining_prep"
     assert event["mining_stock"] == 40
     assert event["gates"]["mining_prep"]["reason"] == "offered"

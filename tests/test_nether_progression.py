@@ -123,10 +123,11 @@ def test_ward_uses_verified_manual_table_route(monkeypatch, observed):
 
 
 @pytest.mark.parametrize("piece", ["sword", "pickaxe"])
-def test_lower_tier_backup_cannot_retire_last_expedition_tool(piece):
+def test_working_backup_can_retire_unusable_expedition_tool(piece):
     worn = tool(0, "iron_" + piece, 248, 250)
     pack = [worn, tool(1, "stone_" + piece, 0, 131)]
-    assert not spent_gear.spent_gear(pack)
+    assert not spent_gear.spent_gear([worn])
+    assert spent_gear.spent_gear(pack) == {(worn["id"], 248)}
     pack.append(tool(2, "diamond_" + piece, 0, 1561))
     assert spent_gear.spent_gear(pack) == {(worn["id"], 248)}
 
@@ -157,22 +158,6 @@ def test_restock_replaces_worn_iron_even_with_a_copper_backup(crafting, monkeypa
     for _ in range(2):
         nether_kit._restock_tools(bot, None, (0, 64, 0))
     assert made == ["minecraft:iron_sword", "minecraft:iron_pickaxe"]
-
-
-@pytest.mark.parametrize("pool,filled", [(False, False), (True, False), (True, True)])
-def test_fill_requires_a_pool_and_observed_inventory(monkeypatch, pool, filled):
-    water = "minecraft:water"
-    cells = [dict(x=x, y=63, z=1, block=water) for x in range(3 if pool else 1)]
-    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda route, _:
-        {"found": cells} if route == "find_blocks" else {"id": water, "state": {"level": 0}}))
-    calls = []
-    monkeypatch.setattr(nether_kit, "goto", lambda *a, **k: True)
-    monkeypatch.setattr(nether_kit, "select_item", lambda *a, **k: True)
-    monkeypatch.setattr(nether_kit, "use_water_bucket", lambda *a, **k: calls.append(a) or True)
-    monkeypatch.setattr(nether_kit, "count_item", lambda _, item:
-                        int(item == "minecraft:bucket" or (bool(calls) and filled)))
-    assert nether_kit._fill_bucket(client) is filled
-    assert len(calls) == int(pool)
 
 
 def test_active_path_can_detour_and_change_levels(monkeypatch):

@@ -102,6 +102,8 @@ class _Terrain:
         self.target["can_see_player"] = self.fault == "still_visible"
         if self.fault != "same_tick":
             self.tick += 1
+        if self.fault == "ambiguous_goal":
+            raise TimeoutError("goal response lost after dispatch")
         return {"applied": True}
 
 
@@ -118,7 +120,7 @@ def _run(terrain, monkeypatch):
 
 def test_moves_one_supported_block_and_verifies_new_cover(monkeypatch):
     terrain = _Terrain(None)
-    assert _run(terrain, monkeypatch)
+    assert _run(terrain, monkeypatch) is True
     assert terrain.moves == [(1, 64, 0)]
     assert terrain.cancels == 1
     assert terrain.settings == terrain.original_settings
@@ -130,15 +132,17 @@ def test_moves_one_supported_block_and_verifies_new_cover(monkeypatch):
 ])
 def test_unsafe_or_unknown_route_does_not_move(fault, monkeypatch):
     terrain = _Terrain(fault)
-    assert not _run(terrain, monkeypatch)
+    assert _run(terrain, monkeypatch) is False
     assert not terrain.moves
     assert terrain.settings == terrain.original_settings
 
 
-@pytest.mark.parametrize("fault", ["same_position", "same_tick", "still_visible", "secondary", "damage", "fire", "water"])
+@pytest.mark.parametrize("fault", [
+    "same_position", "same_tick", "still_visible", "secondary", "damage", "fire", "water", "ambiguous_goal",
+])
 def test_motion_ack_does_not_prove_safe_cover(fault, monkeypatch):
     terrain = _Terrain(fault)
-    assert not _run(terrain, monkeypatch)
+    assert _run(terrain, monkeypatch) is None
     assert terrain.moves == [(1, 64, 0)]
     assert terrain.cancels == 1
     assert terrain.settings == terrain.original_settings
@@ -153,6 +157,6 @@ def test_death_propagates_after_motion_and_settings_restore(monkeypatch):
 
 def test_unconfirmed_stop_keeps_conservative_settings(monkeypatch):
     terrain = _Terrain("unverified_stop")
-    assert not _run(terrain, monkeypatch)
+    assert _run(terrain, monkeypatch) is None
     assert terrain.cancels == 1
     assert terrain.settings == tactical_positioning._SETTINGS

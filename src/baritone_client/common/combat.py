@@ -42,6 +42,7 @@ from .airborne_threat_confirmation import check_villager_descent, handle_transie
 
 from ..core.exceptions import TransportError
 
+from .defense_evidence import snapshot_skipped_count as _snapshot_skipped_count
 from .defense import (
     AttackStyle,
     DefenseDecision,
@@ -1165,20 +1166,6 @@ def _get_combat_snapshot(client, radius: int = 16) -> Optional[Dict]:
     if not isinstance(snapshot.get("entities"), list):
         return None
     return note_gold(client, snapshot)
-
-
-def _snapshot_skipped_count(snapshot: Optional[Dict]) -> int:
-    """Return incomplete atomic-serialization count; legacy snapshots are complete."""
-    if not isinstance(snapshot, dict) or "skipped_count" not in snapshot:
-        return 0
-    raw_count = snapshot.get("skipped_count")
-    try:
-        skipped = int(raw_count)
-    except (TypeError, ValueError):
-        return 1
-    if isinstance(raw_count, float) and not raw_count.is_integer():
-        return 1
-    return skipped if skipped >= 0 else 1
 
 
 def secure_recovery_area(

@@ -62,7 +62,8 @@ The tactical director builds on the shared defense decision; it does not
 replace its threat classifier or authorize offensive objectives. It records
 strategy selection, attempted actions, and their outcomes separately. A mob
 profile orders candidate interventions; each action independently checks
-fresh evidence and may decline. Unknown, boss, or otherwise unsupported
+fresh evidence and may decline. A clean pre-action refusal permits fallback;
+an uncertain action ends the tick so subsequent tactics use a new observation. Unknown, boss, or otherwise unsupported
 threats retain the established conservative evasion and recovery behavior.
 
 - **Melee and shielded approach:** retain supervised targeting, cooldowns,
@@ -96,7 +97,9 @@ replan its original goal once after a canonical defense interruption and only wh
 deadline remains open. A fresh, complete observation must establish the same
 world/player scope, healthy and fed grounded footing, bounded displacement,
 no active path or nearby assessed threats, and applicable route guards.
-Column-only chat goals and custom defense callbacks remain abort-only. A resumed
+Column-only chat goals and custom defense callbacks remain abort-only. Fortress
+travel also requires confirmed cancellation of the previous path under its
+exclusive input owner. A resumed
 dispatch requires an acknowledged new goal identity; it is not arrival or
 objective completion, and never resumes arbitrary mining, crafting, building,
 or inventory mutations. Those callers still own their task postconditions.

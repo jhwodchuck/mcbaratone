@@ -33,13 +33,16 @@ def _snapshot(*entities, tick=10, player=PLAYER, skipped=0):
 def guard(monkeypatch):
     context = SimpleNamespace(
         snapshot=_snapshot(ARROW), after=_snapshot(tick=30), hold=HOLD, calls=[],
+        faced={"yaw": 90, "pitch": 0},
     )
 
     def dispatch(command, params):
         context.calls.append((command, params))
         if command == "get_combat_snapshot":
             return context.after if context.held else context.snapshot
-        return {"yaw": 90, "pitch": 0}
+        if isinstance(context.faced, Exception):
+            raise context.faced
+        return context.faced
 
     def hold(_client, duration, *, hand):
         context.calls.append(("use_item", (duration, hand)))
@@ -62,7 +65,7 @@ def guard(monkeypatch):
 
 
 def test_guard_faces_intercepting_projectile_and_verifies_use(guard):
-    assert guard.run()
+    assert guard.run() is True
     assert guard.calls == [
         ("get_combat_snapshot", {"radius": 24}),
         ("look_at", {"x": 12, "y": 64.9, "z": 0}),
@@ -79,7 +82,7 @@ def test_guard_rejects_projectile_that_misses_player(guard):
 
 def test_guard_rejects_partial_observation(guard):
     guard.snapshot = _snapshot(ARROW, skipped=1)
-    assert not guard.run()
+    assert guard.run() is False
     assert [command for command, _ in guard.calls] == ["get_combat_snapshot"]
 
 
@@ -95,10 +98,17 @@ def test_guard_handles_one_close_melee_target_but_yields_to_explosive_threat(gua
 
 def test_guard_falls_back_when_hit_or_wrong_hand(guard):
     guard.after = _snapshot(tick=20, player=dict(PLAYER, health=19))
-    assert not guard.run()
+    assert guard.run() is None
     guard.after = _snapshot(tick=20)
     guard.hold = dict(HOLD, active_hand="MAIN_HAND")
-    assert not guard.run()
+    assert guard.run() is None
+
+
+@pytest.mark.parametrize("faced", [{"error": "declined"}, OSError("response lost")])
+def test_guard_aim_dispatch_with_unverified_result_consumes_the_tick(guard, faced):
+    guard.faced = faced
+    assert guard.run() is None
+    assert [command for command, _ in guard.calls] == ["get_combat_snapshot", "look_at"]
 
 
 def test_guard_rejects_changed_player_scope_and_same_post_action_tick(guard):

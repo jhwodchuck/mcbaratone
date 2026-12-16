@@ -84,3 +84,38 @@ def local_goals(miner, view, here):
     goals = {cell for ore in ores for cell in approach_cells(ore)
              if miner.metal != "gold" or cell[1] >= miner.min_y}
     return ores, goals, protected_floors
+
+
+class IronRouteHistory:
+    """Keep the current excavation's attempted legs until the miner makes progress."""
+
+    stop = "repeated tunnel route without progress"
+
+    def __init__(self):
+        self.progress = None
+        self.legs = {}
+        self.repeats = 0
+
+    def check(self, miner, here, end, targets, collected):
+        from ..observability import emit_diagnostic
+
+        progress = (miner.stats.dug, collected)
+        if self.progress != progress:
+            self.legs.clear()
+            self.repeats = 0
+            self.progress = progress
+        leg = (here, end)
+        known = self.legs.setdefault(leg, set())
+        repeated = bool(known)
+        same = bool(known.intersection(targets))
+        known.update(targets)
+        if not repeated:
+            return "continue"
+        self.repeats += 1
+        outcome = "stop" if self.repeats >= 3 else "reroute" if same else "alternate"
+        emit_diagnostic("tunnel_route_repeat", position=here, target=end, ores=sorted(targets)[:8],
+                        dug=miner.stats.dug, raw=collected, repeats=self.repeats, outcome=outcome)
+        if outcome == "reroute":
+            miner.skip.update(targets)
+            miner._unplanned.difference_update(targets)
+        return outcome

@@ -1209,7 +1209,9 @@ def test_world_unlock_acquires_missing_pearls_before_crafting_eyes(
 
     def ensure(_client, requirements, timeout):
         calls.append(("ensure", requirements, timeout))
-        inventory["minecraft:ender_eye"] = 12
+        if "minecraft:ender_eye" in requirements:
+            inventory["minecraft:ender_eye"] = 12
+            inventory["minecraft:ender_pearl"] -= 12
         return SimpleNamespace(success=True)
 
     monkeypatch.setattr(end_game, "hunt_endermen", hunt)
@@ -1219,7 +1221,7 @@ def test_world_unlock_acquires_missing_pearls_before_crafting_eyes(
         SimpleNamespace(), state, resources
     )
     assert calls == [
-        ("hunt", 12, 1200),
+        ("hunt", 14, 1200),
         ("ensure", {"minecraft:blaze_powder": 12}, 120),
         ("ensure", {"minecraft:ender_eye": 12}, 120),
     ]
@@ -1363,7 +1365,10 @@ def test_naked_bot_rearms_before_hunting_instead_of_stalling(monkeypatch, tmp_pa
     state = StateManager(tmp_path)
     handler = end_game.WorldUnlockHandler()
 
-    monkeypatch.setattr(end_game, "count_item", lambda *_a, **_k: 0)
+    monkeypatch.setattr(
+        end_game, "count_item",
+        lambda _client, item: 6 if item == "minecraft:blaze_rod" else 0,
+    )
     monkeypatch.setattr(
         end_game, "withdraw_required_from_catalog", lambda *_a, **_k: None
     )

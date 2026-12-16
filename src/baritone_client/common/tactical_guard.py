@@ -137,8 +137,8 @@ def _matching_primary(primary, assessments):
                  and (not uuid or a.entity.get("uuid") == uuid)), None)
 
 
-def try_shield_guard(client, decision, assessments, state, snapshot) -> bool:
-    """Return true for an acknowledged guard with fresh, safe post-observation."""
+def try_shield_guard(client, decision, assessments, state, snapshot) -> bool | None:
+    """Report verified intervention, clean refusal, or unverified attempted action."""
     from .combat import ensure_alive
     from .combat_melee import _verified_shield_hold
 
@@ -152,6 +152,7 @@ def try_shield_guard(client, decision, assessments, state, snapshot) -> bool:
         or time.monotonic() < getattr(transport, _GUARD_READY_AT, 0.0)
     ):
         return False
+    attempted = False
     try:
         with exclusive_combat_action(client, blocking=False) as acquired:
             if not acquired or time.monotonic() < getattr(transport, _GUARD_READY_AT, 0.0):
@@ -172,17 +173,17 @@ def try_shield_guard(client, decision, assessments, state, snapshot) -> bool:
             point = _point(target.entity.get("position")) if target else None
             if point is None:
                 return False
+            setattr(transport, _GUARD_READY_AT, time.monotonic() + 2.5)
+            attempted = True
             faced = transport.dispatch("look_at", {
                 "x": point[0], "y": point[1] + (0.9 if target.entity_type in _MELEE else 0),
                 "z": point[2],
             })
             if not isinstance(faced, dict) or faced.get("error"):
-                return False
+                return None
             angles = faced.get("data", faced)
             if not isinstance(angles, dict) or not all(_number(angles.get(axis)) for axis in ("yaw", "pitch")):
-                return False
-            # Even an ambiguous dispatch consumes the brief opportunity.
-            setattr(transport, _GUARD_READY_AT, time.monotonic() + 2.5)
+                return None
             result = dispatch_held_item_use(client, GUARD_MS, hand="OFF_HAND")
             after = transport.dispatch("get_combat_snapshot", {"radius": 24})
             complete = complete_tactical_snapshot(after) and after["tick"] > fresh["tick"]
@@ -199,10 +200,10 @@ def try_shield_guard(client, decision, assessments, state, snapshot) -> bool:
             record_combat_action(client, "tactical_shield_guard",
                                  outcome="verified_intervention" if verified else "unverified",
                                  target=target.entity)
-            return verified
+            return True if verified else None
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:
         record_combat_action(client, "tactical_shield_guard", outcome="error",
                              target=primary.entity, error=str(exc))
-        return False
+        return None if attempted else False

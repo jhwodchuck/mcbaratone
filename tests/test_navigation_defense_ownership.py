@@ -109,3 +109,76 @@ def test_arrival_waits_for_fresh_frame_and_defense_callback(monkeypatch, route):
 
     first_defense = calls.index("defense")
     assert calls[first_defense:first_defense + 4] == ["defense", "state", "defense", "callback"]
+
+
+@pytest.mark.parametrize("second_defense, custom", [(False, None), (True, None), (False, "same"), (False, "replaced")])
+def test_fortress_owns_cancellation_recheck_and_single_retry(monkeypatch, second_defense, custom):
+    calls = []
+    player = dict(dimension="the_nether", block_position=dict(x=0, y=64, z=0),
+                  health=20, food_level=20, is_on_ground=True, is_dead=False,
+                  is_pathing=False, path_calculating=False, on_fire=False, eyes_in_water=False,
+                  world_seed=18, world_time=100, entity_uuid="fixture-player", navigation={"goal_id": 1})
+
+    def dispatch(command, payload):
+        calls.append(command)
+        # Probe from a separate thread and facade sharing the physical transport.
+        assert worker.submit(navigation.run_navigation_defense, other, lambda: True).result(timeout=2) is None
+        if command == "get_state":
+            if custom == "replaced" and calls.count("get_state") == 2:
+                return dict(player, navigation={"goal_id": 2})
+            return player if calls.count("goto") == 1 else dict(
+                player, block_position=target, world_time=102, navigation={"goal_id": 2},
+            )
+        if command == "get_combat_snapshot":
+            return dict(player=dict(player, world_time=101), entities=[], count=0, skipped_count=0,
+                        radius=16, snapshot_version=1, tick=123)
+        if command == "goto":
+            assert payload == dict(target, radius=8)
+            return {**payload, "accepted": True, "applied": True,
+                    "goal_id": calls.count("goto"), "applied_tick": 123}
+        assert command == "cancel"
+        return {"cancelled": True}
+
+    target = dict(x=190, y=64, z=0)
+    transport = SimpleNamespace(dispatch=dispatch)
+    client = SimpleNamespace(transport=transport)
+    other = SimpleNamespace(transport=transport)
+    monkeypatch.setattr(combat, "survival_tick", lambda *_: False)
+    defenses = iter((True, second_defense))
+    monkeypatch.setattr(combat, "defend_or_flee", lambda *_args, **_kwargs: next(defenses))
+
+    def travel():
+        return nether_travel.execute_nether_travel(
+            client, (190, 64, 0), radius=8, timeout=10, on_defense=(lambda: True) if custom else None,
+            defense_check_interval=0.1, require_nether=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        if second_defense or custom:
+            with pytest.raises(nether_travel.FortressDefenseInterrupted, match="retry unavailable"):
+                travel()
+        else:
+            assert travel()
+        assert worker.submit(navigation.run_navigation_defense, other, lambda: True).result(timeout=2)
+    if custom:
+        tail = ["cancel"] if custom == "same" else []
+        assert calls == ["goto", "get_state", "get_state", *tail]
+    else:
+        tail = ["get_state", "cancel"] if second_defense else ["cancel"]
+        assert calls == ["goto", "get_state", "get_combat_snapshot", "cancel", "goto", "get_state", *tail]
+
+
+def test_fortress_cannot_replace_or_cancel_an_ambient_goal():
+    calls = []
+    transport = SimpleNamespace(dispatch=lambda route, _: calls.append(route))
+    client = SimpleNamespace(transport=transport)
+    other = SimpleNamespace(transport=transport)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        def ambient():
+            return worker.submit(
+                nether_travel.execute_nether_travel, client, (12, 64, 0), radius=4,
+                timeout=1, on_defense=None, defense_check_interval=0.1, require_nether=True,
+            ).result(timeout=2)
+
+        assert navigation.run_navigation_defense(other, ambient) is False
+    assert not calls

@@ -2,7 +2,7 @@
 
 Spent tools ride along forever. ``equip_best_pickaxe`` takes the most durable
 pickaxe and the tunnel miner refuses one at or under
-``PICKAXE_RETURN_RESERVE``. Combat refuses a sword at or under
+``PICKAXE_RETURN_RESERVE``. Combat prefers a weapon above
 ``WORN_OUT_USES``, and a bow is no weapon without arrows. So the worn stack is
 never used up and never put away: the bank lists name no tools, and a by-id
 deposit could not tell the spent twin from the good one anyway.
@@ -28,6 +28,7 @@ import math
 from typing import Any, Iterable, List, Set, Tuple
 
 from ..common.storage_machines import general_rows
+from .goal_reservations import protected_gear_slots
 
 ARROWS = frozenset({"minecraft:arrow", "minecraft:spectral_arrow", "minecraft:tipped_arrow"})
 #: Armour retired by wear. Leather boots stop freezing and gold is the piglin
@@ -53,8 +54,8 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
     """
     from ..common.combat_loadout import remaining_durability
     from ..common.inventory import MIN_COMBAT_ARMOR_DURABILITY, _armor_identity
-    from ..common.tunnel_miner import IRON_TIER_PICKAXES, MINING_PICKAXES, PICKAXE_RETURN_RESERVE
-    from .weapon_upkeep import STRONG_SWORDS, WORN_OUT_USES
+    from ..common.tunnel_miner import MINING_PICKAXES, PICKAXE_RETURN_RESERVE
+    from .weapon_upkeep import WORN_OUT_USES
 
     carried = [e for e in entries if isinstance(e, dict) and int(e.get("count", 0) or 0) > 0]
     tools = [(e, remaining_durability(e)) for e in carried if type(e.get("damage")) is int]
@@ -78,11 +79,6 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
         for kind, floor, gone in rules
         if kind(item_id) and gone and uses <= floor
     }
-    # Lower-tier backups do not replace the expedition kit. Keep even a
-    # worn last piece until a serviceable replacement is observed.
-    for family, floor in ((STRONG_SWORDS, WORN_OUT_USES), (IRON_TIER_PICKAXES, PICKAXE_RETURN_RESERVE)):
-        if not replaced(family.__contains__, floor):
-            spent = {key for key in spent if key[0] not in family}
     covered: dict = {}  # armour slot -> best tier worn above the floor
     for item in worn or ():
         identity = _armor_identity(str(item.get("id", ""))) if isinstance(item, dict) else None
@@ -157,6 +153,14 @@ def _retired_pick(source, player):
             and (_STONE_PICK, source["damage"]) in spent_gear(player))
 
 
+def _bank_protection(state, player, worn):
+    """Re-evaluate the working substitute and customized gear on each screen."""
+    return protected_gear_slots(state, player, worn) | {
+        stack["slot"] for stack in player if stack.get("plain_for_repair") is False
+        and str(stack.get("id")).endswith(("_pickaxe", "_sword"))
+    }
+
+
 def _still_retired(source, player):
     return (source["id"], source["damage"]) in spent_gear(player)
 
@@ -167,7 +171,7 @@ def _still_surplus(source, player):
     return (source["id"], source["damage"]) in _surplus_armor(player)
 
 
-def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
+def _carried_spent(client: Any, state: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     """``(worn, spent)`` from one fresh inventory read; nothing is spent when unread."""
     from ..inventory_evidence import _carried_slots, unwrap_inventory, valid_inventory
 
@@ -180,7 +184,11 @@ def _carried_spent(client: Any) -> Tuple[list, Set[Tuple[str, int]]]:
     worn = data.get("armor") if isinstance(data.get("armor"), list) else []
     spare = _spare_picks(_carried_slots(raw) or []) if data.get("snapshot_valid") is True else set()
     picks = {(_STONE_PICK, e["damage"]) for e in carried if e["slot"] in spare}
-    return worn, spent_gear(carried, worn) | _surplus_armor(carried) | picks
+    candidates = spent_gear(carried, worn) | _surplus_armor(carried) | picks
+    protected = _bank_protection(state, carried, worn)
+    available = {(e["id"], e["damage"]) for e in carried if e["slot"] not in protected
+                 and isinstance(e.get("id"), str) and type(e.get("damage")) is int}
+    return worn, candidates & available
 
 
 def _home_rows(catalog, anchor):
@@ -298,7 +306,7 @@ def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
 
     if anchor is None:
         return 0
-    items = {item for item, _ in _carried_spent(client)[1]}
+    items = {item for item, _ in _carried_spent(client, state)[1]}
     if not items:
         return 0  # the common case: no catalog read, no chest opened
     try:
@@ -318,7 +326,7 @@ def bank_spent_gear_at_home(client: Any, state: Any, anchor) -> int:
             moved += bank_spent_gear(client, chest, state=state)
         except CommandError as exc:
             print(f"IRON PREPARATION: spent-gear interaction rejected at {chest} ({exc})")
-        if not _carried_spent(client)[1]:
+        if not _carried_spent(client, state)[1]:
             break
     return moved
 
@@ -335,7 +343,7 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
     from ..common.storage_diagnostics import report_transfer
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
-    worn, spent = _carried_spent(client)
+    worn, spent = _carried_spent(client, state)
     if not spent:
         return 0  # nothing spent, or no evidence: never open a chest for it
     position = tuple(int(axis) for axis in chest)
@@ -382,11 +390,12 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         spare = _spare_picks(player)
         picks = {(_STONE_PICK, s["damage"]) for s in player if s["slot"] in spare}
         wanted = (retired | _surplus_armor(player) | picks) & spent
+        protected = _bank_protection(state, player, worn)
         expected = Counter()
         # Bank retired equipment first, then the most worn usable spares.
         for stack in sorted(player, key=lambda s: (1, -s["damage"]) if s["slot"] in spare else (0, 0)):
             count = stack.get("count")
-            if (count != 1 or type(stack.get("damage")) is not int
+            if (stack["slot"] in protected or count != 1 or type(stack.get("damage")) is not int
                     or (stack["id"], stack["damage"]) not in wanted):
                 continue
             if stack["id"] == _STONE_PICK and stack.get("plain_for_repair", True) is not True:
@@ -401,9 +410,14 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
                     guard = _still_retired
                 else:
                     guard = None
+
+            def still_bankable(source, current):
+                return (source["slot"] not in _bank_protection(state, current, worn)
+                        and (guard is None or guard(source, current)))
+
             if verified_quick_move(client, slot=stack["slot"], item_id=stack["id"], before_count=count,
                                    sync_id=sync_id, expected_damage=stack["damage"],
-                                   source_guard=guard) != count:
+                                   source_guard=still_bankable) != count:
                 break
             moved += 1
             expected[stack["id"], stack["damage"]] += 1

@@ -55,6 +55,45 @@ def test_invalid_snapshot_does_not_authorize_ward_or_provisioning(monkeypatch, n
     monkeypatch.setattr(ward, "_provision", lambda *_: pytest.fail("invalid read"))
     client = client_for(bot)
     assert not ward.put_on_ward(client)
-    assert not ward.gold_wanted(client, None)
+    assert ward.gold_wanted(client, None) is None
+    assert "verified" in ward.nether_ward_hold_reason(client, None, OVERWORLD)
     assert not ward.worn_golden(client)
     assert not bot.clicks
+
+
+@pytest.mark.parametrize("damage,expected", [(0, 0), (51, 55), (73, 55), (None, 55)])
+def test_low_ward_uses_a_verified_reserve_without_requiring_one(damage, expected):
+    bot = Bot(OVERWORLD, helmet=ward.WARD, helmet_damage=55)
+    if damage is not None:
+        bot.put(20, ward.WARD, damage=damage)
+    assert ward.put_on_ward(client_for(bot))
+    assert bot.worn["helmet"]["damage"] == expected
+    assert bool(bot.clicks) == (expected == 0)
+
+
+@pytest.mark.parametrize("dimension,grounded,empty,damage,swapped", [
+    (OVERWORLD, True, True, 0, True),
+    ("minecraft:the_nether", True, True, 0, False),
+    ("", True, True, 0, False),
+    (OVERWORLD, False, True, 0, False),
+    (OVERWORLD, True, False, 0, False),
+    (OVERWORLD, True, True, 150, False),
+])
+def test_preserve_gold_only_after_verified_return(monkeypatch, dimension, grounded, empty, damage, swapped):
+    bot = Bot(dimension, helmet=ward.WARD, helmet_damage=12)
+    bot.put(20, "minecraft:iron_helmet", damage=damage)
+    dispatch = bot.dispatch
+
+    def observe(route, payload):
+        if route == "get_screen":
+            return dict(type="InventoryMenu", sync_id=0, cursor_empty=empty)
+        if route == "get_state":
+            return dict(dimension=dimension, is_dead=False, is_pathing=False, is_on_ground=grounded, health=20)
+        return dispatch(route, payload)
+
+    monkeypatch.setattr(bot, "dispatch", observe)
+    ward.preserve_returned_ward(client_for(bot))
+    assert bool(bot.clicks) == swapped
+    assert bot.worn["helmet"]["id"] == ("minecraft:iron_helmet" if swapped else ward.WARD)
+    if swapped:
+        assert bot.main[20]["id"] == ward.WARD and bot.main[20]["damage"] == 12

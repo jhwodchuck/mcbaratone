@@ -1,9 +1,7 @@
 """Strict, target-aware melee weapon selection.
 
-Combat admission must use a fresh per-client inventory response.  The general
-inventory cache intentionally has a last-known fallback for benign crafting
-reads; using that fallback here could invent a weapon after death or during a
-bridge outage.
+Combat admission uses fresh per-client inventory evidence. Historical
+inventory counts cannot establish equipment after death or a bridge outage.
 """
 
 from __future__ import annotations
@@ -12,6 +10,7 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Any, Iterable
 
+from ..inventory_evidence import unwrap_inventory, valid_inventory
 from .combat_targeting import normalize_mob_type
 from .combat_action import exclusive_combat_action
 
@@ -66,15 +65,11 @@ _ARTHROPODS = {"bee", "cave_spider", "endermite", "silverfish", "spider"}
 
 
 def _inventory_entries(response: Any) -> list[dict]:
-    if not isinstance(response, dict) or response.get("error"):
-        return []
-    data = response.get("data", response)
-    if not isinstance(data, dict):
+    data = unwrap_inventory(response)
+    if not valid_inventory(data) or not isinstance(data.get("inventory"), list):
         return []
     return [
-        item
-        for item in data.get("inventory", [])
-        if isinstance(item, dict) and int(item.get("count", 0) or 0) > 0
+        item for item in data["inventory"] if item.get("id") and item.get("count", 0) > 0
     ]
 
 
@@ -138,18 +133,19 @@ def choose_combat_bow(entries: Iterable[dict], *, durable: bool = False) -> dict
     return best[1] if best else None
 
 
-def _durable_melee_weapons(entries: Iterable[dict]) -> Iterable[dict]:
-    for item in entries:
-        stats = _WEAPON_STATS.get(item.get("id"))
-        if stats is not None and stats.kind != "tool" and (_observed_uses(item) or 0) > MELEE_RESERVE_USES:
-            yield item
+def _durable_melee_weapon(item: dict) -> bool:
+    stats = _WEAPON_STATS.get(item.get("id"))
+    return bool(
+        stats is not None
+        and stats.kind != "tool"
+        and (_observed_uses(item) or 0) > MELEE_RESERVE_USES
+    )
 
 
 def observe_combat_readiness(
     client: Any, snapshot: dict | None = None, *, target_type: object = ""
 ) -> CombatReadiness:
     """Read tactical evidence without changing slots or restricting emergency defense."""
-    from ..inventory_evidence import unwrap_inventory, valid_inventory
     from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     health = food = None
@@ -176,7 +172,7 @@ def observe_combat_readiness(
     except Exception:
         data = None
 
-    if not valid_inventory(data) or data.get("error") or not isinstance(data.get("inventory"), list):
+    if not valid_inventory(data) or not isinstance(data.get("inventory"), list):
         return CombatReadiness(health=health, food_level=food)
     carried = [item for item in data["inventory"] if item.get("count", 0) > 0]
     offhand = data.get("offhand")
@@ -190,21 +186,13 @@ def observe_combat_readiness(
         item.get("id") == SHIELD and (_observed_uses(item) or 0) > 3 for item in carried
     )
     shield_status = _expedition_shield_status(data)
-    melee = []
-    for item in carried:
-        if item.get("id") not in _WEAPON_STATS:
-            continue
-        try:
-            if weapon_score(item, target_type) != float("-inf"):
-                melee.append(item)
-        except (TypeError, ValueError):
-            continue
+    melee = choose_best_weapon(carried, target_type)
     return CombatReadiness(
         health=health,
         food_level=food,
         inventory_known=True,
-        melee_weapon=choose_best_weapon(melee, target_type),
-        durable_melee_weapon=choose_best_weapon(_durable_melee_weapons(melee), target_type),
+        melee_weapon=melee,
+        durable_melee_weapon=melee if melee is not None and _durable_melee_weapon(melee) else None,
         shield_available=shield_available,
         shield_equipped=shield_equipped,
         durable_shield_available=(
@@ -223,7 +211,6 @@ def observe_combat_readiness(
 
 def expedition_shield_status(client: Any) -> tuple[bool, int | None, int] | None:
     """Observe a ready offhand, the best ready spare's slot, and total shields."""
-    from ..inventory_evidence import unwrap_inventory, valid_inventory
     from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     try:
@@ -233,7 +220,7 @@ def expedition_shield_status(client: Any) -> tuple[bool, int | None, int] | None
     except Exception:
         return None
     inventory = unwrap_inventory(response)
-    if not valid_inventory(inventory) or inventory.get("error"):
+    if not valid_inventory(inventory):
         return None
     return _expedition_shield_status(inventory)
 
@@ -333,20 +320,26 @@ def weapon_score(item: dict, target_type: object = "") -> float:
 def choose_best_weapon(
     entries: Iterable[dict], target_type: object = ""
 ) -> dict | None:
-    """Return the best usable carried melee weapon."""
-    candidates = [
-        item for item in entries if weapon_score(item, target_type) != float("-inf")
-    ]
-    if not candidates:
-        return None
-    return max(
+    """Prefer an observed durable sword or axe, with a usable emergency fallback."""
+    candidates = []
+    for item in entries:
+        try:
+            score = weapon_score(item, target_type)
+            if score != float("-inf"):
+                candidates.append((item, score))
+        except (TypeError, ValueError):
+            continue
+    best = max(
         candidates,
-        key=lambda item: (
-            weapon_score(item, target_type),
-            remaining_durability(item) or 10**9,
-            str(item.get("id", "")),
+        key=lambda candidate: (
+            _durable_melee_weapon(candidate[0]),
+            candidate[1],
+            remaining_durability(candidate[0]) or 10**9,
+            candidate[0]["id"],
         ),
+        default=None,
     )
+    return best[0] if best else None
 
 
 def _same_weapon(candidate: dict, selected: dict) -> bool:
@@ -383,7 +376,7 @@ def select_exact_item(client: Any, selected: dict) -> bool:
     )
     if not _same_weapon(observed, selected):
         return False
-    before_data = before.get("data", before) if isinstance(before, dict) else {}
+    before_data = unwrap_inventory(before) or {}
     target_slot = slot
     expected = selected
     if slot > 8:
@@ -400,7 +393,7 @@ def select_exact_item(client: Any, selected: dict) -> bool:
     equipped = next(
         (item for item in entries if int(item.get("slot", -1)) == target_slot), {}
     )
-    data = response.get("data", response) if isinstance(response, dict) else {}
+    data = unwrap_inventory(response) or {}
     selected_slot = data.get("selected_slot")
     slot_verified = selected_slot == target_slot
     return slot_verified and _same_weapon(equipped, expected)
@@ -415,10 +408,6 @@ def equip_best_weapon(client: Any, target_type: object = "") -> bool:
             response = client.transport.dispatch("get_inventory", {})
             entries = _inventory_entries(response)
             selected = choose_best_weapon(entries, target_type)
-            if selected is not None:
-                uses = _observed_uses(selected)
-                if uses is None or uses <= MELEE_RESERVE_USES:
-                    selected = choose_best_weapon(_durable_melee_weapons(entries), target_type) or selected
             if selected is None:
                 return False
             return select_exact_item(client, selected)

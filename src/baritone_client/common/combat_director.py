@@ -4,7 +4,7 @@ from enum import Enum
 import math
 
 from .combat_telemetry import record_combat_action
-from .defense import DefenseMode
+from .defense import AttackStyle, DefenseMode
 
 
 class TacticalStrategy(str, Enum):
@@ -50,7 +50,7 @@ def try_evade_alternatives(client, decision, assessments, state, snapshot):
     """Try mob-specific alternatives within their own gates before escaping."""
     from .mob_tactics import preferred_evade_alternatives
     from .ranged_defense import try_ranged_defense
-    from .tactical_guard import complete_tactical_snapshot, try_shield_guard
+    from .tactical_guard import _player_scope, complete_tactical_snapshot, try_shield_guard
     from .tactical_positioning import cover
 
     if decision.mode is not DefenseMode.EVADE or decision.primary is None:
@@ -61,9 +61,14 @@ def try_evade_alternatives(client, decision, assessments, state, snapshot):
         return False
     # Ranged defense retains its own qualification and arrow budget. Positioning
     # needs a complete snapshot, survival margin and a known encounter identity.
+    scope = _player_scope(state)
     can_position = (
-        complete_tactical_snapshot(snapshot)
+        scope is not None and complete_tactical_snapshot(snapshot)
+        and _player_scope(snapshot["player"]) == scope
         and type(health) in (int, float) and math.isfinite(health) and health >= 12
+        and snapshot["player"].get("is_on_ground") is True
+        and snapshot["player"].get("on_fire") is False
+        and snapshot["player"].get("eyes_in_water") is False
     )
     spent = getattr(client, "_tactical_alternatives_spent", None)
     if not isinstance(spent, set):
@@ -80,6 +85,12 @@ def try_evade_alternatives(client, decision, assessments, state, snapshot):
         else:
             if not can_position:
                 continue
+            if strategy is TacticalStrategy.COVER and (
+                decision.primary.style is not AttackStyle.RANGED or len(assessments) != 1
+                or decision.primary.entity.get("can_see_player") is not True
+                or not decision.primary.entity.get("uuid")
+            ):
+                continue
             spent.add(key)
             attempt = cover if strategy is TacticalStrategy.COVER else try_shield_guard
             record_strategy(client, strategy, decision, "selected")
@@ -88,7 +99,7 @@ def try_evade_alternatives(client, decision, assessments, state, snapshot):
         if handled:
             record_strategy(client, strategy, decision, "handled")
             return True
-        if handled is None or strategy is not TacticalStrategy.RANGED:
+        if handled is None:
             # A failed movement or use may have changed the situation. End this
             # tick before selecting another action from the original snapshot.
             spent.add(key)

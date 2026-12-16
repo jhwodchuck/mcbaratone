@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from . import tunnel_work
-from .tunnel_targets import gold_batch, local_goals, ranked_targets
+from .tunnel_targets import IronRouteHistory, gold_batch, local_goals, ranked_targets
 from .incidental_ores import needs_iron_tier
 from .piglin_ward import GOLD_ORES
 from .tunnel_planner import (
@@ -711,6 +711,7 @@ class TunnelMiner:
         """Dig toward the requested ore until the goal, the clock or a safety limit."""
         misses = 0
         backtracks = 0
+        history = IronRouteHistory()
         while True:
             self.check()
             collected = raw_now()
@@ -729,6 +730,7 @@ class TunnelMiner:
             )
             if self.mine_adjacent(view, here, raw_now):
                 continue
+            target = None
             ores, goals, protected_floors = local_goals(self, view, here)
             path = plan(
                 view, here, goals, self.own, self.surface_y,
@@ -751,7 +753,7 @@ class TunnelMiner:
             if not path:
                 target = self.pick_target(here)
                 if target is None:
-                    return f"no reachable {self.metal}"
+                    return history.stop if history.repeats else f"no reachable {self.metal}"
                 if self._count("minecraft:torch") <= 0 and here[1] < self.surface_y - 12:
                     return "out of torches"
                 for steps, prefer_z in ((PLAN_MOVES, False), (PLAN_MOVES, True), (3, False)):
@@ -775,7 +777,17 @@ class TunnelMiner:
                         return "no safe route"
                     continue
             misses = 0
-            self.execute(path[:PLAN_MOVES])
+            batch = path[:PLAN_MOVES]
+            if self.metal == "iron":
+                targets = {target} if target is not None else {
+                    ore for ore in ores if path[-1].to in approach_cells(ore)
+                }
+                decision = history.check(self, here, batch[-1].to, targets, collected)
+                if decision == "stop":
+                    return history.stop
+                if decision == "reroute":
+                    continue
+            self.execute(batch)
 
 
 def saved_route(trail: Sequence[Cell]) -> List[List[int]]:

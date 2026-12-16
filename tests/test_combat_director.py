@@ -27,7 +27,19 @@ def test_canonical_strategy(mode, shielded, expected):
 
 
 def _skeleton():
-    return ThreatAssessment({"id": 3}, "skeleton", 8, 0, 10, AttackStyle.RANGED, True)
+    target = {"id": 3, "uuid": "skeleton-3", "can_see_player": True}
+    return ThreatAssessment(target, "skeleton", 8, 0, 10, AttackStyle.RANGED, True)
+
+
+def _player(health=20, *, grounded=True, on_fire=False, eyes_in_water=False):
+    dimension = "minecraft:overworld"
+    return {
+        "health": health, "is_on_ground": grounded, "on_fire": on_fire,
+        "eyes_in_water": eyes_in_water, "dimension": dimension, "entity_id": 1,
+        "entity_uuid": "player-1", "world_identity": {
+            "version": 1, "scope": "singleplayer", "seed": 42, "dimension_context": dimension,
+        },
+    }
 
 
 def _snapshot(player, enemy, *, skipped=0):
@@ -41,7 +53,7 @@ def test_positioning_is_bounded_per_observed_attacker(monkeypatch):
     client = SimpleNamespace()
     enemy = _skeleton()
     decision = DefenseDecision(DefenseMode.EVADE, "test", enemy)
-    state = {"health": 20}
+    state = _player()
     snapshot = _snapshot(state, enemy)
     choices = []
     events = []
@@ -54,7 +66,7 @@ def test_positioning_is_bounded_per_observed_attacker(monkeypatch):
         return combat_director.try_evade_alternatives(client, decision, [enemy], state, snapshot)
 
     assert choose()
-    assert choose()
+    assert not choose()
     assert not choose()
     assert choices == ["ranged", "cover", "ranged", "shield_guard", "ranged"]
     assert [(event[1]["strategy"], event[1]["outcome"]) for event in events[:6]] == [
@@ -67,15 +79,18 @@ def test_positioning_is_bounded_per_observed_attacker(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("health", "changes"),
-    [(11, {}), (float("nan"), {}), (20, {"skipped_count": 1}),
-     (20, {"snapshot_version": 0}), (20, {"count": 2})],
+    ("state", "changes"),
+    [(_player(11), {}), (_player(float("nan")), {}), (_player(), {"skipped_count": 1}),
+     (_player(), {"snapshot_version": 0}), (_player(), {"count": 2}),
+     (_player(grounded=False), {}), (_player(on_fire=True), {}),
+     (_player(eyes_in_water=True), {}),
+     ({**_player(), "world_identity": None}, {}),
+     (_player(), {"player": {**_player(), "entity_uuid": "different-player"}})],
 )
-def test_positioning_is_skipped_without_valid_survival_evidence(monkeypatch, health, changes):
+def test_positioning_is_skipped_without_valid_survival_evidence(monkeypatch, state, changes):
     client = SimpleNamespace()
     enemy = _skeleton()
     decision = DefenseDecision(DefenseMode.EVADE, "test", enemy)
-    state = {"health": health}
     snapshot = {**_snapshot(state, enemy), **changes}
     monkeypatch.setattr(ranged_defense, "try_ranged_defense", lambda *_: False)
     monkeypatch.setattr(combat_director, "record_combat_action", lambda *_a, **_kw: None)
@@ -88,23 +103,28 @@ def test_positioning_is_skipped_without_valid_survival_evidence(monkeypatch, hea
     assert not combat_director.try_evade_alternatives(client, decision, [enemy], state, snapshot)
 
 
-def test_positioning_decline_defers_fallback_until_next_observation(monkeypatch):
+@pytest.mark.parametrize("result", [False, None])
+def test_positioning_requires_fresh_fallback_only_after_uncertain_action(monkeypatch, result):
     client = SimpleNamespace()
     enemy = _skeleton()
     decision = DefenseDecision(DefenseMode.EVADE, "test", enemy)
-    state = {"health": 20}
+    state = _player()
     snapshot = _snapshot(state, enemy)
     attempted = []
     events = []
     monkeypatch.setattr(combat_director, "record_combat_action", lambda _, action, **fields: events.append(fields))
     monkeypatch.setattr(ranged_defense, "try_ranged_defense", lambda *_: False)
-    monkeypatch.setattr(tactical_positioning, "cover", lambda *_: attempted.append("cover") or False)
+    monkeypatch.setattr(tactical_positioning, "cover", lambda *_: attempted.append("cover") or result)
     monkeypatch.setattr(tactical_guard, "try_shield_guard", lambda *_: attempted.append("guard") or True)
 
     assert combat_director.try_evade_alternatives(client, decision, [enemy], state, snapshot)
-    assert attempted == ["cover"]
-    assert events[-1]["outcome"] == "unverified"
-    assert combat_director.try_evade_alternatives(client, decision, [enemy], state, snapshot)
+    if result is None:
+        assert attempted == ["cover"]
+        assert events[-1]["outcome"] == "unverified"
+        fresh = {**snapshot, "tick": 11}
+        assert combat_director.try_evade_alternatives(client, decision, [enemy], state, fresh)
+    else:
+        assert any(event["strategy"] == "cover" and event["outcome"] == "declined" for event in events)
     assert attempted == ["cover", "guard"]
 
 
@@ -124,7 +144,7 @@ def test_unverified_shot_defers_stale_cover(monkeypatch):
     client = SimpleNamespace()
     enemy = _skeleton()
     decision = DefenseDecision(DefenseMode.EVADE, "test", enemy)
-    state = {"health": 20}
+    state = _player()
     snapshot = _snapshot(state, enemy)
     outcomes = []
     monkeypatch.setattr(ranged_defense, "try_ranged_defense", lambda *_: None)

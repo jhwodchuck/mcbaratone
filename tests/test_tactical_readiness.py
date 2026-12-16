@@ -42,7 +42,7 @@ def test_readiness_uses_current_health_reserves_bow_and_ammunition():
     assert (readiness.health, readiness.food_level, readiness.arrows) == (17.5, 18, 8)
     assert readiness.inventory_known
     assert readiness.shield_available and readiness.shield_equipped
-    assert readiness.melee_weapon == worn_sword
+    assert readiness.melee_weapon == durable_sword
     assert readiness.durable_melee_weapon == durable_sword
     assert readiness.bow == bow
     assert [command for command, _ in transport.calls] == ["get_state", "get_inventory"]
@@ -91,3 +91,13 @@ def test_safe_armor_upkeep_restocks_shield_only_with_observed_result(monkeypatch
     assert armor_upkeep.run_opportunity(client, None, job)[0] is verified
     assert calls == [(combat_loadout.SHIELD, 1)]
     assert all(command == "get_inventory" for command, _ in transport.calls)
+
+
+@pytest.mark.parametrize("invalid", [{"snapshot_valid": False}, {"status": "error"}, {"success": False}])
+def test_weapon_selection_rejects_advertised_stale_inventory(invalid):
+    client = SimpleNamespace(transport=KitTransport([item("iron_sword", 0, uses=100)]))
+    client.transport.inventory.update(invalid)
+
+    assert not combat_loadout.equip_best_weapon(client)
+    assert not combat_loadout.observe_combat_readiness(client).inventory_known
+    assert all(route in {"get_inventory", "get_state"} for route, _ in client.transport.calls)

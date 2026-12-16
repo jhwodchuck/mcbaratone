@@ -225,8 +225,12 @@ def _step(client, route, reference, target):
     return False
 
 
-def cover(client, decision, assessments, state, snapshot) -> bool:
-    """Step behind proven terrain when a single ranged attacker is exposed."""
+def cover(client, decision, assessments, state, snapshot) -> bool | None:
+    """Return True for verified cover, False before movement, or None if uncertain.
+
+    An attempted goal can move the player even when the dispatch fails. The
+    caller must treat None as an interruption and discard prior observations.
+    """
     primary = decision.primary
     if (primary is None or primary.style is not AttackStyle.RANGED or len(assessments) != 1
             or primary.entity.get("can_see_player") is not True or not primary.entity.get("uuid")
@@ -244,6 +248,7 @@ def cover(client, decision, assessments, state, snapshot) -> bool:
             return False
         previous = {}
         stopped = True
+        goal_attempted = False
         try:
             initial = _snapshot(client, primary.entity, snapshot)
             if initial is None:
@@ -268,28 +273,31 @@ def cover(client, decision, assessments, state, snapshot) -> bool:
                     or ready[1].get("can_see_player") is not True or _choose(client, *ready) != route):
                 return False
             stopped = False
+            goal_attempted = True
             try:
                 arrived = _step(client, route, ready[0], target)
             finally:
                 stopped = _stop(client)
             if not arrived or not stopped:
-                return False
+                return None
             observed = _snapshot(client, target, ready[0])
             if observed is None:
-                return False
+                return None
             after, enemy = observed
             player = after["player"]
             position, threat = _position(player.get("position")), _position(enemy.get("position"))
             if (after["tick"] <= ready[0]["tick"] or _cell(player) != goal or position is None
                     or player.get("is_pathing") is not False
                     or threat is None or enemy.get("can_see_player") is not False):
-                return False
+                return None
             read = _terrain(client, after["tick"])
-            return _standable(read, goal) and _occluded(read, position, threat)
+            if _standable(read, goal) and _occluded(read, position, threat):
+                return True
+            return None
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             raise
         except Exception:
-            return False
+            return None if goal_attempted else False
         finally:
             if previous:
                 _restore_settings(client, previous, stopped)
