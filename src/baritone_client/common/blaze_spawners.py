@@ -168,6 +168,16 @@ def camp_blaze_spawner(
 
     if recovery is not None:
         recovery.verified_approach(position)
+    try:
+        return _camp(client, position, target_count=target_count, deadline=deadline,
+                     travel_to=travel_to, approach=approach)
+    except PlayerDeathDetected:
+        if recovery is not None:
+            recovery.record_death(position)
+        raise
+
+
+def _camp(client, position, *, target_count, deadline, travel_to, approach):
     recovery_anchor = _retreat_anchor(position, approach)
     logger.info("Camping blaze spawner at %s until %d rods", position, target_count)
     while time.time() < deadline:

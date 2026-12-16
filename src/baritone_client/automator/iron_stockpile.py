@@ -33,6 +33,12 @@ LOW_STOCK = 32
 TARGET_STOCK = 64
 #: Only a verified gold return meeting the ward quota earns the long rest.
 GOLD_TRIP_REST = 7200.0
+#: Golden helmets a gold trip mines for: the one crafted at home plus a spare.
+#: Live A1 2026-12-16: each 5-gold helmet wore out in about 30 Nether minutes,
+#: so every blaze attempt cost a fresh 30 minute gold trip and the Nether was
+#: held 122 times while the quota rest kept gold trips away for 95 minutes.
+#: Digging took 84 s of each trip; the rest was travel.
+WARD_STOCK = 2
 GOLD_RETRY = 600.0
 MAX_RAW_PER_TRIP = 48
 #: One armour set's worth stays carried so armour can be crafted at once.
@@ -749,7 +755,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     trip.raw_before = count_item(client, RAW_GOLD) if gold_trip else raw_start
     if gold_trip:
         rec["gold_retry"] = current + GOLD_RETRY  # Pace interrupted descents too.
-        goal = max(0, WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
+        goal = max(0, WARD_STOCK * WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
     else:
         goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
     reason = ""
@@ -792,8 +798,10 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         gold_detail += f"; raw gold {trip.raw_before}->{trip.raw_after} (goal {goal})"
     detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
               f"{miner.stats.moves} tunnel moves{gold_detail}{'; ' + ward if ward else ''}{return_detail}")
+    # The long rest paces gold that could not become a helmet. Once this trip's
+    # gold is worn as a fresh helmet, a worn-out one must not wait two hours.
     return done(trip.raw_after > trip.raw_before and returned, detail,
-                quota_met=gold_trip and trip.raw_after >= goal,
+                quota_met=gold_trip and trip.raw_after >= goal and "crafted a golden helmet" not in ward,
                 retry_after=600.0 if reason != "no reachable iron" else None)
 
 

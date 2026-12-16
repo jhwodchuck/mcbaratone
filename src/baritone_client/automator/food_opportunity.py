@@ -374,12 +374,25 @@ def _health(client: Any) -> float:
 HOME_FOOD_REACH = 96.0
 
 
+def _outside_overworld(live: Any) -> bool:
+    """Home, farms and food storage are Overworld coordinates."""
+    if not isinstance(live, Mapping):
+        return False
+    dimension = str(live.get("dimension") or "").lower()
+    return bool(dimension) and "overworld" not in dimension
+
+
 def _distance_and_health(client: Any, home) -> tuple[float, float] | None:
-    """Return (distance to home, health), or None when either is unknown."""
+    """Return (distance to home, health), or None when either is unknown.
+
+    Unknown outside the Overworld: home coordinates mean nothing there.
+    """
     if home is None:
         return None
     try:
         live = client.transport.dispatch("get_state", {})
+        if _outside_overworld(live):
+            return None
         position = live.get("block_position", live.get("position", {}))
         return (hypot(float(position["x"]) - home[0], float(position["z"]) - home[2]),
                 float(live.get("health", 0) or 0))
@@ -456,6 +469,22 @@ def run_scheduled_food_recovery(
         minimum_food = max(minimum_food, REGEN_FOOD)
     if before >= minimum_food:
         return True, "food already meets the mining threshold", before, before
+
+    try:
+        live = client.transport.dispatch("get_state", {})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        live = None
+    if _outside_overworld(live):
+        # Live A1 2026-12-16: food recovery in the Nether walked toward the
+        # Overworld home's coordinates, 572 blocks through hoglin country, and
+        # died at lava level. There, only carried food is eaten in place.
+        eat_until_hunger(client, minimum_food=minimum_food)
+        after = _food_level(client)
+        if after >= minimum_food:
+            return True, "ate carried food outside the Overworld", before, after
+        return False, "no carried food outside the Overworld; home food is unreachable from here", before, after
 
     home = _durable_food_search_anchor(state)
     _return_home_for_food(client, home)

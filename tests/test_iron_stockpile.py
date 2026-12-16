@@ -835,11 +835,24 @@ def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
 
 def test_a_gold_trip_targets_only_the_missing_ward_gold_and_then_rests(bot, gold, monkeypatch):
     bot.gold_ingots, bot.raw_gold = 1, 1
-    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=3, mined_iron=0)
-    assert goals == [4]
-    assert "raw gold 1->4 (goal 4)" in detail
-    assert ok and "dug 3 gold ore" in detail  # gold alone is a successful trip
+    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=8, mined_iron=0)
+    assert goals == [9]  # a helmet and a spare, less the carried ingot
+    assert "raw gold 1->9 (goal 9)" in detail
+    assert ok and "dug 8 gold ore" in detail  # gold alone is a successful trip
     assert rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_a_crafted_helmet_skips_the_long_gold_rest(bot, gold, monkeypatch):
+    """Live A1 2026-12-16: a helmet worn out in the Nether waited 95 min for a gold trip."""
+    from baritone_client.common import piglin_ward
+
+    monkeypatch.setattr(piglin_ward, "stock_ward",
+                        lambda _c, _s: "smelted 9 gold; crafted a golden helmet for piglins")
+    bot.gold_ingots, bot.raw_gold = 1, 1
+    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=8, mined_iron=0)
+    assert ok and goals == [9] and "crafted a golden helmet" in detail
+    assert "gold_next" not in rec
+    assert rec["gold_retry"] == 1000 + iron_stockpile.SUCCESS_REST
 
 
 def test_a_gold_trip_that_finds_nothing_is_not_a_success(bot, gold, monkeypatch):
@@ -884,10 +897,16 @@ def test_resume_preserves_unrelated_gold_rest(bot, gold, changed):
     assert not iron_stockpile.supply_due(bot, st, now=2000)
 
 
+def piglin_ward_gold():
+    from baritone_client.common.piglin_ward import WARD_GOLD
+
+    return WARD_GOLD
+
+
 def test_gold_quota_accounts_for_ingots_near_home(bot, gold, monkeypatch):
     monkeypatch.setattr("baritone_client.common.piglin_ward._banked_near_home", lambda *_: 3)
     ok, _, goals, _ = _gold_trip(bot, monkeypatch, dug_gold=2, mined_iron=0)
-    assert ok and goals == [2]
+    assert ok and goals == [2 * piglin_ward_gold() - 3]
 
 
 def test_an_iron_refill_keeps_its_target_and_sets_no_gold_rest(bot, gold, monkeypatch):
