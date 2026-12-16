@@ -75,7 +75,10 @@ three vertical blocks of home. Provide a source of water immediately east.
 The level footprint extends one block west and east, two north and three
 south. Clear the three blocks above the footprint and the space north of
 the chest. Supply four cobblestone, a piston, observer, redstone dust,
-chest, hopper and one sugar cane.
+chest, hopper and one sugar cane. When neither the pack nor a managed home
+chest holds cane, the bot takes one stalk from a wild patch within 48
+blocks of home, upper stalks first so the patch regrows. If none is in
+reach it stops with `no starter cane` and retries on the next check.
 
 The observer watches for the third stalk. The piston breaks the upper
 stalks. A hopper to the north feeds the single chest two blocks north.
@@ -97,6 +100,11 @@ The controller presses a button on the north face once per eligible visit.
 | `gold_ingot` | 9 gold nuggets | 0 |
 | `iron_ingot` | 9 iron nuggets | 0 |
 | `hay_block` | 9 wheat | 64 wheat |
+
+The controller does not gather nuggets. Nether gold ore is avoided, so
+`gold_ingot` and `iron_ingot` idle until nuggets reach a managed home chest.
+`hay_block` uses surplus wheat from the home farm. The crafter is not
+built until its feed is available.
 
 The controller moves only a whole plain stack that fits the reserve.
 It waits for the hopper to empty, checks all nine inputs and the recipe
@@ -182,7 +190,8 @@ does not demonstrate production.
 * `machine_materials` lists missing quantities and supply routes. Unfinished
   authorized machines raise the iron refill target and request redstone on
   eligible iron-tier trips. This does not launch a separate redstone trip.
-  Starter cane and quartz still need a source. The shared grid planner
+  Starter cane comes from wild cane near home (`starter_cane`). Quartz
+  still needs a source. The shared grid planner
   also makes wood slabs and composters with verified slot changes.
 * `blueprint_site_search` explains rejected footprints by width. The farm
   tries 11, 9 and 7 blocks including the border and preserves the selected
