@@ -1209,3 +1209,31 @@ def test_gold_local_search_respects_minimum_on_every_step(world):
     assert miner.mine(1, lambda: miner.stats.extra_ores) == "quota"
     assert min(y for _, y, _ in miner.trail) >= miner.min_y
     assert world.blocks[(4, 65, 0)] == GOLD
+
+
+def test_a_rejoin_cut_short_by_defence_walks_again(world, monkeypatch):
+    """Live A1 2026-12-15 21:30: the rejoin was cancelled 1 s in and never retried."""
+    spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
+    _open_spine(world, spine)
+    real_goto = world.goto
+    calls = []
+
+    def supervised(client, x, y, z, **kwargs):
+        corridor = kwargs.get("on_defense") is not None
+        calls.append(((x, y, z), corridor))
+        if corridor and (x, y, z) == spine[1] and calls.count(((x, y, z), True)) == 1:
+            world.pos = (5, 70, 5)
+            return False
+        if not corridor and calls.count(((x, y, z), False)) == 1:
+            client._last_navigation_outcome = "defense_abort"  # first defence tick
+            return False
+        return real_goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr("baritone_client.common.navigation.goto", supervised)
+    monkeypatch.setattr("baritone_client.common.defence_walks._settle", lambda *_a: True)
+    miner = make_miner(world, spine=spine)
+
+    miner.descend(spine)
+
+    assert world.pos == spine[-1]
+    assert calls[1:3] == [(spine[0], False), (spine[0], False)]
