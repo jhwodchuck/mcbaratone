@@ -118,3 +118,31 @@ def test_the_farm_cycle_runs_without_carried_food_when_healthy(monkeypatch):
     result = food_supply.run_food_cycle(client, SimpleNamespace(custom_data={}))
     # It got past the hunger gate and stopped only at the door check.
     assert "house door blocked" in result.detail
+
+
+@pytest.mark.parametrize("carried_food, ok", [(True, True), (False, False)])
+def test_food_recovery_in_the_nether_never_walks_to_overworld_home(recovery, monkeypatch, carried_food, ok):
+    """Live A1 2026-12-16: it walked 572 blocks toward Overworld home inside the Nether and died."""
+    client, live = _client(17, 15.0, 162, -60)  # live A1 at 12:47 CST
+    live["dimension"] = "minecraft:the_nether"
+    eaten = []
+
+    def eat(_client, minimum_food):
+        eaten.append(minimum_food)
+        if carried_food:
+            live["food_level"] = minimum_food
+        return carried_food
+
+    monkeypatch.setattr(food_opportunity, "eat_until_hunger", eat)
+    monkeypatch.setattr("baritone_client.common.staged_approach.staged_goto",
+                        lambda *_a, **_k: pytest.fail("home coordinates are Overworld coordinates"))
+    result = food_opportunity.run_scheduled_food_recovery(client, _state())
+    assert result[0] is ok and eaten
+    assert recovery == [], "no farm, storage or search trip outside the Overworld"
+
+
+def test_nether_position_is_never_measured_against_home():
+    client, live = _client(10, 17.7, 162, -60)
+    live["dimension"] = "minecraft:the_nether"
+    assert food_opportunity._distance_and_health(client, HOME) is None
+    assert not food_opportunity._within_home_reach(client, HOME)

@@ -472,3 +472,21 @@ def test_hunt_skips_a_deadly_shared_spawner(monkeypatch):
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda route, _: SNAPSHOT))
     nether.hunt_blazes(client, target_count=6, timeout=5, state=state)
     assert camped == []
+
+
+@pytest.mark.parametrize("results, health, expected, walks", [
+    ([False, True], 20.0, True, 2),           # defended once, then reached
+    ([False, False, False], 20.0, False, 3),  # bounded
+    ([False, True], 9.0, False, 1),           # too hurt to walk again
+])
+def test_portal_approach_survives_a_defence_cancel(monkeypatch, results, health, expected, walks):
+    """Live A1 2026-12-16: one defence cancel ended each walk to the return portal."""
+    queue = iter(results)
+    calls = []
+    monkeypatch.setattr(nether, "_leave_water_before_travelling", lambda *_: None)
+    monkeypatch.setattr(nether, "_travel_to", lambda *_a, **_k: calls.append(1) or next(queue))
+    monkeypatch.setattr(nether.time, "sleep", lambda _s: None)
+    client = SimpleNamespace(transport=SimpleNamespace(
+        dispatch=lambda route, _p: dict(SNAPSHOT, health=health)))
+    assert nether._approach_and_relocate(client, (-50, 82, -7)) is expected
+    assert len(calls) == walks
