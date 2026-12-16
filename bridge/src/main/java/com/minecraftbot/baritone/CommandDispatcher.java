@@ -87,7 +87,7 @@ public class CommandDispatcher {
         "come", "follow", "look", "look_at", "attack_block", "dig_block",
         "workstation_action", "edit_sign", "minecart_rider", "select_enchantment", "select_trade", "entity_interact", "entity_transport", "advanced_goal",
         "sequence", "axis", "strip", "quarry", "tunnel_wide", "place_torches",
-        "mission", "close_screen", "schematic_init", "schematic_chunk",
+        "mission", "wake_up", "close_screen", "schematic_init", "schematic_chunk",
         "schematic_commit", "upload_cancel"
     );
 

@@ -484,7 +484,13 @@ class AdaptiveScheduler:
         trace.plan, trace.ward_gate, hold = plan, plan.ward_gate, plan.hold
         if allows_local_work(role):
             opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace, plan=plan)
-            if opportunity is not None:
+            # Pace a blocked departure without charging a trip failure or cooldown.
+            if (opportunity and opportunity.kind in (OpportunityKind.GOLD_TRIP, OpportunityKind.IRON_REFILL,
+                                                      OpportunityKind.IRON_MINE)
+                    and storm_rest.defer_mining(self.client, self.state)):
+                hold = f"{opportunity.kind.value} deferred for sleep or nearby phantoms"
+                trace.mining_reasons[opportunity.kind.value] = "sleep_or_phantoms"
+            elif opportunity is not None:
                 trace.emit(local=opportunity)
                 start = time.monotonic()
                 outcome = self.run_local_opportunity(opportunity)
@@ -560,7 +566,13 @@ class AdaptiveScheduler:
             recovery_only=preparing and plan.step != "meals",
         )
         specialty_candidates = trace.offers if trace is not None else []
-        if primary is not None and primary.kind in (OpportunityKind.SELF_DEFENSE, OpportunityKind.FOOD_RECOVERY):
+        if primary is not None and primary.kind is OpportunityKind.FOOD_RECOVERY:
+            return primary
+        # The bed window can close during a trip or a long optional job.
+        if signals.observed and "overworld" in str(signals.dimension):
+            if reason := storm_rest.sleep_due(self.client, self.state):
+                return LocalOpportunity(OpportunityKind.PREVENTIVE_SLEEP, 300, reason)
+        if primary is not None and primary.kind is OpportunityKind.SELF_DEFENSE:
             return primary
         if preparing and not plan.allowed:
             return None
@@ -724,6 +736,8 @@ class AdaptiveScheduler:
                 result = OpportunityResult(opportunity, *tidy(self.client, self.state))
             elif opportunity.kind is OpportunityKind.BOW_KIT:
                 result = OpportunityResult(opportunity, *bow_kit.run_bow_kit(self.client, self.state))
+            elif opportunity.kind is OpportunityKind.PREVENTIVE_SLEEP:
+                result = OpportunityResult(opportunity, *storm_rest.run_sleep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.SELF_DEFENSE:
                 rested = storm_rest.rest_from_phantoms(self.client, self.state)
                 result = OpportunityResult(opportunity, *(rested or run_self_defense(self.client, self.observe)))
@@ -743,6 +757,9 @@ class AdaptiveScheduler:
                 f"{type(exc).__name__}: {exc}",
             )
         self._record_opportunity_result(result)
+        if opportunity.kind is OpportunityKind.PREVENTIVE_SLEEP:
+            # Rest neither produces resources nor advances the stalled-work relocation counter.
+            return result
         if (
             opportunity.assigned_role
             and opportunity.assigned_role != fleet_role(self.state).value

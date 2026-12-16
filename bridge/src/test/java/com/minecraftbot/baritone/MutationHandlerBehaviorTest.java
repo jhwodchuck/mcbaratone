@@ -10,6 +10,7 @@ import java.net.Socket;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import net.minecraft.client.Minecraft;
+import net.minecraft.network.protocol.game.ServerboundPlayerCommandPacket;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.multiplayer.MultiPlayerGameMode;
@@ -64,6 +65,25 @@ class MutationHandlerBehaviorTest {
             return null;
         }).when(client).execute(any(Runnable.class));
         return client;
+    }
+
+    @Test
+    void wakeUpRequestsVanillaLeaveBedOnlyWhileSleeping() throws Exception {
+        LocalPlayer player = mock(LocalPlayer.class);
+        Minecraft client = client(mock(ClientLevel.class), player, mock(MultiPlayerGameMode.class));
+        ClientPacketListener connection = mock(ClientPacketListener.class);
+        TestUtils.setField(player, "connection", connection);
+        WakeUpCommandHandler wake = new WakeUpCommandHandler();
+        CommandResult awake = wake.execute(new JsonObject(), client, mock(IBaritone.class), null).get();
+        assertFalse(awake.getData().get("wake_requested").getAsBoolean());
+        verifyNoInteractions(connection);
+
+        when(player.isSleeping()).thenReturn(true);
+        CommandResult sleeping = wake.execute(new JsonObject(), client, mock(IBaritone.class), null).get();
+        assertTrue(sleeping.getData().get("wake_requested").getAsBoolean());
+        var sent = org.mockito.ArgumentCaptor.forClass(ServerboundPlayerCommandPacket.class);
+        verify(connection).send(sent.capture());
+        assertEquals(ServerboundPlayerCommandPacket.Action.STOP_SLEEPING, sent.getValue().getAction());
     }
 
     private static JsonObject coords(int x, int y, int z) {

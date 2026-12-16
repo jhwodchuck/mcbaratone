@@ -47,6 +47,7 @@ class OpportunityKind(str, Enum):
     BOW_KIT = "bow_kit"
     CLEAR_HOSTILES_AID = "clear_hostiles_aid"
     SELF_DEFENSE = "self_defense"
+    PREVENTIVE_SLEEP = "preventive_sleep"
 
 
 @dataclass(frozen=True)
