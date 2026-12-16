@@ -29,11 +29,20 @@ def expedition_identity(state: StateManager, snapshot: dict) -> WorldIdentity | 
         live = WorldIdentity.from_state(data)
     except (TypeError, ValueError, OverflowError):
         return None
+    bound = getattr(state, "bound_world_identity", None)
     if live.seed is not None:
-        return live if live.strength == "strong" else None
+        if live.strength != "strong":
+            return None
+        # Integrated worlds report seed and name. The controller also records
+        # the bridge endpoint, which must not change the proof hash mid-trip.
+        if bound and bound.strength == "strong":
+            if not bound.matches(live):
+                return None
+            if live.world_name and live.world_name == bound.world_name and not live.server_address:
+                return bound
+        return live
 
     scope = getattr(state, "_expedition_seed_scope", None)
-    bound = getattr(state, "bound_world_identity", None)
     if (not scope or not bound or not live.server_address
             or not scope.server_address or not bound.server_address
             or scope.strength != "strong" or scope.stable_hash != bound.stable_hash

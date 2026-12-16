@@ -10,7 +10,7 @@ from baritone_client.common.tasks import PacingHoldRequired, PlayerDeathDetected
 from baritone_client.world_identity import WorldIdentity
 
 
-def dedicated_session(client, tmp_path, seed=10):
+def controller_session(client, tmp_path, seed=10):
     controller = EndGameAutomator(client, checkpoint_dir=tmp_path, world_seed_override=seed)
     identity = controller._get_current_world_identity()
     controller.state.bind_world_identity(identity)
@@ -34,7 +34,7 @@ def test_dedicated_portal_requires_live_config_and_matching_server(tmp_path, cha
         return {"loaded": True, "id": "minecraft:end_portal"}
 
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
-    state = dedicated_session(client, tmp_path, None if change == "no_override" else 10)
+    state = controller_session(client, tmp_path, None if change == "no_override" else 10)
     if change == "stale":
         state = StateManager(tmp_path)
     state.bind_world_identity(WorldIdentity(
@@ -227,6 +227,7 @@ def test_stale_dimension_on_failed_response_does_not_start_preparation(tmp_path)
 
 @pytest.mark.parametrize("changed", [
     None, "world", "position", "landmark", "exploring", "duplicate", "missing", "gap", "airborne", "too_far",
+    "integrated", "integrated_seed", "integrated_name", "integrated_address", "integrated_missing",
     "stale_city", "city_world_changed", "no_city", "dedicated", "dedicated_changed", "dedicated_stale",
 ])
 def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch, tmp_path, changed):
@@ -269,9 +270,14 @@ def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch,
     monkeypatch.setattr(end_game, "find_end_city", lambda _: None)
 
     dedicated = str(changed).startswith("dedicated")
+    integrated = str(changed).startswith("integrated")
+    if integrated:
+        client.transport.host = "localhost"
+        client.transport.port = 5511
     if dedicated:
         snapshot["world_identity"] = {"server_address": "play.example"}
-        state = dedicated_session(client, tmp_path)
+    if dedicated or integrated:
+        state = controller_session(client, tmp_path, None if integrated else 10)
         identity = state.bound_world_identity
 
     first = handler.execute(client, resources(), state)
@@ -280,13 +286,24 @@ def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch,
     assert "Loot End City" in first.reason
     assert calls == ["fight", "traverse"]
     assert state.custom_data["outer_end_gateway"] == [1000, 65, 0]
-    state = (dedicated_session(client, tmp_path) if dedicated and changed != "dedicated_stale"
-             else StateManager(tmp_path))
+    if integrated:
+        assert identity.server_address == "localhost:5511"
+        state = controller_session(client, tmp_path, None)
+    elif dedicated and changed != "dedicated_stale":
+        state = controller_session(client, tmp_path)
+    else:
+        state = StateManager(tmp_path)
+    if changed == "integrated_name":
+        snapshot["world_identity"]["world_name"] = "other"
+    if changed == "integrated_address":
+        snapshot["world_identity"]["server_address"] = "other.example"
+    if changed == "integrated_missing":
+        del snapshot["world_identity"]["world_name"]
     if changed == "dedicated_changed":
         snapshot["world_identity"]["server_address"] = "different.example"
     assert state.load_checkpoint(current_world_identity=identity, allow_legacy_without_identity=False)
 
-    if changed == "world":
+    if changed in ("world", "integrated_seed"):
         snapshot["world_identity"]["seed"] = 11
     if changed == "position":
         snapshot["block_position"] = {"x": 0, "y": 65, "z": 0}
@@ -314,7 +331,7 @@ def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch,
 
     retry = handler.execute(client, resources(), state)
 
-    if changed in (None, "exploring", "dedicated"):
+    if changed in (None, "exploring", "dedicated", "integrated"):
         assert retry.success
         assert calls == ["fight", "traverse", "city"]
     elif changed == "position":
