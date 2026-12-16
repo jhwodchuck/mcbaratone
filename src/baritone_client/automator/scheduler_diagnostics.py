@@ -107,7 +107,9 @@ class DecisionTrace:
                 gate["scheduler_until"] = cooldowns[job]
             if len(gate) > 1:
                 gate["not_before"] = max(v for k, v in gate.items() if k != "policy_score")
-            if job in offered:
+            if self.mining_reasons.get(job) == "sleep_or_phantoms":
+                gate["reason"] = "sleep_or_phantoms"
+            elif job in offered:
                 gate["reason"] = "offered"
             elif "not_before" in gate:
                 gate["reason"] = "cooldown"
@@ -117,7 +119,8 @@ class DecisionTrace:
             food["not_before"] = cooldowns["food_production"]
         if Phase.SPAWN_BOOTSTRAP not in self.completed:
             food["reason"] = gold["reason"] = iron["reason"] = prep["reason"] = "bootstrap_pending"
-        elif local and local.kind in (OpportunityKind.FOOD_RECOVERY, OpportunityKind.SELF_DEFENSE):
+        elif local and local.kind in (OpportunityKind.FOOD_RECOVERY, OpportunityKind.SELF_DEFENSE,
+                                      OpportunityKind.PREVENTIVE_SLEEP):
             food["reason"] = gold["reason"] = iron["reason"] = prep["reason"] = "urgent_work_first"
         else:
             if self.role is not FleetRole.BALANCED:

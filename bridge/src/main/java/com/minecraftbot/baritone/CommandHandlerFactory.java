@@ -73,6 +73,7 @@ public class CommandHandlerFactory {
         registerHandler("attack_block", AttackBlockCommandHandler.class);
         registerHandler("swing_hand", SwingHandCommandHandler.class);
         registerHandler("get_view", GetViewCommandHandler.class);
+        registerHandler("wake_up", WakeUpCommandHandler.class);
         registerHandler("close_screen", CloseScreenCommandHandler.class);
         registerHandler("equip", EquipCommandHandler.class);
         registerHandler("get_version", GetVersionCommandHandler.class);

@@ -14,6 +14,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.attribute.EnvironmentAttributes;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
@@ -206,6 +207,11 @@ public class StateCommandHandler extends AsyncCommandHandler {
             data.addProperty("dimension", client.level.dimension().identifier().toString());
             data.addProperty("difficulty", client.level.getDifficulty().getSerializedName());
             data.addProperty("world_time", client.level.getOverworldClockTime());
+            data.addProperty("is_sleeping", client.player.isSleeping());
+            data.addProperty("is_thundering", client.level.isThundering());
+            data.addProperty("is_raining", client.level.isRaining());
+            data.addProperty("can_sleep_here", client.level.environmentAttributes()
+                .getValue(EnvironmentAttributes.BED_RULE, blockPos).canSleep(client.level));
             String biomeId = client.level.getBiome(blockPos).unwrapKey()
                 .map(key -> key.identifier().toString())
                 .orElse("unknown");

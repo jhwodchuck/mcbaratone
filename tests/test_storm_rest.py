@@ -17,6 +17,7 @@ BED = (100, 64, 200)
 class _Client:
     def __init__(self, *, pos=(103, 64, 201), health=20.0, dimension="minecraft:overworld",
                  bed_block="minecraft:red_bed", chat=()):
+        self.live = {}
         self.pos, self.health, self.dimension = pos, health, dimension
         self.bed_block, self.chat = bed_block, list(chat)
         self.calls = []
@@ -26,8 +27,10 @@ class _Client:
         self.calls.append((route, payload))
         if route == "get_state":
             x, y, z = self.pos
-            return {"block_position": {"x": x, "y": y, "z": z}, "health": self.health,
-                    "dimension": self.dimension, "is_dead": False}
+            return {**self.live, "block_position": {"x": x, "y": y, "z": z}, "health": self.health,
+                    "dimension": self.dimension, "is_dead": False,
+                    "is_sleeping": bool(self.routes("interact_block") and not self.chat
+                                        and not self.routes("wake_up"))}
         if route == "get_block":
             return {"id": self.bed_block}
         if route == "get_events":
@@ -48,6 +51,7 @@ def _state(bed=BED):
 @pytest.fixture
 def world(monkeypatch):
     """Phantom counts per scan, and a bed walk that succeeds."""
+    monkeypatch.setattr(storm_rest, "_ground_threat", lambda c: False)
     scans = {"phantoms": [3, 0]}
     walks = []
 
@@ -55,7 +59,7 @@ def world(monkeypatch):
         values = scans["phantoms"]
         return values.pop(0) if len(values) > 1 else values[0]
 
-    monkeypatch.setattr(storm_rest, "phantoms_near", phantoms)
+    monkeypatch.setattr(storm_rest, "_scan_phantoms", phantoms)
     monkeypatch.setattr(storm_rest, "_walk_to_bed", lambda _c, bed: walks.append(bed) or True)
     return SimpleNamespace(scans=scans, walks=walks)
 
@@ -72,10 +76,11 @@ def test_phantoms_send_the_bot_to_its_home_bed(world):
 
     assert result == (True, "slept in the home bed with 3 phantom(s) about; 0 left", 3, 0)
     assert world.walks == [BED]
-    assert client.routes("interact_block") == [{"x": 100, "y": 64, "z": 200}]
+    assert client.routes("interact_block") == [{"x": 100, "y": 64, "z": 200, "expected_dimension": "minecraft:overworld",
+                                               "expected_block": "minecraft:red_bed"}]
     # It stays down long enough for the 100-tick sleep, then leaves the bed.
     assert sum(waits) >= storm_rest.SLEEP_WAIT > 5.0
-    assert client.routes("close_screen") == [{}]
+    assert client.routes("wake_up") == [{}]
 
 
 @pytest.mark.parametrize("phrase,reason", [
@@ -90,7 +95,7 @@ def test_a_refused_bed_reports_why_and_stops_waiting(world, phrase, reason):
 
     assert result == (False, f"bed at {BED} refused sleep ({reason})", 3, 3)
     assert waits == [1.0]
-    assert client.routes("close_screen") == [{}]
+    assert client.routes("wake_up") == []
 
 
 @pytest.mark.parametrize("change", [
@@ -159,6 +164,7 @@ def test_the_walk_defends_against_ground_mobs_but_not_phantoms(monkeypatch, enti
     monkeypatch.setattr(combat, "defend_or_flee", lambda *_a, **_k: defended.append(True) or True)
 
     def goto(_client, x, y, z, **kwargs):
+        assert kwargs["radius"] == 1
         assert (x, y, z) == BED
         return kwargs["on_defense"]()
 
@@ -184,3 +190,56 @@ def test_self_defense_job_rests_before_fleeing(monkeypatch):
     monkeypatch.setattr(scheduler, "observe", lambda: next(observed))
     scheduler.run_local_opportunity(opportunity)
     assert fled
+
+@pytest.mark.parametrize("storm,trigger", [(False, "night"), (True, "thunderstorm")])
+def test_preventive_sleep_without_phantoms_and_persistent_age(world, monkeypatch, storm, trigger):
+    client, state = _Client(), _state()
+    world.scans["phantoms"] = [0]
+    client.live.update(can_sleep_here=True, is_thundering=storm)
+    events = []
+    monkeypatch.setattr(storm_rest, "emit_diagnostic", lambda name, **kw: events.append((name, kw)))
+    monkeypatch.setattr(storm_rest.time, "sleep", lambda _: None)
+    assert storm_rest.sleep_due(client, state) == trigger
+    assert storm_rest.run_sleep(client, state)[0]
+    assert events[-1][0] == "sleep_outcome" and events[-1][1]["success"]
+    assert state.custom_data["last_verified_sleep"] > 0
+    delattr(client, storm_rest._LAST_ATTEMPT)
+    assert not storm_rest.sleep_due(client, state)
+    assert events[-1][1]["reason"] == "recent_sleep"
+    state.custom_data["last_verified_sleep"] -= 601
+    assert storm_rest.sleep_due(client, state) == trigger
+
+
+def test_sleep_window_and_mining_hold_survive_refused_bed(world, monkeypatch):
+    client, state = _Client(chat=["monsters nearby"]), _state()
+    monkeypatch.setattr(storm_rest.time, "sleep", lambda _: None)
+    world.scans["phantoms"] = [2]
+    assert not storm_rest.sleep_due(client, state)
+    client.live.update(can_sleep_here=False)
+    assert not storm_rest.sleep_due(client, state)
+    assert storm_rest.defer_mining(client, state)
+    client.live.update(can_sleep_here=True)
+    assert not storm_rest.run_sleep(client, state)[0]
+    assert "last_verified_sleep" not in state.custom_data
+    assert not storm_rest.sleep_due(client, state)
+    assert storm_rest.defer_mining(client, state)
+    world.scans["phantoms"] = [0]
+    assert not storm_rest.defer_mining(client, state)
+
+
+def test_preventive_rest_never_walks_from_underground_or_into_ground_threat(world, monkeypatch):
+    client, state = _Client(pos=(100, 12, 200)), _state()
+    client.live.update(can_sleep_here=True)
+    assert not storm_rest.sleep_due(client, state)
+    client.pos = BED
+    monkeypatch.setattr(storm_rest, "_ground_threat", lambda _: True)
+    assert not storm_rest.run_sleep(client, state)[0]
+    assert not world.walks
+
+
+def test_unreadable_departure_observations_hold_mining(monkeypatch):
+    client, state = _Client(), _state()
+    monkeypatch.setattr(storm_rest, "_scan_phantoms", lambda _: None)
+    assert storm_rest.defer_mining(client, state)
+    monkeypatch.setattr(storm_rest, "_live", lambda _: {})
+    assert storm_rest.defer_mining(client, state)

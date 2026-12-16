@@ -32,7 +32,7 @@ Open a terminal in the `bridge/` directory:
 ./gradlew --no-daemon --console=plain build
 ```
 
-The built JAR will be in `build/libs/baritone-api-bridge-1.0.46.jar`.
+The built JAR will be in `build/libs/baritone-api-bridge-1.0.47.jar`.
 
 ## Installation and identification
 
