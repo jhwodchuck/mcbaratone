@@ -228,7 +228,7 @@ class Yard:
         if route == "get_block":
             cell = (payload["x"], payload["y"], payload["z"])
             block = self.block(cell)
-            return {"id": block, "state": {"facing": self.gate_facing}} if block.endswith("_gate") else {"id": block}
+            return {"id": block, "state": {"facing": self.gate_facing, "open": "false"}} if block.endswith("_gate") else {"id": block}
         if route == "get_state":
             x, y, z = self.stood
             return {"dimension": "minecraft:overworld", "block_position": {"x": x, "y": y, "z": z}}
@@ -443,7 +443,7 @@ def test_the_site_is_searched_for_from_the_home_anchor(monkeypatch):
     assert looked_from == [ANCHOR]
 
 
-def test_a_finished_pen_is_tended_between_inspections(monkeypatch):
+def test_a_finished_pen_is_inspected_and_tended_even_after_a_long_absence(monkeypatch):
     from baritone_client.automator import pen_herd
 
     yard = Yard(monkeypatch)
@@ -462,9 +462,10 @@ def test_a_finished_pen_is_tended_between_inspections(monkeypatch):
     assert record["next_check"] == 2000.0 + pen_herd.TEND_SOON
     assert animal_pen.run_animal_pen(yard.client, state, now=3000.0) == outcome[1]
     assert record["next_check"] == 3000.0 + pen_herd.TEND_IDLE
-    later = 1000.0 + animal_pen.DONE_RECHECK_SECONDS
+    later = 1000.0 + 24 * 3600
+    outcome.append(outcome[-1])
     ok, detail, before, after = animal_pen.run_animal_pen(yard.client, state, now=later)
-    assert len(tended) == 2 and not ok and before == after == 73 and "gate already hung" in detail
+    assert len(tended) == 3 and not ok and before == after == 1 and "no wild pig" in detail
     assert record["inspected_at"] == later
 
 
@@ -527,3 +528,40 @@ def test_the_scheduler_runs_a_pen_pass(monkeypatch):
     result = scheduler.run_local_opportunity(LocalOpportunity(OpportunityKind.ANIMAL_PEN, 100, "pen", location=HOUSE))
     assert calls == [state] and result.success and result.detail == "animal pen: 24/72 cells"
     assert house_upkeep._house_origin(state) == HOUSE
+
+
+@pytest.mark.parametrize("finished", [True, False])
+def test_tending_repairs_missing_fence_from_storage_before_leading(monkeypatch, finished):
+    from baritone_client.automator import pen_herd
+
+    yard, state = Yard(monkeypatch), _state()
+    _build(yard, state)
+    origin = animal_pen.origin_of(state)
+    gap = (origin[0] + animal_pen.SIZE - 1, origin[1] + 1, origin[2] + 3)
+    record = state.custom_data[animal_pen.KEY]
+    record["finished"] = finished
+    yard.blocks[gap] = AIR
+    yard.pack["minecraft:oak_fence"] = 0
+    yard.pack["minecraft:oak_planks"] = 0
+    yard.home["minecraft:oak_fence"] = 1
+    seen = []
+    monkeypatch.setattr(pen_herd, "tend_pen", lambda *a: seen.append(yard.block(gap)) or (False, "empty", 0, 0))
+    animal_pen.run_animal_pen(yard.client, state, now=90000)
+    assert record["finished"]
+    assert seen == ["minecraft:oak_fence"] and not yard.home["minecraft:oak_fence"]
+    yard.blocks[gap] = "minecraft:chest"
+    animal_pen.run_animal_pen(yard.client, state, now=180000)
+    assert record["next_check"] == 180300
+    assert len(seen) == 1 and yard.block(gap) == "minecraft:chest"
+
+
+def test_unverified_gate_blocks_tending_and_retries_in_five_minutes(monkeypatch):
+    from baritone_client.automator import pen_herd
+
+    yard, state = Yard(monkeypatch), _state()
+    _build(yard, state)
+    yard.gate_facing = "east"
+    monkeypatch.setattr(pen_herd, "tend_pen", yard.refuse)
+    ok, reason, _, _ = animal_pen.run_animal_pen(yard.client, state, now=90000)
+    assert not ok and "gate" in reason
+    assert state.custom_data[animal_pen.KEY]["next_check"] == 90300

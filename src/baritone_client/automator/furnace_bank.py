@@ -13,7 +13,7 @@ reach of one stand on the front row::
 Tending is one short visit per furnace:
 take out what is done, load a carried stack of raw iron, raw gold or raw
 food, top the coal up to what that stack needs, and leave. The next visit
-is booked for when the slowest furnace finishes; carrying a batch to smelt
+is booked for when the first furnace finishes; carrying a batch to smelt
 brings it forward.
 """
 
@@ -43,7 +43,7 @@ SMELTS: Tuple[Tuple[str, str], ...] = (
 )
 FUELS = ("minecraft:coal", "minecraft:charcoal")
 #: Carrying this many raw items is worth a visit before the booked one.
-MIN_LOAD = 8
+MIN_LOAD = 1
 #: Raw stock and fuel fetched from home storage on one visit.
 FETCH_RAW = 64
 FETCH_FUEL = 16
@@ -170,6 +170,85 @@ def _pick(client: Any, held: str, extra: Sequence[Tuple[str, str]] = ()) -> Opti
     return next(((raw, product) for raw, product in smelts if _count(client, raw)), None)
 
 
+def _supported_air(client, cell):
+    from ..common.container_reads import _stand_block
+
+    x, y, z = cell
+    return (_stand_block(client, x, y, z) in ("minecraft:air", "minecraft:cave_air")
+            and _stand_block(client, x, y - 1, z) in (COBBLESTONE, "minecraft:stone"))
+
+
+def _replace_missing(client, cell):
+    """Place once on a known floor. Never clear a changed cell or build supports."""
+    from ..common import combat, inventory
+    from ..common.chest_pairs import _data
+    from ..common.combat_action import exclusive_combat_action
+    from ..common.container_reads import _stand_block
+    from ..common.navigation import _verified_navigation_state
+    from ..common.storage_safety import storage_travel_safe
+    from ..core.exceptions import CommandError, TransportError
+    from .storehouse import works_from
+
+    with exclusive_combat_action(client, blocking=False) as acquired:
+        if not acquired:
+            return "controls busy"
+        if not inventory.select_item(client, FURNACE, allow_swap=True):
+            return "no spare furnace"
+        live = _verified_navigation_state(_data(client.transport.dispatch("get_state", {})))
+        here = tuple(int(live["block_position"][a]) for a in "xyz")
+        if (live.get("dimension") != "minecraft:overworld" or not storage_travel_safe(live)
+                or live.get("is_pathing") is not False or live.get("is_on_ground") is not True
+                or live.get("has_gui") or live.get("on_fire") or live.get("eyes_in_water")
+                or not works_from(here, cell)):
+            return "unsafe or out of reach"
+        if combat.scan_for_threats(client, radius=12, raise_on_error=True, player_state=live):
+            return "hostile nearby"
+        if not _supported_air(client, cell):
+            return "cell changed"
+        x, y, z = cell
+        try:
+            client.transport.dispatch("place_block", dict(x=x, y=y, z=z, block=FURNACE,
+                                                          expected_item=FURNACE, support_face="up"))
+        except (CommandError, TransportError):
+            pass  # An uncertain reply still requires a physical read, never a second click.
+        return "" if _stand_block(client, *cell) == FURNACE else "placement unverified"
+
+
+def _repair_bank(client, state, origin, slots):
+    from ..common.combat import EntityQueryError
+    from ..common.container_reads import _stand_block
+    from ..common.navigation import _UnsafeNavigationTelemetry, goto
+    from ..core.exceptions import CommandError, TransportError
+    from ..observability import emit_diagnostic
+
+    # A finished blueprint is historical. Only rebuild in its original row.
+    vacant = []
+    for cell in furnaces(origin):
+        block = _stand_block(client, *cell)
+        if block and block not in (FURNACE, "minecraft:void_air"):
+            slots.pop(",".join(map(str, cell)), None)
+            if block in ("minecraft:air", "minecraft:cave_air") and _supported_air(client, cell):
+                vacant.append(cell)
+    if not vacant:
+        return True
+    if _count(client, FURNACE) < len(vacant):
+        supply_furnaces(client, state, FURNACE, len(vacant))
+        if not goto(client, *stand(origin), timeout=60, check_interval=0.25, tolerance=0.5):
+            emit_diagnostic("furnace_station", station=stand(origin), status="return_failed")
+            return False
+    vacant.sort(key=lambda cell: abs(cell[0] - stand(origin)[0]), reverse=True)
+    for cell in vacant:
+        try:
+            reason = _replace_missing(client, cell)
+        except (CommandError, TransportError, EntityQueryError, _UnsafeNavigationTelemetry, ValueError) as exc:
+            reason = type(exc).__name__
+        emit_diagnostic("furnace_station", station=cell, status="repair_deferred" if reason else "repaired",
+                        detail=reason)
+        if reason:
+            return reason in ("no spare furnace", "cell changed", "placement unverified")
+    return True
+
+
 def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
               extra: Sequence[Tuple[str, str]] = ()) -> Tuple[bool, str, int, int]:
     """One visit to every furnace: collect, load, fuel. ``(progressed, detail, before, after)``.
@@ -178,6 +257,8 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     the usual ones: logs for charcoal, which are otherwise kept for crafting.
     """
     from ..common.crafting_stations import run_station
+    from ..common.container_reads import _stand_block
+    from ..observability import emit_diagnostic
     from ..common.navigation import goto
 
     current = time.time() if now is None else float(now)
@@ -187,37 +268,61 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     record = _record(state)
     fuel = _fuel(client, state)
     _stock_up(client, state)
-    goto(client, *stand(origin), timeout=60, tolerance=1.0)
+    if not goto(client, *stand(origin), timeout=60, check_interval=0.25, tolerance=0.5):
+        emit_diagnostic("furnace_station", station=stand(origin), status="bank_unreachable")
+        return False, "furnace bank approach failed", 0, 0
     slots = record.get("furnaces") if isinstance(record.get("furnaces"), dict) else {}
+    if not _repair_bank(client, state, origin, slots):
+        return False, "furnace repair interrupted", 0, 0
     collected: Dict[str, int] = {}
     loaded = 0
     problems: List[str] = []
+
+    def retry(key):
+        prior = slots.get(key)
+        # Keep old evidence for diagnosis, outside the live pending-iron count.
+        if isinstance(prior, dict) and prior.get("unverified"):
+            prior = prior.get("last_known")
+        slots[key] = {"unverified": True, "last_known": prior, "ready_at": current + MIN_TEND_GAP}
+
     for position in furnaces(origin):
         key = ",".join(map(str, position))
+        block = _stand_block(client, *position)
+        if block != FURNACE:
+            status = "unreadable" if not block or block == "minecraft:void_air" else "missing"
+            emit_diagnostic("furnace_station", station=position, status=status, block=block)
+            if status == "unreadable":
+                retry(key)
+            problems.append(f"{status} furnace at {position} ({block or 'unknown'})")
+            continue
         held = slots.get(key, {}).get("item", "") if isinstance(slots.get(key), Mapping) else ""
         choice = _pick(client, held, extra)
         visit = run_station(client, "furnace", action="tend", position=position,
                             load=choice[0] if choice else None,
                             output=choice[1] if choice else None, fuel=fuel)
-        if not visit.opened:
-            problems.append(visit.problem)
-            continue
+        status = "opened" if visit.slots_verified else "unverified" if visit.opened else "failed"
+        emit_diagnostic("furnace_station", station=position, status=status,
+                        detail=visit.problem, loaded=visit.loaded, collected=sum(visit.collected.values()),
+                        fuelled=visit.fuelled)
         for item, count in visit.collected.items():
             collected[item] = collected.get(item, 0) + count
         loaded += visit.loaded
+        if not visit.slots_verified:
+            retry(key)
+            problems.append(visit.problem)
+            continue
         slots[key] = {"item": visit.input_item, "count": visit.input_count,
-                      "ready_at": current + visit.seconds_left if visit.fuel_count or visit.input_count == 0
+                      "ready_at": current + visit.seconds_left if visit.fuel_count or visit.fuelled or visit.input_count == 0
                       else current + IDLE_TEND_SECONDS}
         if visit.problem:
             problems.append(visit.problem)
     record["furnaces"] = slots
-    waiting = [float(s["ready_at"]) for s in slots.values() if isinstance(s, Mapping) and s.get("count")]
+    waiting = [float(s["ready_at"]) for s in slots.values() if isinstance(s, Mapping)
+               and (s.get("count") or s.get("unverified"))]
     record["next_check"] = max(current + MIN_TEND_GAP, min(waiting)) if waiting else current + IDLE_TEND_SECONDS
     record["last_tended"] = current
     record["stalled_until"] = 0.0 if loaded else current + STALLED_SECONDS
     if collected:
-        from ..observability import emit_diagnostic
-
         emit_diagnostic("production_yield", source="furnace_bank", items=dict(collected))
     if collected.get("minecraft:iron_ingot"):
         from .iron_stockpile import _bank
