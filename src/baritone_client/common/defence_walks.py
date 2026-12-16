@@ -29,6 +29,7 @@ HEALTHY = 12.0  # Below this defend_or_flee already returns "critical health".
 RESUME_HEALTH = 16.0  # the ENGAGE floor: do not walk back toward a fight below it
 RESUME_ATTEMPTS = 3
 SETTLE_SECONDS = 15.0
+ALERT_CALM_TICKS = 4  # 2 s of a threat in view that neither closes nor attacks
 # Interventions that are not a fight: re-walking the same route after an
 # aquatic escape can lead back into the same water (riverbed drownings).
 _NOT_A_FIGHT = {"aquatic", "incomplete_snapshot"}
@@ -71,24 +72,33 @@ def _interrupted_by_defence(client) -> Optional[str]:
 
 
 def _settle(client, until: float) -> bool:
-    """Let defence finish. True once no threat is assessed and health allows a fight.
+    """Let defence finish. True once defence is quiet and health allows a fight.
 
     A False defence tick is not enough: ALERT (a threat in view, not closing)
-    also returns False, and walking on would head back toward it.
+    also returns False. CLEAR is accepted at once, ALERT only after it holds.
+    A fed player below 16 hp waits here for regeneration until ``until``.
     """
     from .combat import _defense_runtime, ensure_alive
     from .defense import DefenseMode
     from .navigation import run_navigation_defense
     from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
+    calm_ticks = 0
     try:
         while True:
             state = client.transport.dispatch("get_state", {})
             ensure_alive(client, state)
-            if float(state.get("health", 0) or 0) < RESUME_HEALTH:
-                return False
-            if (run_navigation_defense(client) is False
-                    and _defense_runtime(client).mode is DefenseMode.CLEAR):
+            health = float(state.get("health", 0) or 0)
+            food = float(state.get("food_level", state.get("food")) or 0)
+            if health < HEALTHY or (health < RESUME_HEALTH and food < FED):
+                return False  # too hurt, or no regeneration to wait for
+            quiet = run_navigation_defense(client) is False
+            mode = _defense_runtime(client).mode
+            # A walk tolerates ALERT (a threat in view, not closing); accept it
+            # only once it has held still for several ticks.
+            calm_ticks = calm_ticks + 1 if quiet and mode is DefenseMode.ALERT else 0
+            if health >= RESUME_HEALTH and quiet and (
+                    mode is DefenseMode.CLEAR or calm_ticks >= ALERT_CALM_TICKS):
                 return True
             if time.monotonic() >= until:
                 return False

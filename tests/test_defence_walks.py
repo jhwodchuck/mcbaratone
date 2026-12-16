@@ -181,20 +181,50 @@ def _defence(monkeypatch, replies, modes):
 def test_settle_needs_clear_defence_and_health(monkeypatch, clock):
     from baritone_client.common import navigation
 
-    replies, modes = [True, None, False], [DefenseMode.CLEAR]
+    replies, modes = [True, None, False], [DefenseMode.ENGAGE, DefenseMode.ALERT, DefenseMode.CLEAR]
     _defence(monkeypatch, replies, modes)
     assert defence_walks._settle(client(), clock.now + 15) is True
     assert not replies and not modes
     monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: True)
     assert defence_walks._settle(client(), clock.now + 3) is False
     monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: pytest.fail("hurt"))
-    assert defence_walks._settle(client(state={"health": 15.0, "food_level": 20}), clock.now + 15) is False
+    assert defence_walks._settle(client(state={"health": 11.0, "food_level": 20}), clock.now + 15) is False
+    assert defence_walks._settle(client(state={"health": 15.0, "food_level": 10}), clock.now + 15) is False
 
 
-def test_a_threat_still_in_view_is_not_settled(monkeypatch, clock):
-    """ALERT also returns False from a defence tick: a skeleton 12 m off, not closing."""
-    _defence(monkeypatch, [False] * 99, [DefenseMode.ALERT] * 99)
+def test_a_fed_player_waits_to_regenerate_before_walking_back(monkeypatch, clock):
+    bot = client(state={"health": 13.0, "food_level": 20})
+    ticks = []
+
+    def regen(_c):
+        ticks.append(1)
+        bot.transport.state["health"] = min(20.0, bot.transport.state["health"] + 1.0)
+        return False
+
+    from baritone_client.common import navigation
+    monkeypatch.setattr(navigation, "run_navigation_defense", regen)
+    monkeypatch.setattr(combat, "_defense_runtime", lambda _c: SimpleNamespace(mode=DefenseMode.CLEAR))
+    assert defence_walks._settle(bot, clock.now + 15) is True
+    assert bot.transport.state["health"] >= defence_walks.RESUME_HEALTH and len(ticks) >= 3
+    bot.transport.state["health"] = 13.0
+    monkeypatch.setattr(navigation, "run_navigation_defense", lambda _c: False)  # no regen
+    assert defence_walks._settle(bot, clock.now + 15) is False
+
+
+def test_a_closing_threat_is_never_settled(monkeypatch, clock):
+    """A defence tick that acts (evade, engage) is never calm."""
+    _defence(monkeypatch, [True, False] * 99, [DefenseMode.ALERT] * 999)
     assert defence_walks._settle(client(), clock.now + 15) is False
+
+
+def test_a_threat_holding_still_in_view_settles_only_after_it_holds(monkeypatch, clock):
+    """ALERT also returns False from a defence tick: a skeleton 12 m off, not closing."""
+    replies, modes = [False] * 99, [DefenseMode.ALERT] * 99
+    _defence(monkeypatch, replies, modes)
+    start = clock.now
+    assert defence_walks._settle(client(), clock.now + 15) is True
+    assert 99 - len(replies) == defence_walks.ALERT_CALM_TICKS
+    assert clock.now - start >= (defence_walks.ALERT_CALM_TICKS - 1) * 0.5
 
 
 def test_an_unreadable_settle_ends_the_walk_instead_of_raising(monkeypatch, clock):
