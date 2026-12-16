@@ -59,6 +59,7 @@ _HISTORY_FIELDS = {
     "blaze_result": "blaze_rods",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
     "storage_access": "chest outcome duration_ms recovery_allowed access_stand",
+    "mining_torches": "kind before after target attempted retry_at",
     "mining_capacity": "free_after required spare_picks items",
     "pack_space": "free_before free_after required eligible attempted outcome",
     "storage_transfer": "chest outcome items direction free_before free_after capacity",

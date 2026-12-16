@@ -406,6 +406,7 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
     from ..common.house_clearing import break_house_block
     from ..common.inventory import count_item
     from .storehouse import _block, _get_in_reach, _soft, _unsafe_stop
+    from . import farm_dig
 
     fill_cells = sum(role in ("fill", "floor") for _cell, role, _want in batch)
     if fill_cells:
@@ -440,7 +441,12 @@ def lay(client: Any, state: Any, blueprint: Blueprint, batch: List[Cell], keep_o
             if matches(current, role, want, blueprint.accepts):
                 continue
             if role in ("dig", "clear") or not (_soft(current) or "water" in current):
-                break_house_block(client, *cell, current)
+                if blueprint.key == "farm_plot" and current in farm_dig.ROCK:
+                    reason = farm_dig.dig_rock(client, cell, current, keep_off)
+                    if reason:
+                        return done, f"{reason} at {cell}"
+                else:
+                    break_house_block(client, *cell, current)
                 cleared = _block(client, cell)
                 if role in ("dig", "clear"):
                     if not cleared or not matches(cleared, role, ""):

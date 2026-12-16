@@ -166,6 +166,42 @@ def _craft(client, anchor, table, expected, item, placements, output):
                     reason="verified", consumed=dict(Counter(k for k, _ in placements)), source="machine")
 
 
+def _access_result(client, table, verified):
+    attempt = getattr(client, "_container_stand", None)
+    stand = attempt[1] if attempt and attempt[0] == table else None
+    container_reads.remember_access(client, table, verified)
+    emit_diagnostic("workstation_access", station=table, access_stand=stand, verified=verified)
+
+
+def _approach_table(client, anchor, table):
+    """Accept one observed stand after a short approach misses its exact destination."""
+    from ..common.navigation import _verified_navigation_state
+    from ..common.storage_safety import storage_distance, storage_travel_safe
+
+    prior = getattr(client, "_last_navigation_evidence", None)
+    if jobs.approach_container(client, table):
+        return
+    require(not getattr(client, "_storage_survival_abort", False)
+            and not getattr(client, "_last_navigation_survival_abort", False), "table_survival_abort")
+    # Only a freshly completed walk can authorize the alternate stand. Never
+    # interpret a stale navigation result as evidence after a failed state read.
+    if (getattr(client, "_last_navigation_evidence", None) is prior
+            or getattr(client, "_last_navigation_outcome", None) not in ("arrived", "stalled", "timeout")):
+        _access_result(client, table, False)
+        raise ValueError("table_unreachable")
+    jobs.safe(client, anchor)
+    live = _verified_navigation_state(_data(client.transport.dispatch("get_state", {})))
+    stand = tuple(live["block_position"][axis] for axis in "xyz")
+    require(live.get("is_pathing") is False and live.get("is_on_ground") is True
+            and live.get("dimension") == MC + "overworld" and storage_travel_safe(live)
+            and abs(stand[1] - table[1]) <= 2 and storage_distance(live, table) <= 4.5,
+            "table_out_of_reach")
+    require(all(n.is_integer() for n in stand), "table_stand_unverified")
+    stand = tuple(map(int, stand))
+    require(container_reads._safe_stand(client, stand), "table_stand_unverified")
+    client._container_stand = (table, stand)
+
+
 def _verified_craft(client, anchor, table, expected, item, placements, output):
     with jobs.exclusive_combat_action(client, blocking=False) as acquired:
         require(acquired, "controls_busy")
@@ -183,7 +219,7 @@ def _verified_craft(client, anchor, table, expected, item, placements, output):
             require(open_container(client, table, attempts=1, allow_reposition=False), "table_unavailable")
             sync = screen()["sync_id"]
         except Exception:
-            container_reads.remember_access(client, table, False)
+            _access_result(client, table, False)
             raise
 
         def verify():
@@ -198,9 +234,9 @@ def _verified_craft(client, anchor, table, expected, item, placements, output):
             try:
                 verify()
             except Exception:
-                container_reads.remember_access(client, table, False)
+                _access_result(client, table, False)
                 raise
-            container_reads.remember_access(client, table, True)
+            _access_result(client, table, True)
             jobs.safe(client, anchor)
             costs = Counter(k for k, _ in placements)
             require(costs <= expected and (not costs[IRON] or expected[IRON] >= LOW_STOCK + costs[IRON]),
@@ -254,7 +290,7 @@ def supply(client, state, needed) -> bool:
             expected[item] += n
             require(_counts(bench.available_pack(client)) == expected, "withdrawal_delta")
         if crafts:
-            require(jobs.approach_container(client, table), "table_unreachable")
+            _approach_table(client, anchor, table)
             for craft in crafts:
                 _craft(client, anchor, table, expected, *craft)
         actual = _counts(bench.available_pack(client))
