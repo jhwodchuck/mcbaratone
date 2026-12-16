@@ -40,6 +40,8 @@ from .airborne_threat_confirmation import check_villager_descent, handle_transie
 from ..core.exceptions import TransportError
 
 from .defense_evidence import snapshot_skipped_count as _snapshot_skipped_count
+from .nether_safety import has_night
+from .ranged_defense import open_hunt_with_arrows
 from .defense import (
     AttackStyle,
     DefenseDecision,
@@ -873,12 +875,6 @@ def _post_hunt_recovery(
     )
 
 
-def _has_night(state) -> bool:
-    """Whether night can end a hunt here: the Overworld, or an unnamed dimension."""
-    dimension = str((state or {}).get("dimension") or "").lower() if isinstance(state, dict) else ""
-    return not dimension or "overworld" in dimension
-
-
 def hunt_mobs(
     client,
     mob_types: List[str],
@@ -1002,9 +998,7 @@ def hunt_mobs(
         if time.time() - last_time_check > 10:
             last_time_check = time.time()
             state = live_state
-            # Only the Overworld has night. Live A1 2026-12-16: world time
-            # passing 13000 ended four Nether blaze camps as "Night detected".
-            if day_time >= 13000 and _has_night(live_state):
+            if day_time >= 13000 and has_night(live_state):
                  print("  Night detected! Aborting hunt.")
                  exploration.stop(client)
                  return TaskResult.fail("Night detected")
@@ -1065,14 +1059,7 @@ def hunt_mobs(
             if assess_threats([entity], live_state)
             else "passive_hunt"
         )
-        defeated = False
-        if target_purpose == "hostile_hunt" and "blaze" in str(entity.get("type") or ""):
-            from .ranged_defense import shoot_from_here
-
-            # Arrows first, from where the bot stands, so a blaze does not
-            # pull it into the open before melee.
-            defeated = shoot_from_here(client, entity, live_state)
-        defeated = defeated or safe_combat(
+        defeated = open_hunt_with_arrows(client, entity, live_state, target_purpose) or safe_combat(
             client,
             target_id,
             retreat_health=heal_threshold - 2,

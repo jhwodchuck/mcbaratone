@@ -42,6 +42,12 @@ GOLDEN_ARMOR: FrozenSet[str] = frozenset(
 )
 #: Gold ingots in one golden helmet.
 WARD_GOLD = 5
+#: Golden helmets a gold trip mines for: the one crafted at home plus a spare.
+#: Live A1 2026-12-16: each helmet wore out in about 30 Nether minutes, so
+#: every blaze attempt cost a 30 minute gold trip, the Nether was held 122
+#: times and the two hour quota rest kept gold trips away for 95 minutes.
+#: A trip whose gold became a helmet therefore skips that rest.
+WARD_STOCK = 2
 #: Uses left below which a ward is not put on and no longer counts as a
 #: helmet. A new golden helmet has 77, so iron's combat floor of 64 would
 #: retire it after 13.

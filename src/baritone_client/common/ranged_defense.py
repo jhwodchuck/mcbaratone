@@ -252,4 +252,13 @@ def shoot_from_here(
     return False
 
 
-__all__ = ["MAX_ARROWS_PER_TARGET", "MIN_RANGE", "shoot_from_here", "shoot_instead_of_evading", "shot_allowed"]
+def open_hunt_with_arrows(client: Any, target: Mapping[str, Any], state: Mapping[str, Any],
+                          purpose: str) -> bool:
+    """Arrows first in a blaze hunt, so a blaze does not pull the bot into the open."""
+    if purpose != "hostile_hunt" or "blaze" not in str(target.get("type") or ""):
+        return False
+    return shoot_from_here(client, target, state)
+
+
+__all__ = ["MAX_ARROWS_PER_TARGET", "MIN_RANGE", "open_hunt_with_arrows", "shoot_from_here",
+           "shoot_instead_of_evading", "shot_allowed"]
