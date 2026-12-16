@@ -873,6 +873,12 @@ def _post_hunt_recovery(
     )
 
 
+def _has_night(state) -> bool:
+    """Whether night can end a hunt here: the Overworld, or an unnamed dimension."""
+    dimension = str((state or {}).get("dimension") or "").lower() if isinstance(state, dict) else ""
+    return not dimension or "overworld" in dimension
+
+
 def hunt_mobs(
     client,
     mob_types: List[str],
@@ -996,7 +1002,9 @@ def hunt_mobs(
         if time.time() - last_time_check > 10:
             last_time_check = time.time()
             state = live_state
-            if day_time >= 13000:
+            # Only the Overworld has night. Live A1 2026-12-16: world time
+            # passing 13000 ended four Nether blaze camps as "Night detected".
+            if day_time >= 13000 and _has_night(live_state):
                  print("  Night detected! Aborting hunt.")
                  exploration.stop(client)
                  return TaskResult.fail("Night detected")

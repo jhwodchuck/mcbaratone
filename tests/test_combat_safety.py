@@ -3079,3 +3079,44 @@ def test_deep_underground_bot_surfaces_even_with_fish_nearby(monkeypatch):
     assert emergency_food.reach_food_search_surface(
         client, {"block_position": {"x": 0, "y": 20, "z": 0}}
     ) is False
+
+
+class _NightTransport(CombatTransport):
+    def __init__(self, dimension):
+        super().__init__()
+        self.dimension = dimension
+
+    def dispatch(self, route, payload):
+        reply = super().dispatch(route, payload)
+        if route == "get_state":
+            reply = dict(reply, world_time=14000)
+            if self.dimension is not None:
+                reply["dimension"] = self.dimension
+        return reply
+
+
+@pytest.mark.parametrize("dimension, ends_for_night", [
+    ("minecraft:the_nether", False),
+    ("minecraft:overworld", True),
+    (None, True),  # unnamed dimension keeps the old caution
+])
+def test_night_ends_a_hunt_only_where_there_is_night(monkeypatch, dimension, ends_for_night):
+    """Live A1 2026-12-16: four Nether blaze camps ended as "Night detected"."""
+    client = SimpleNamespace(transport=_NightTransport(dimension))
+    clock = {"now": 1000.0}
+
+    def tick(_seconds=0):
+        clock["now"] += 11
+
+    monkeypatch.setattr(combat.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(combat.time, "sleep", tick)
+    monkeypatch.setattr(combat, "count_item", lambda *_args: 0)
+    monkeypatch.setattr(combat, "heal_if_needed", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(combat, "find_entity_by_type", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(combat.PassiveHuntNavigation, "stop", lambda *_args: None)
+
+    result = combat.hunt_mobs(
+        client, ["blaze"], {"minecraft:blaze_rod": 1}, timeout=30, explore_when_empty=False,
+    )
+    assert not result.success
+    assert (result.reason == "Night detected") is ends_for_night

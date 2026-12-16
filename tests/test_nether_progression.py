@@ -40,9 +40,9 @@ def test_ward_trip_survives_dispatch_with_low_iron(bot, gold, monkeypatch):
     monkeypatch.setattr(tunnel_miner.TunnelMiner, "mine", mine_gold)
     result = worker.next_step(_post_food_planner()).opportunity_result
     assert result.opportunity.kind is Kind.GOLD_TRIP
-    assert result.success and (result.before, result.after) == (0, 3)
+    assert result.success and (result.before, result.after) == (0, 8)
     (ores, goal, start), = goals
-    assert tunnel_miner.GOLD_ORES <= ores and (goal, start) == (3, 0)
+    assert tunnel_miner.GOLD_ORES <= ores and (goal, start) == (8, 0)  # a helmet and a spare
     assert "gold_next" in st.custom_data[mine.KEY] and "next_trip" not in st.custom_data[mine.KEY]
 
 
