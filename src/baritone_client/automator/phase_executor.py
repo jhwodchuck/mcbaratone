@@ -244,14 +244,7 @@ class PhaseExecutor:
         return normalize_task_result(result)
     
     def execute_phase(self, phase: Phase) -> bool:
-        """
-        Execute a specific phase with retry logic.
-        
-        Args:
-            phase: Phase to execute
-        Returns:
-            True if phase completed successfully
-        """
+        """Return whether the handler and any configured verifier succeeded."""
         self.interruption_reason = None
         handler = self.handlers.get(phase)
         if handler is None:
@@ -276,13 +269,16 @@ class PhaseExecutor:
         self._take_screenshot("phase_start", phase)
         
         retries = 0
-        while retries <= self.max_retries:
+        # Re-observe and re-plan after each failed expedition. Only the
+        # objective planner owns its retry budget and survival admission.
+        retry_limit = 0 if phase in (Phase.NETHER_AND_BLAZE, Phase.WORLD_UNLOCK) else self.max_retries
+        while retries <= retry_limit:
             operation = begin_operation(
                 "phase_attempt",
                 handler.get_name(),
                 phase=phase.name,
                 attempt=retries + 1,
-                max_attempts=self.max_retries + 1,
+                max_attempts=retry_limit + 1,
             )
             try:
                 # Refresh inventory before phase
@@ -462,10 +458,10 @@ class PhaseExecutor:
                         return False
             
             retries += 1
-            if retries <= self.max_retries and not self._prepare_retry(phase, handler, retries):
+            if retries <= retry_limit and not self._prepare_retry(phase, handler, retries):
                 return False
         
-        print(f"Phase {phase.name} failed after {self.max_retries} retries")
+        print(f"Phase {phase.name} failed after {retry_limit} retries")
         
         # Screenshot on final failure
         self._take_screenshot("phase_failed", phase)

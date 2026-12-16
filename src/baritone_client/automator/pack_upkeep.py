@@ -252,6 +252,50 @@ def _room_items(raw):
     return items
 
 
+def _overflow_chest(state):
+    storage = state.custom_data.get("mining_storage")
+    chest = storage.get("chest") if isinstance(storage, dict) else None
+    return tuple(chest) if isinstance(chest, (list, tuple)) else ()
+
+
+def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
+    """One local overflow pass, with enough supplies to avoid gathering or dropping."""
+    from collections import Counter
+    from ..common.resources import PLANK_ITEMS
+    from ..inventory_evidence import unwrap_inventory
+    from .goal_reservations import retain_counts
+    from .iron_stockpile import ROOM_WANTED
+    from .mining_storage import bank_mining_overflow
+
+    if _overflow_chest(state) != previous_chest:
+        return "already_expanded"
+    retains = retain_counts(state, CARRY_LIMITS)
+    stacks = unwrap_inventory(raw)["inventory"]
+    totals = Counter()
+    for row in stacks:
+        totals[row["id"]] += row["count"]
+    eligible = {item for item in _room_items(raw) if totals[item] > retains.get(item, 0)}
+    if not eligible:
+        return "no_excess"
+    # The mining helper can gather logs or discard spoil to make a chest.
+    # An ordinary tidy only authorizes a carried chest or spare plain planks.
+    plain = Counter()
+    for row in stacks:
+        if row.get("plain_for_feed") is True:
+            plain[row["id"]] += row["count"]
+    if plain["minecraft:chest"] != totals["minecraft:chest"]:
+        return "custom_chest"
+    if not plain["minecraft:chest"]:
+        if not free or sum(plain[p] for p in PLANK_ITEMS) < 12:
+            return "no_spare_chest_materials"
+        eligible.difference_update(PLANK_ITEMS)
+        if not eligible:
+            return "planks_reserved"
+    if not bank_mining_overflow(client, state, anchor, ROOM_WANTED, eligible, retains):
+        return "overflow_insufficient"
+    return "overflow_reported_ready"
+
+
 def make_pack_space(client, state, *, now=None):
     """Re-read capacity on both sides of a non-destructive home unload."""
     from ..common.food_workstation import _fresh_safe_position
@@ -275,7 +319,8 @@ def make_pack_space(client, state, *, now=None):
     before = observed_free_slots(raw)
     if before is None or before >= ROOM_WANTED:
         return False, "pack cleanup no longer confirmed necessary", 0, 0
-    bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw), CARRY_LIMITS)
+    previous_chest = _overflow_chest(state)
+    ready = bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw), CARRY_LIMITS)
     after = read()
     if (after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
@@ -287,11 +332,23 @@ def make_pack_space(client, state, *, now=None):
             # A partial cobblestone deposit can leave two stacks totaling 64.
             if compact_home_stacks(client, anchor, ROOM_WANTED):
                 after = read()
+    reason = "primary_reported_ready" if ready else "away_or_unsafe"
+    if (not ready and after is not None and after <= before
+            and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
+        raw = client.transport.dispatch("get_inventory", {})
+        after = observed_free_slots(raw)
+        if after is not None and after <= before:
+            reason = _try_pack_overflow(client, state, anchor, raw, after, previous_chest)
+            after = read()
     if after is None:
+        emit_diagnostic("pack_space", free_before=before, free_after=None, required=ROOM_WANTED,
+                        outcome="cleanup_unverified")
         return False, "pack space after cleanup unverified", 0, 0
     # Measure retry delay from completion, even for a long chest visit.
     record["room_retry"] = (time.time() if now is None else now) + (60 if after > before else 300)
     emit_diagnostic("pack_space", free_before=before, free_after=after, required=ROOM_WANTED,
-                    outcome="cleanup_progress" if after > before else "cleanup_stalled")
+                    outcome="cleanup_progress" if after > before else "cleanup_stalled_" + reason)
     detail = f"free pack slots {before}->{after}, target {ROOM_WANTED}"
+    if after <= before:
+        detail += f" ({reason})"
     return after > before, detail, ROOM_WANTED - before, max(0, ROOM_WANTED - after)

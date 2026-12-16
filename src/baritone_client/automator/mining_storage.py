@@ -273,13 +273,14 @@ def bank_home_excess(client, state, anchor, required, items=None, retains=None):
     from ..common.tunnel_miner import DIGGING_JUNK
     from ..core.exceptions import CommandError
     from ..observability import emit_diagnostic
+    from .goal_reservations import retain_counts
     from .iron_preparation import deposit_allowed
     from .iron_stockpile import CLUTTER
     from .spent_gear import HOME_RADIUS, home_deposit_targets
 
     if items is None:
         items = {i for i in CLUTTER | DIGGING_JUNK if not i.endswith("_sapling")}
-    retains = {"minecraft:cobblestone": 64, **(retains or {})}
+    retains = retain_counts(state, {"minecraft:cobblestone": 64, **(retains or {})})
     before = free = None
     attempted = []
     eligible = set()

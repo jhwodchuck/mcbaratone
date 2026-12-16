@@ -9,24 +9,26 @@ _SECTIONS = ("inventory", "armor", "offhand")
 _GENERIC_SECTIONS = ("items", "slots")
 
 
+def _unavailable(payload: dict) -> bool:
+    # The bridge can return an error alongside counts from an older snapshot.
+    return (
+        payload.get("success") is False
+        or bool(payload.get("error"))
+        or payload.get("status") == "error"
+        or payload.get("snapshot_valid") is False
+    )
+
+
 def unwrap_inventory(payload: Any) -> Optional[Dict[str, Any]]:
-    """Return the inventory data object from a bridge response envelope."""
-    if not isinstance(payload, dict):
-        return None
-    if payload.get("success") is False or payload.get("error") or payload.get("status") == "error":
-        return None
-    # The bridge marks reads that were not obtained from the current player
-    # snapshot explicitly.  Such a response must not become inventory
-    # evidence merely because its data shape happens to look valid.
-    if payload.get("snapshot_valid") is False:
+    """Return the inventory data object from a successful bridge response."""
+    if not isinstance(payload, dict) or _unavailable(payload):
         return None
     data = payload.get("data")
-    if isinstance(data, dict) and any(
-        key in data for key in (*_SECTIONS, *_GENERIC_SECTIONS)
-    ):
-        if data.get("success") is False or data.get("snapshot_valid") is False:
+    if isinstance(data, dict):
+        if _unavailable(data):
             return None
-        return data
+        if any(key in data for key in (*_SECTIONS, *_GENERIC_SECTIONS)):
+            return data
     return payload
 
 
@@ -74,9 +76,6 @@ def _carried_slots(payload: Any) -> Optional[list[Dict[str, Any]]]:
     """Validate the current slot layout before deriving any capacity."""
     data = unwrap_inventory(payload)
     if data is None or not valid_inventory(payload):
-        return None
-    if any(part.get("success") is False or part.get("error")
-           or part.get("status") == "error" for part in (payload, data)):
         return None
     slots = data.get("inventory")
     if not isinstance(slots, list):

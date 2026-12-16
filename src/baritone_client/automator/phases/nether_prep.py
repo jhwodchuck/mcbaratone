@@ -31,7 +31,7 @@ from ...common.combat_loadout import (
 )
 from ...common.landmark_scanner import import_shared_landmarks
 from ...common.health_recovery import recover_health
-from ...common.piglin_ward import put_on_ward
+from ...common.piglin_ward import preserve_returned_ward, put_on_ward
 from ...common.storage_catalog import catalog_for
 from .iron_age_food import recover_food_from_known_sources
 from ...common.nether import (
@@ -181,6 +181,22 @@ class NetherAndBlazeHandler(PhaseHandler):
             return self._record_blaze_supply(client, state)
 
         emit_diagnostic("nether_attempt", blaze_rods=rods)
+        result = self._run_expedition(client, state, target_count=6, return_after_hunt=True)
+        if not result.success:
+            return result
+        return self._record_blaze_supply(client, state)
+
+    def resupply(self, client, state: StateManager, target_count: int) -> TaskResult:
+        """Run the gated hunt for a later objective without recording phase completion."""
+        return self._run_expedition(client, state, target_count, return_after_hunt=False)
+
+    def return_from_expedition(self, client, state: StateManager) -> TaskResult:
+        return self._return_task(state).run(client)
+
+    def _return_task(self, state):
+        return ActionTask("Return to Overworld", lambda c: self._return_to_overworld(c, state))
+
+    def _run_expedition(self, client, state, target_count, *, return_after_hunt):
         tasks = [
             ActionTask(
                 "Verify Nether expedition loadout",
@@ -196,20 +212,13 @@ class NetherAndBlazeHandler(PhaseHandler):
                 lambda c: self._locate_fortress(c, state),
             ),
             ActionTask(
-                "Kill blazes -> 6+ rods",
-                lambda c: self._hunt_blazes(c, state),
-            ),
-            ActionTask(
-                "Return to Overworld",
-                lambda c: self._return_to_overworld(c, state),
+                f"Kill blazes -> {target_count}+ rods",
+                lambda c: self._hunt_blazes(c, state, target_count),
             ),
         ]
-
-        executor = SequentialTask("Nether Phase", tasks)
-        result = executor.run(client)
-        if not result.success:
-            return result
-        return self._record_blaze_supply(client, state)
+        if return_after_hunt:
+            tasks.append(self._return_task(state))
+        return SequentialTask("Nether Phase", tasks).run(client)
 
     @staticmethod
     def _record_blaze_supply(client, state: StateManager) -> TaskResult:
@@ -731,11 +740,11 @@ class NetherAndBlazeHandler(PhaseHandler):
         return True
 
     @staticmethod
-    def _hunt_blazes(client, state: StateManager) -> bool:
+    def _hunt_blazes(client, state: StateManager, target_count: int = 6) -> bool:
         emit_diagnostic("blaze_hunt")
-        rods = hunt_blazes(client, target_count=6, state=state)
+        rods = hunt_blazes(client, target_count=target_count, state=state)
         emit_diagnostic("blaze_result", blaze_rods=rods)
-        return rods >= 6
+        return rods >= target_count
 
     def _return_to_overworld(self, client, state: StateManager) -> bool:
         """Return through portal to Overworld."""
@@ -745,9 +754,12 @@ class NetherAndBlazeHandler(PhaseHandler):
         portal = portal or find_nearest_portal(client, "the_nether")
         if portal is None:
             return False
-        return enter_portal(
+        returned = enter_portal(
             client,
             portal,
             target_dimension="minecraft:overworld",
             timeout=60,
         )
+        if returned:
+            preserve_returned_ward(client)
+        return returned

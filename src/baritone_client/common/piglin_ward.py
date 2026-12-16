@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any, Dict, FrozenSet, List
+from typing import Any, Dict, FrozenSet, List, Optional
 
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
@@ -187,6 +187,54 @@ def _recover_player_menu(client: Any) -> bool:
             and menu.get("sync_id") == 0 and menu.get("cursor_empty") is True)
 
 
+def _stronger_spare(snapshot):
+    """Prefer a durable carried spare before departure when wear is near the floor."""
+    def remaining(item):
+        if item.get("id") == WARD and item["count"] == 1 and _durable(item, strict=True):
+            return item["max_damage"] - item["damage"]
+        return 0
+
+    worn = max(map(remaining, snapshot["armor"]), default=0)
+    return (WARD_FLOOR <= worn < 2 * WARD_FLOOR
+            and any(remaining(item) >= 2 * WARD_FLOOR for item in snapshot["inventory"]))
+
+
+def preserve_returned_ward(client):
+    """Rest the gold helmet only after a safe, stationary Overworld return."""
+    from .armor_swap import swap_armor_in
+    from .chest_pairs import _data
+    from .inventory import MIN_COMBAT_ARMOR_DURABILITY
+
+    try:
+        snapshot = _snapshot(client)
+        if snapshot is None or not any(i["id"] == WARD and i["count"] for i in snapshot["armor"]):
+            return
+        spare = next((i for i in snapshot["inventory"]
+                      if i["id"] in {"minecraft:netherite_helmet", "minecraft:diamond_helmet", "minecraft:iron_helmet"}
+                      and i["count"] == 1 and type(i.get("damage")) is int and type(i.get("max_damage")) is int
+                      and 0 <= i["damage"] <= i["max_damage"] - MIN_COMBAT_ARMOR_DURABILITY), None)
+        if spare is None:
+            return
+        menu = _data(client.transport.dispatch("get_screen", {}))
+        if (menu.get("cursor_empty") is not True or menu.get("sync_id") != 0
+                or menu.get("type") not in ("InventoryMenu", "PlayerScreenHandler")):
+            return
+        live = _data(client.transport.dispatch("get_state", {}))
+        if (live.get("dimension") not in ("minecraft:overworld", "overworld")
+                or live.get("is_dead") is not False or live.get("is_pathing") is not False
+                or live.get("is_on_ground") is not True or not 18 <= live.get("health", 0) <= 20):
+            return
+        fresh = _snapshot(client)
+        if fresh is None or fresh["armor"] != snapshot["armor"] or spare not in fresh["inventory"]:
+            return
+        _remember(client, None)
+        swap_armor_in(client, "helmet", spare)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        logger.warning("Could not rest the golden helmet after return: %s", exc)
+
+
 def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bool:
     """Wear a golden helmet for a Nether trip; True once durable gold is worn.
 
@@ -200,7 +248,8 @@ def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bo
     snapshot = _snapshot(client)
     if snapshot is None:
         return False
-    if _has_ward(snapshot["armor"], helmet_only=provision):
+    upgrading = _has_ward(snapshot["armor"], helmet_only=provision)
+    if upgrading and (not provision or not _stronger_spare(snapshot)):
         return True
     try:
         if provision and not _has_ward(snapshot["inventory"]):
@@ -215,6 +264,8 @@ def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bo
                 _discount_catalog(state)
         for attempt in range(2):
             carried = _fresh_carried(client, helmet_only=provision)
+            if upgrading and (not carried or carried[0]["max_damage"] - carried[0]["damage"] < 2 * WARD_FLOOR):
+                return _wearing_ward(client)
             if not carried:
                 return False
             try:
@@ -279,21 +330,23 @@ def _banked_near_home(state: Any, items) -> int:
     return total
 
 
-def gold_wanted(client: Any, state: Any) -> bool:
+def gold_wanted(client: Any, state: Any) -> Optional[bool]:
     """No ward worn, carried or banked near home, and too little gold to make one.
 
-    Counts carried ingots and raw gold, and ingots banked within reach. Any
-    read error says not wanted: gold is a detour, never a reason to fail.
+    Counts carried ingots and raw gold, and ingots banked within reach. An
+    unknown inventory authorizes neither a gold detour nor departure.
     """
     try:
         snapshot = _snapshot(client)
-        if snapshot is None or _has_ward(snapshot["armor"]) or _has_ward(snapshot["inventory"]):
+        if snapshot is None:
+            return None
+        if _has_ward(snapshot["armor"]) or _has_ward(snapshot["inventory"]):
             return False
         carried = sum(item["count"] for item in snapshot["inventory"] if item.get("id") in (GOLD, RAW_GOLD))
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
-        return False
+        return None
     if carried >= WARD_GOLD or _banked_near_home(state, (WARD,)):
         return False
     return carried + _banked_near_home(state, (GOLD,)) < WARD_GOLD
@@ -306,9 +359,14 @@ def nether_ward_hold_reason(client: Any, state: Any, dimension: Any) -> str:
     phase at once with no gold at all, though piglins, a witch at the portal
     and hoglins caused most of its Nether deaths on 2026-12-08..09. Gold trips
     are local work, so they still run while this holds. A bot already in the
-    Nether is never held, and an unreadable ward lets the trip go, as before.
+    Nether is never held. Recheck unknown inventory before departure.
     """
-    if "overworld" not in str(dimension or "").lower() or not gold_wanted(client, state):
+    if "overworld" not in str(dimension or "").lower():
+        return ""
+    wanted = gold_wanted(client, state)
+    if wanted is None:
+        return "waiting for verified golden helmet inventory before Nether departure"
+    if not wanted:
         return ""
     return (f"no golden helmet and under {WARD_GOLD} gold to make one; holding the "
             "Nether until a gold trip finds some (piglins attack without gold)")

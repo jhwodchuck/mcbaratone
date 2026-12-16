@@ -19,7 +19,8 @@ from ..common.navigation import find_nearby_block, goto
 from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
-from . import local_upkeep, station_jobs, utility_jobs
+from .expedition_observation import observed_data
+from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs
 from . import animal_pen, bow_kit, gear_recycling, home_works, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
@@ -46,18 +47,6 @@ CROP_BLOCKS = (
     "minecraft:carrots",
     "minecraft:potatoes",
     "minecraft:beetroots",
-)
-CROP_ITEMS = (
-    "minecraft:wheat",
-    "minecraft:carrot",
-    "minecraft:potato",
-    "minecraft:beetroot",
-)
-PLANTABLE_ITEMS = (
-    "minecraft:wheat_seeds",
-    "minecraft:carrot",
-    "minecraft:potato",
-    "minecraft:beetroot_seeds",
 )
 _ROLE_OPPORTUNITY_KINDS = frozenset({OpportunityKind.END_SUPPLY, OpportunityKind.NETHER_SUPPLY,
     OpportunityKind.ENCHANTING_XP, OpportunityKind.DIMENSION_ENTRY, OpportunityKind.ENCHANTING_MATERIAL,
@@ -89,6 +78,7 @@ class GameSignals:
     known_farm_location: Optional[Tuple[int, int, int]] = None
     known_portal: bool = False
     free_pack_slots: Optional[int] = None
+    inventory_observed: bool = True
 
     def count(self, item_id: str) -> int:
         """Return an inventory count without trusting value types."""
@@ -170,10 +160,7 @@ class SchedulingDecision:
 
 
 def _unwrap(response: Any) -> Mapping[str, Any]:
-    if not isinstance(response, Mapping):
-        return {}
-    data = response.get("data", response)
-    return data if isinstance(data, Mapping) else {}
+    return observed_data(response) or {}
 
 
 def _position(snapshot: Mapping[str, Any]) -> Tuple[int, int, int]:
@@ -248,8 +235,11 @@ def _family(entity_type: object) -> str:
 
 def collect_game_signals(client: Any, resources: Any, state: Any) -> GameSignals:
     """Collect live scheduling inputs, falling back to fixed priorities on error."""
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     try:
         snapshot = _unwrap(client.transport.dispatch("get_state", {}))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         return GameSignals()
     if not snapshot or snapshot.get("error"):
@@ -257,9 +247,13 @@ def collect_game_signals(client: Any, resources: Any, state: Any) -> GameSignals
 
     try:
         inventory = resources.refresh_inventory()
+        fresh = isinstance(inventory, Mapping) and getattr(resources, "inventory_observed", True) is True
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
-        inventory = getattr(resources, "cached_inventory", {}) or {}
-    inventory = inventory if isinstance(inventory, Mapping) else {}
+        fresh = False
+    if not fresh:
+        inventory = {}
 
     try:
         entities = get_nearby_entities(client, radius=24, raise_on_error=True)
@@ -321,7 +315,7 @@ def collect_game_signals(client: Any, resources: Any, state: Any) -> GameSignals
         world_time=_as_int(snapshot.get("world_time", 0) or 0),
         position=_position(snapshot),
         inventory=dict(inventory),
-        free_pack_slots=getattr(resources, "observed_free_slots", None),
+        inventory_observed=fresh, free_pack_slots=getattr(resources, "observed_free_slots", None) if fresh else None,
         animals=animals,
         adult_animals=adult_animals,
         adult_villagers=villagers,
@@ -455,7 +449,7 @@ class AdaptiveScheduler:
         signals = self.observe()
         completed = tuple(planner.completed_phases())
         role = fleet_role(self.state)
-        if signals.observed:
+        if signals.observed and signals.inventory_observed:
             record_readiness(
                 self.state,
                 signals.inventory,
@@ -466,31 +460,36 @@ class AdaptiveScheduler:
         candidates, focus_reason, role_complete = role_focused_candidates(
             planner.runnable(), planner.objectives, completed, role,
         )
+        candidates, focused = gameplay_plan.focus_frontier(planner, candidates, completed, role)
+        if focused:
+            focus_reason = "dependency of world unlock" if candidates else "awaiting objective recovery"
+
         def utility(candidate):
             score = self.objective_score(candidate, signals)
             trace.phases.append((candidate, score))
             return score
 
         objective = planner.select(candidates, utility=utility)
-        goal = objective.phase if objective is not None and role is FleetRole.BALANCED else None
-        nether_goal = goal is Phase.NETHER_AND_BLAZE
-        hold = ""
-        departing = nether_goal and "nether" not in signals.dimension and signals.count("minecraft:blaze_rod") < 6
-        if departing or goal is Phase.WORLD_UNLOCK:
-            hold = food_opportunity.balanced_prepared_food_hold_reason(signals)
-            if not hold and departing:
-                hold = nether_ward_hold_reason(self.client, self.state, signals.dimension)
-                trace.ward_gate = "held" if hold else "no_hold"
-
+        from .blaze_resupply import requires_trip
+        goal = objective.phase if objective and role is FleetRole.BALANCED else None
+        runtime = self._runtime()
+        plan = gameplay_plan.plan_turn(
+            goal, signals, focused=focused,
+            optional_spent=goal is not None and runtime.get("optional_before_phase") == goal.name,
+            resupply=goal is Phase.WORLD_UNLOCK and requires_trip(self.client, self.state, signals),
+            food_check=food_opportunity.balanced_prepared_food_hold_reason,
+            ward_check=lambda: nether_ward_hold_reason(self.client, self.state, signals.dimension),
+        )
+        goal_reservations.set_goal(self.state, objective.phase if objective else None)
+        trace.plan, trace.ward_gate, hold = plan, plan.ward_gate, plan.hold
         if allows_local_work(role):
-            opportunity = self.select_local_opportunity(
-                signals, completed, role=role, trace=trace, nether_goal=nether_goal,
-                ward_priority=trace.ward_gate == "held",
-                food_hold=bool(hold) and trace.ward_gate != "held",
-            )
+            opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace, plan=plan)
             if opportunity is not None:
                 trace.emit(local=opportunity)
-                return SchedulingDecision(opportunity_result=self.run_local_opportunity(opportunity))
+                start = time.monotonic()
+                outcome = self.run_local_opportunity(opportunity)
+                gameplay_plan.remember_action(runtime, plan, outcome, time.monotonic() - start)
+                return SchedulingDecision(opportunity_result=outcome)
         if hold:
             trace.emit(objective=objective, hold=hold)
             camp_breaker.clear_holds(self.state)
@@ -503,6 +502,7 @@ class AdaptiveScheduler:
             (camp_breaker.note_hold(self.client, self.state, hold_reason) if local_work_blockers(signals) else camp_breaker.clear_holds(self.state))
             return SchedulingDecision(reasons=reasons, role_hold=role_complete)
         camp_breaker.clear_holds(self.state)
+        runtime.pop("optional_before_phase", None)
         self.record_decision(objective, signals)
         contribution = score_phase(objective.phase, signals)
         reasons = contribution.reasons or ("stable graph fallback",)
@@ -535,9 +535,7 @@ class AdaptiveScheduler:
         now: Optional[float] = None,
         role: Optional[FleetRole] = None,
         trace: Optional[DecisionTrace] = None,
-        nether_goal: bool = False,
-        ward_priority: bool = False,
-        food_hold: bool = False,
+        plan: Optional[gameplay_plan.TurnPlan] = None,
     ) -> Optional[LocalOpportunity]:
         """Choose one safe renewable-resource action, if any is useful now."""
         completed_set = set(completed)
@@ -547,6 +545,9 @@ class AdaptiveScheduler:
         if trace is not None:
             trace.now = current_time
         role = FleetRole.BALANCED if role is None else role
+        preparing = plan is not None and plan.allowed is not None
+        if preparing and plan.step == "observe" and not signals.observed:
+            return None
         primary = select_specialty_opportunity(
             client=self.client,
             state=self.state,
@@ -556,16 +557,19 @@ class AdaptiveScheduler:
             current_time=current_time,
             cooldown_ready=self._cooldown_ready,
             allow_recovery=True,
+            recovery_only=preparing and plan.step != "meals",
         )
         specialty_candidates = trace.offers if trace is not None else []
         if primary is not None and primary.kind in (OpportunityKind.SELF_DEFENSE, OpportunityKind.FOOD_RECOVERY):
             return primary
-        # Only departure prerequisites can delay the expedition.
-        if nether_goal and not food_hold:
-            if not ward_priority:
-                return None
+        if preparing and not plan.allowed:
+            return None
+        if preparing and plan.step in ("make_room", "blaze_supply"):
+            return local_upkeep.departure_work(self.client, self.state, signals, current_time,
+                                               self._cooldown_ready, trace, plan)
+        if preparing and plan.step == "gold":
             return local_upkeep.ward_work(self.client, self.state, signals, current_time,
-                                          self._cooldown_ready, trace)
+                                          self._cooldown_ready, trace, plan)
         if primary is not None:
             specialty_candidates.append(replace(primary, assigned_role=role.value))
         specialty_candidates.extend(
@@ -599,13 +603,13 @@ class AdaptiveScheduler:
                     )
         local_upkeep.add_offers(
             specialty_candidates, self.client, self.state, signals, current_time,
-            self._cooldown_ready, trace, food_hold=nether_goal,
+            self._cooldown_ready, trace, plan=plan,
         )
         prioritize_recovery(runtime, specialty_candidates, signals)
         if role is not FleetRole.BALANCED or not signals.safe_for_local_work:
-            return max(specialty_candidates, key=lambda c: c.score) if specialty_candidates else None
+            return gameplay_plan.select_provider(plan, specialty_candidates, runtime)
         candidates = specialty_candidates
-        pairs = {} if nether_goal else signals.animal_pairs()
+        pairs = {} if preparing else signals.animal_pairs()
         for family, pair_count in pairs.items():
             if signals.adult_animals.get(family, 0) >= 8:
                 continue
@@ -619,29 +623,8 @@ class AdaptiveScheduler:
                         animal_type=family,
                     )
                 )
-        crop_location = food_opportunity.reachable_farm_location(signals)
-        crop_reserve = sum(signals.count(item) for item in CROP_ITEMS)
-        plantable = sum(signals.count(item) for item in PLANTABLE_ITEMS)
-        # Low wheat sends the job only to wheat: on a home whose wheat had failed it farmed the carrots (see pack_upkeep).
-        crop_useful = crop_reserve < 32 or (signals.count("minecraft:wheat") < 18 and signals.crop_block == "minecraft:wheat")
-        crop_useful = crop_useful and not pack_upkeep.at_limit(signals.inventory, CROP_ITEMS)
-        if (
-            crop_location is not None
-            and crop_useful
-            and (signals.crop_location is not None or plantable > 0)
-            and self._cooldown_ready(OpportunityKind.CROP_FARM, current_time)
-        ):
-            candidates.append(
-                LocalOpportunity(
-                    OpportunityKind.CROP_FARM,
-                    80 + max(0, 32 - crop_reserve),
-                    "a nearby crop patch can replenish renewable food",
-                    location=crop_location,
-                )
-            )
-        if not candidates:
-            return None
-        return max(candidates, key=lambda candidate: candidate.score)
+        local_upkeep.add_crop_offer(candidates, signals, current_time, self._cooldown_ready)
+        return gameplay_plan.select_provider(plan, candidates, runtime)
 
     def run_local_opportunity(
         self,

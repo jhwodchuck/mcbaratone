@@ -53,8 +53,8 @@ _EVENT_BACKUPS = max(1, int(os.environ.get("MC_EVENT_JOURNAL_BACKUPS", "3")))
 _HISTORY_BYTES = 2 * 1024 * 1024
 _HISTORY_FIELDS = {
     "session_start": "source_revision",
-    "scheduler_decision": "selected decision hold_reason held_phase reserve_before reserve_target gates blaze_rods",
-    "nether_attempt": "blaze_rods",
+    "scheduler_decision": "selected decision goal goal_step seconds_since_progress hold_reason held_phase reserve_before reserve_target gates blaze_rods",
+    "nether_attempt": "blaze_rods goal",
     "blaze_hunt": "blaze_rods",
     "blaze_result": "blaze_rods",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
@@ -65,6 +65,7 @@ _HISTORY_FIELDS = {
     "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
     "job_outcome": "kind outcome detail duration_ms before after",
     "tunnel_corridor_refused": "reason position deviation_m",
+    "tunnel_route_repeat": "position target ores dug raw repeats outcome",
     "tunnel_waypoint": "reason outcome position target beyond returning",
     "base_wall_pass": "scanned checked total placed open_cells gaps unresolved gates lap_done finished stalled first_issue reason",
     "base_light_audit": "checked total unverified remaining placed pending_columns entrance approach coverage measured inferred dark entrance_light",

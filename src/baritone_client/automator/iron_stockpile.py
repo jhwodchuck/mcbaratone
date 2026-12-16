@@ -31,7 +31,7 @@ KEY = "iron_stockpile"
 #: Refill below this many ingots (carried + raw + banked), up to ``TARGET_STOCK``.
 LOW_STOCK = 32
 TARGET_STOCK = 64
-#: Only a verified return with new gold earns the long rest.
+#: Only a verified gold return meeting the ward quota earns the long rest.
 GOLD_TRIP_REST = 7200.0
 GOLD_RETRY = 600.0
 MAX_RAW_PER_TRIP = 48
@@ -535,13 +535,15 @@ def _make_room(client: Any, state: Any) -> int:
     return max(0, int(moved or 0))
 
 
-def _schedule(rec, now, ok, kind, retry_after):
+def _schedule(rec, now, ok, kind, retry_after, *, quota_met=False):
     failures, retry = ("gold_failures", "gold_retry") if kind == "gold" else ("failures", "next_trip")
     streak = 0 if ok else int(rec.get(failures, 0) or 0) + 1
     rec[failures] = streak
     if kind == "gold":
-        if ok:
+        if ok and quota_met:
             rec["gold_next"] = now + GOLD_TRIP_REST
+        elif ok:
+            rec.pop("gold_next", None)  # Productive partial returns keep the short success rest.
         retry_after = GOLD_RETRY
     rec[retry] = now + (SUCCESS_REST if ok else retry_after or FAIL_BACKOFF[min(streak - 1, len(FAIL_BACKOFF) - 1)])
 
@@ -626,9 +628,9 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     rec["last_attempt"] = current
     anchor = _home(state)
 
-    def done(ok: bool, detail: str, *, retry_after: Optional[float] = None):
+    def done(ok: bool, detail: str, *, retry_after: Optional[float] = None, quota_met=False):
         clock = time.time() if now is None and trip.kind == "gold" else current
-        _schedule(rec, clock, ok, trip.kind, retry_after)
+        _schedule(rec, clock, ok, trip.kind, retry_after, quota_met=quota_met)
         after = iron_stock(client, state)
         print(f"IRON SUPPLY: {detail} (stock {before}->{after})")
         return ok, detail, before, after
@@ -774,6 +776,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
               f"{miner.stats.moves} tunnel moves{gold_detail}{'; ' + ward if ward else ''}{return_detail}")
     return done(trip.raw_after > trip.raw_before and returned, detail,
+                quota_met=gold_trip and trip.raw_after >= goal,
                 retry_after=600.0 if reason != "no reachable iron" else None)
 
 

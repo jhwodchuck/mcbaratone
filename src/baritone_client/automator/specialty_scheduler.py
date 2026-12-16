@@ -31,6 +31,7 @@ def select_specialty_opportunity(
     current_time: float,
     cooldown_ready: CooldownReady,
     allow_recovery: bool,
+    recovery_only: bool = False,
 ) -> Optional[LocalOpportunity]:
     """Select work for one primary or temporarily borrowed specialty."""
     if recovery := select_self_defense(signals):
@@ -44,6 +45,8 @@ def select_specialty_opportunity(
         )
         if recovery is not None:
             return recovery
+    if recovery_only:
+        return None
     if role is FleetRole.BALANCED:
         from ..common.food_supply import _base_anchor
         from .local_opportunity import survival_work_allowed
