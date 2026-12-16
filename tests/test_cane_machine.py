@@ -64,6 +64,8 @@ def farm(monkeypatch):
     monkeypatch.setattr(cane.directional, "directional_available", lambda _: True)
     monkeypatch.setattr(cane.directional, "place_directional", facing)
     monkeypatch.setattr(machine_materials, "supply", lambda c, s, n: c.supply.append(n) or True)
+    monkeypatch.setattr(cane, "count_item", lambda c, item: c.carried_cane)
+    client.carried_cane = 1
     monkeypatch.setattr(cane, "open_verified_container", lambda *a, **k: dict(sync_id=3, slots=slots))
     monkeypatch.setattr(cane, "close_container", lambda c: setattr(c, "closed", c.closed + 1))
     return client
@@ -154,3 +156,34 @@ def test_missing_materials_or_unsafe_arrival_stop(farm, monkeypatch):
     monkeypatch.setattr(machine_materials, "supply", lambda *_: False)
     assert "missing" in cane.run(farm, farm.state)[1]
     assert not farm.clicks
+
+
+def test_starter_cane_fetched_only_when_nothing_can_supply_it(farm, monkeypatch):
+    from baritone_client.automator import starter_cane
+
+    calls = []
+    monkeypatch.setattr(machine_materials, "managed_count", lambda s, item: 0)
+    monkeypatch.setattr(starter_cane, "fetch", lambda c, anchor, keep_out: calls.append((anchor, keep_out))
+                        or (c.carried_cane == 0 and setattr(c, "carried_cane", 1)) or (True, "ok"))
+    cane._starter_cane(farm, farm.state, ORIGIN, {cane.CANE: 1})
+    assert calls == []  # already carried
+    farm.carried_cane = 0
+    monkeypatch.setattr(machine_materials, "managed_count", lambda s, item: 3)
+    cane._starter_cane(farm, farm.state, ORIGIN, {cane.CANE: 1})
+    assert calls == []  # a managed home chest holds some
+    monkeypatch.setattr(machine_materials, "managed_count", lambda s, item: 0)
+    cane._starter_cane(farm, farm.state, ORIGIN, {"minecraft:hopper": 1})
+    assert calls == []  # the cane is already planted
+    cane._starter_cane(farm, farm.state, ORIGIN, {cane.CANE: 1})
+    assert calls == [((0, 65, 0), [(13, -2, 15, 3)])]
+
+
+def test_missing_wild_cane_names_the_real_shortage(farm, monkeypatch):
+    from baritone_client.automator import starter_cane
+
+    farm.carried_cane = 0
+    monkeypatch.setattr(machine_materials, "managed_count", lambda s, item: 0)
+    monkeypatch.setattr(starter_cane, "fetch", lambda *a, **k: (False, "no wild cane near home"))
+    ok, detail, *_ = cane.run(farm, farm.state)
+    assert not ok and "no starter cane: no wild cane near home" in detail
+    assert farm.supply == [] and farm.clicks == []

@@ -16,7 +16,7 @@ from ..common.container_reads import _safe_stand, _walk_to_stand, open_verified_
 from ..common.food_supply import _base_anchor, _plots
 from ..common.food_workstation import _fresh_safe_position
 from ..common.harness_ops import close_container
-from ..common.inventory import select_item
+from ..common.inventory import count_item, select_item
 from ..common.storage_catalog import catalog_for
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ..common.utility_circuits import _place_wire, _read
@@ -178,6 +178,22 @@ def _output(client, origin):
         close_container(client)
 
 
+def _starter_cane(client, state, origin, needed):
+    """Nothing else gathers cane: take the starter stalk from a wild patch.
+
+    Skip when the pack or one managed home chest can already supply it.
+    """
+    from . import starter_cane
+    from .machine_materials import managed_count
+
+    if CANE not in needed or count_item(client, CANE) >= needed[CANE] or managed_count(state, CANE) >= needed[CANE]:
+        return
+    x, _, z = origin
+    ok, reason = starter_cane.fetch(client, _base_anchor(state) or origin, keep_out=[(x - 1, z - 2, x + 1, z + 3)])
+    if not ok:
+        raise ValueError(f"no starter cane: {reason}")
+
+
 def run(client, state):
     from .machine_materials import supply
 
@@ -199,6 +215,7 @@ def run(client, state):
             if _call(client, "get_version").get("capabilities", {}).get("utility_blocks_v1") is not True:
                 raise ValueError("guarded block placement unavailable")
             needed = Counter("minecraft:" + item for _, item, _ in PLAN[count:])
+            _starter_cane(client, state, origin, needed)
             if not supply(client, state, needed):
                 raise ValueError("missing machine materials")
         for offset, item, stance in PLAN[count:]:
