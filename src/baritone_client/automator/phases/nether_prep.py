@@ -31,7 +31,9 @@ from ...common.combat_loadout import (
 )
 from ...common.landmark_scanner import import_shared_landmarks
 from ...common.health_recovery import recover_health
+from ...common import piglin_ward
 from ...common.piglin_ward import preserve_returned_ward, put_on_ward
+from ...common.tasks import PacingHoldRequired, PlayerDeathDetected, SurvivalRecoveryRequired
 from ...common.storage_catalog import catalog_for
 from .iron_age_food import recover_food_from_known_sources
 from ...common.nether import (
@@ -679,6 +681,33 @@ class NetherAndBlazeHandler(PhaseHandler):
             return False
         return True
 
+    @staticmethod
+    def _defer_departure(client, state: StateManager) -> bool:
+        """Yield without charging a failed attempt when no durable helmet is worn.
+
+        A craft or equip failure with gold in the pack is transient, but three
+        charged failures abandoned NETHER_AND_BLAZE. Yield as a pacing hold,
+        and let the ward gate give local work a window before the next try.
+        """
+        gold = ingots = None
+        try:
+            ingots = count_item(client, piglin_ward.GOLD)
+            gold = ingots + count_item(client, piglin_ward.RAW_GOLD)
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception:
+            pass
+        print("  Nether departure deferred until a durable golden helmet is worn.")
+        # After repeated deferrals the failure counts again, so a helmet that
+        # can never be made ends in the normal abandon/rearm path.
+        charged = piglin_ward.deferrals_exhausted(state)
+        retry = None if charged else piglin_ward.defer_departure(state)
+        emit_diagnostic("nether_departure_deferred", reason="no durable golden helmet worn",
+                        gold_ingots=ingots, gold_total=gold, retry_at=retry or None, charged=charged)
+        if charged:
+            return False
+        raise PacingHoldRequired("Nether departure deferred: no durable golden helmet worn")
+
     def _enter_nether(self, client, state: StateManager) -> bool:
         # Gold keeps piglins calm; they killed A1 four times in one night when
         # it wore none (see piglin_ward). Storage is only reachable from here.
@@ -686,8 +715,8 @@ class NetherAndBlazeHandler(PhaseHandler):
             put_on_ward(client, state, provision=False)
             return True
         if not put_on_ward(client, state):
-            print("  Nether departure deferred until a durable golden helmet is worn.")
-            return False
+            return self._defer_departure(client, state)
+        piglin_ward.note_departed(state)
         # Try every persisted portal, not just the first. Fleet-observed
         # sightings are recorded with an "active" tag without ever being
         # verified, so one dead coordinate at the head of the list used to

@@ -204,7 +204,10 @@ def remember_action(runtime, plan, outcome, elapsed):
         history = runtime["expedition_actions"] = {}
     prior = history.get(kind.value)
     stalls = prior.get("stalls", 0) if isinstance(prior, dict) else 0
-    progressed = outcome.success and outcome.after > outcome.before
+    # A tidy reports the missing slots, which shrink on success.
+    shrinks = kind is Kind.PACK_UPKEEP
+    progressed = (outcome.success is True and type(outcome.before) is int and type(outcome.after) is int
+                  and (outcome.before - outcome.after if shrinks else outcome.after - outcome.before) > 0)
     history[kind.value] = {
         "stalls": 0 if progressed else min(8, 1 + (stalls if type(stalls) is int else 0)),
         "elapsed_ms": max(0, int(elapsed * 1000)),

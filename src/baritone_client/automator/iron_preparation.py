@@ -48,7 +48,7 @@ def _report_capacity(client, required):
         pass  # Telemetry must not change trip admission.
 
 
-def prepare_iron_inventory(client, state):
+def prepare_iron_inventory(client, state, room=None):
     """Bank surplus food, retrieve stone locally, then verify space and tool."""
     from ..common.home_respawn import WOOL_ITEMS, withdraw_from_home_containers
     from ..common.inventory import deposit_excess_to_chest, drop_items, get_inventory, resolve_storage_location
@@ -68,10 +68,11 @@ def prepare_iron_inventory(client, state):
         "minecraft:bell", "minecraft:leaf_litter", "minecraft:raw_copper",
     }
 
+    room = ROOM_WANTED if room is None else room
     anchor = _home(state)
     if anchor is None:
         return "no home anchor for inventory preparation"
-    if free_slots(client) < ROOM_WANTED:
+    if free_slots(client) < room:
         from .spent_gear import bank_spent_gear_at_home
 
         # Retired armour and spent tools are dead weight. Bank them first, in
@@ -80,10 +81,10 @@ def prepare_iron_inventory(client, state):
         bank_spent_gear_at_home(client, state, anchor)
     # Surplus seeds are thrown, not banked: they filled every home chest.
     # The trip leaves right after, so the thrown stacks despawn unvisited.
-    if free_slots(client) < ROOM_WANTED:
+    if free_slots(client) < room:
         shed_surplus_seeds(client, SEED_CARRY_CAP)
-    if free_slots(client) < ROOM_WANTED:
-        compact_home_stacks(client, anchor, ROOM_WANTED)
+    if free_slots(client) < room:
+        compact_home_stacks(client, anchor, room)
     chest = resolve_storage_location(client, state=state, verify=True)
     if chest is not None and (
         hypot(chest[0] - anchor[0], chest[2] - anchor[2]) > 32
@@ -95,7 +96,7 @@ def prepare_iron_inventory(client, state):
         "minecraft:cobblestone": 64,
         "minecraft:wheat_seeds": SEED_CARRY_CAP,
     }
-    if free_slots(client) < ROOM_WANTED:
+    if free_slots(client) < room:
         inventory = get_inventory(client)  # Unknown inventory must abort before banking.
         # The furnace job can leave an entire stack of copper in the pack.
         # Bank it only under pressure and with the full iron reserve carried.
@@ -105,7 +106,7 @@ def prepare_iron_inventory(client, state):
         planks = [item for item in PLANK_ITEMS if inventory.get(item, 0) > 0]
         if planks:
             retains[max(planks, key=lambda item: inventory[item])] = 4
-    if chest is not None and free_slots(client) < ROOM_WANTED and deposit_allowed(client, state, chest):
+    if chest is not None and free_slots(client) < room and deposit_allowed(client, state, chest):
         try:
             deposit_excess_to_chest(
                 client, chest, deposit_items=prep_bank_items,
@@ -123,21 +124,21 @@ def prepare_iron_inventory(client, state):
         restore_kit(client)
     if not has_mining_pickaxe(client):
         return "no durable stone-or-better pickaxe for iron"
-    if free_slots(client) < ROOM_WANTED:
+    if free_slots(client) < room:
         from .mining_storage import bank_home_excess
 
-        bank_home_excess(client, state, anchor, ROOM_WANTED, prep_bank_items, retains)
+        bank_home_excess(client, state, anchor, room, prep_bank_items, retains)
         # A partial deposit can turn two oversized stacks into one stack's
         # worth. Recheck the player inventory before purging any chest.
-        if free_slots(client) < ROOM_WANTED:
-            compact_home_stacks(client, anchor, ROOM_WANTED)
-    if free_slots(client) < ROOM_WANTED:
+        if free_slots(client) < room:
+            compact_home_stacks(client, anchor, room)
+    if free_slots(client) < room:
         from .spoil_purge import purge_home_spoil
 
         # The trip is about to leave: spoil thrown out of full home chests
         # despawns while the bot is away, and the freed slots take the
         # carried surplus (live A1 2026-10-21: four stacks of carrots).
-        for purged in purge_home_spoil(client, state, anchor, ROOM_WANTED - free_slots(client) + 2):
+        for purged in purge_home_spoil(client, state, anchor, room - free_slots(client) + 2):
             if not deposit_allowed(client, state, purged):
                 continue
             try:
@@ -147,15 +148,15 @@ def prepare_iron_inventory(client, state):
                 )
             except CommandError as exc:
                 print(f"IRON PREPARATION: purged chest interaction rejected ({exc})")
-    if free_slots(client) < ROOM_WANTED:
+    if free_slots(client) < room:
         from .mining_storage import bank_mining_overflow
 
-        bank_mining_overflow(client, state, anchor, ROOM_WANTED, prep_bank_items, retains)
-    if free_slots(client) < ROOM_WANTED:
-        compact_home_stacks(client, anchor, ROOM_WANTED)
-    if free_slots(client) < ROOM_WANTED:
+        bank_mining_overflow(client, state, anchor, room, prep_bank_items, retains)
+    if free_slots(client) < room:
+        compact_home_stacks(client, anchor, room)
+    if free_slots(client) < room:
         throw_clutter(client)  # eggs may hatch chicks; snowballs just go
-    missing = ROOM_WANTED - free_slots(client)
+    missing = room - free_slots(client)
     if missing > 0:
         # Full home chests left ~350 trips refused for space; plain spoil is
         # cheaper to dig again than another day without iron. Keep the
@@ -166,7 +167,7 @@ def prepare_iron_inventory(client, state):
             client, sorted(set(DIGGING_JUNK) | LAST_RESORT_JUNK | set(wool[1:]) | {"minecraft:wheat_seeds"}),
             max_stacks=missing, retain_counts=retains,  # seeds keep SEED_CARRY_CAP
         )
-    _report_capacity(client, ROOM_WANTED)
-    if free_slots(client) < ROOM_WANTED:
+    _report_capacity(client, room)
+    if free_slots(client) < room:
         return "not enough verified inventory space for iron"
     return ""

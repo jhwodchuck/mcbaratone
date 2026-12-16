@@ -95,7 +95,7 @@ def note_retries(runtime, result, prior, delta):
 def prioritize_recovery(runtime, offers, signals):
     """Reorder only already eligible jobs. Preserve urgent food and kit work."""
     from dataclasses import replace
-    from .iron_stockpile import ROOM_WANTED
+    from .iron_stockpile import GOLD_ROOM_WANTED, ROOM_WANTED
 
     free = getattr(signals, "free_pack_slots", None)
     if (type(free) is not int or not 0 <= free <= 36 or not signals.safe_for_local_work
@@ -103,10 +103,16 @@ def prioritize_recovery(runtime, offers, signals):
         return
     # A due trip includes its own preparation. Give it a turn if the
     # dedicated unload could not improve on its previous result.
-    retry_trip = free >= ROOM_WANTED or runtime.get("space_tried") is True
+    # A gold trip is admitted with less room than an iron trip.
+    tried = runtime.get("space_tried") is True
+
+    def admitted(kind):
+        return tried or free >= (GOLD_ROOM_WANTED if kind == "gold_trip" else ROOM_WANTED)
+
+    retry_trip = tried or any(offer.kind.value in _MINING and admitted(offer.kind.value) for offer in offers)
     for index, offer in enumerate(offers):
         kind = offer.kind.value
-        if ((retry_trip and kind in _MINING) or
+        if ((retry_trip and kind in _MINING and admitted(kind)) or
                 (not retry_trip and kind == "pack_upkeep" and offer.target_item == "pack_space")):
             offers[index] = replace(offer, score=max(193, offer.score),
                                     reason=f"repeated mining space refusals, {offer.reason}")
