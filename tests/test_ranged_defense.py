@@ -27,6 +27,11 @@ def _threat(kind="skeleton", distance=12.0, see=True, entity_id=7):
     (_threat(distance=ranged.MAX_RANGE + 0.1), [], STATE, "out of bow range"),
     (_threat("creeper", 9.9), [], STATE, "out of bow range"),
     (_threat("creeper", 10.0), [], STATE, ""),
+    (_threat("blaze", 12.0), [], STATE, ""),
+    (_threat("ghast", 12.0), [], STATE, ""),
+    (_threat("ghast", 9.0), [], STATE, "out of bow range"),
+    (_threat("ghast", 12.0), [_threat("zombie", 6.0)], STATE, "flying target is not isolated"),
+    (_threat("blaze", 12.0), [], dict(STATE, eyes_in_water=True), "underwater"),
     (_threat(see=False), [], STATE, "no line of sight"),
     (_threat(see=None), [], STATE, "no line of sight"),
     (_threat(), [], dict(STATE, health=13.9), "health too low"),
@@ -71,6 +76,13 @@ def test_a_safe_shot_spends_the_tick_and_a_kill_collects_drops(bow):
     assert _shoot(bow, client) and bow.fired == [7, 7]
     assert bow.collected == [{"x": 14.0, "y": 64, "z": 0}]
     assert bow.outcomes == ["damage_observed", "target_dead"]
+
+
+def test_airborne_ranged_threat_never_starts_loot_pursuit(bow):
+    bow.entity = {"id": 7, "health": 0}
+    assert _shoot(bow, SimpleNamespace(), _threat("blaze", 12.0))
+    assert bow.outcomes == ["target_dead"]
+    assert bow.collected == []
 
 
 @pytest.mark.parametrize("entity,outcome", [
@@ -146,6 +158,29 @@ def test_no_bow_or_a_refused_shot_falls_back_to_evading(bow, monkeypatch):
     assert not _shoot(bow, SimpleNamespace())
 
 
+def test_ranged_preflight_and_ambiguous_dispatch_are_distinct(bow, monkeypatch):
+    client = SimpleNamespace(transport=bow.transport)
+    primary = _threat()
+    decision = SimpleNamespace(primary=primary)
+    args = (client, decision, [primary], STATE)
+    bow.ready = False
+    assert ranged.try_ranged_defense(*args) is False
+    bow.ready = True
+    monkeypatch.setattr(combat_ranged, "fire_best_ranged_attack", lambda *_a: False)
+    for _ in range(ranged.MAX_SHOTS_WITHOUT_PROGRESS):
+        assert ranged.try_ranged_defense(*args) is None
+    assert ranged.try_ranged_defense(*args) is False
+
+
+def test_ranged_prefers_measured_bow_and_preserves_legacy_fallback():
+    legacy = {"id": "minecraft:bow", "count": 1, "slot": 0}
+    measured = dict(legacy, slot=1, max_damage=384, damage=4)
+    arrow = {"id": "minecraft:arrow", "count": 1, "slot": 2}
+    choose = combat_ranged._find_ranged_item
+    assert choose([legacy, measured, arrow], allow_throwables=False)[0] == measured
+    assert choose([legacy, arrow], allow_throwables=False)[0] == legacy
+
+
 def test_each_target_gets_a_bounded_number_of_arrows(bow):
     client = SimpleNamespace()
     for _ in range(ranged.MAX_ARROWS_PER_TARGET):
@@ -164,7 +199,7 @@ def _defend(monkeypatch, shoot_result):
     fled, shots = [], []
     monkeypatch.setattr(combat, "escape_water_if_submerged", lambda *_a: False)
     monkeypatch.setattr(combat, "run_away", lambda _c, threat: fled.append(threat["id"]) or True)
-    monkeypatch.setattr(ranged, "shoot_instead_of_evading",
+    monkeypatch.setattr(ranged, "try_ranged_defense",
                         lambda _c, decision, _a, _s: shots.append(decision.mode.value) or shoot_result)
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: {}),
                              _mcbaratone_defense_runtime=DefenseRuntime())

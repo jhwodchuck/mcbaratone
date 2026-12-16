@@ -6,6 +6,7 @@ from typing import Callable, Optional
 
 from . import nether as api
 from .combat_action import exclusive_combat_action
+from .combat_interruption import RouteInterruption
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -68,22 +69,25 @@ def execute_nether_travel(
     x, y, z = int(target[0]), int(target[1]), int(target[2])
     deadline = time.time() + timeout
     interval = max(0.1, float(defense_check_interval))
+    payload = {"x": x, "y": y, "z": z, "radius": int(radius)}
+
     try:
-        client.transport.dispatch(
-            "goto", {"x": x, "y": y, "z": z, "radius": int(radius)}
-        )
+        client.transport.dispatch("goto", payload)
     except Exception as exc:
         api.logger.warning("Travel dispatch failed: %s", exc)
         return False
 
+    interruption = RouteInterruption(client, "nether_goto", payload)
     best_distance = math.inf
     stalled = 0
     egress_attempted = False
     while time.time() < deadline:
         try:
             state = api._unwrap(client.transport.dispatch("get_state", {}))
+            if not interruption.accepts(state):
+                return False
             from .combat import survival_tick
-            from .navigation import run_navigation_defense
+            from .navigation import _verified_navigation_state, run_navigation_defense
 
             if survival_tick(client, state):
                 client.transport.dispatch("cancel", {})
@@ -95,7 +99,19 @@ def execute_nether_travel(
                 time.sleep(min(interval, max(0.0, deadline - time.time())))
                 continue
             if defense:
-                client.transport.dispatch("cancel", {})
+                if interruption.recover(
+                    state, permitted=on_defense is None,
+                    within_deadline=lambda: time.time() < deadline,
+                    verify=_verified_navigation_state,
+                    route_safe=lambda fresh: not require_nether or nether_position(fresh) is not None,
+                ):
+                    best_distance = math.inf
+                    stalled = 0
+                    continue
+                if on_defense is not None:
+                    with exclusive_combat_action(client, blocking=False) as acquired:
+                        if acquired:
+                            client.transport.dispatch("cancel", {})
                 return False
         except (PlayerDeathDetected, SurvivalRecoveryRequired):
             try:

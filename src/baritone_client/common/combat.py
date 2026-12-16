@@ -12,6 +12,9 @@ from .food_recovery import (
     must_hold_for_critical_food,
 )
 from .combat_targeting import matches_requested_mob
+from .combat_director import (
+    TacticalStrategy, observe_threats, record_strategy, strategy_for, try_evade_alternatives,
+)
 from .combat_intent import exclude_authorized_threats
 from .combat_loadout import equip_expedition_shield
 from .combat_action import dispatch_held_item_use, exclusive_client_function
@@ -199,6 +202,7 @@ def safe_combat(
     purpose: Optional[str] = None,
     source: str = "safe_combat",
     target_metadata: Optional[Dict[str, Any]] = None,
+    shielded_blaze: bool = False,
 ) -> bool:
     """Fight one target through the supervised cooldown-aware melee loop."""
     from .combat_intent import CombatIntent, combat_intent
@@ -219,6 +223,7 @@ def safe_combat(
             abort_on_other_hostiles,
             tracking_radius,
             no_retreat,
+            **({"shielded_blaze": True} if shielded_blaze else {}),
         )
 
 def _approach_aquatic_food(
@@ -1488,13 +1493,16 @@ def defend_or_flee(
     )
     from .standoff import hold_alerts
     from .buried_creeper import check_buried_creeper
-    from .ranged_defense import shoot_instead_of_evading
     decision = hold_alerts(client, decision, state, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
         decision = check_villager_descent(client, decision, snapshot, assessments)
     runtime.transition(decision.mode, decision.reason)
     combat_telemetry.record_defense_decision(client, decision, state, threats)
+    observe_threats(client, assessments)
+    strategy = strategy_for(decision, shielded_blaze=shielded_blaze)
+    if decision.mode is not DefenseMode.EVADE:
+        record_strategy(client, strategy, decision, "selected")
 
     if decision.mode in (DefenseMode.CLEAR, DefenseMode.ALERT):
         return False
@@ -1519,11 +1527,14 @@ def defend_or_flee(
             client, snapshot, primary, assessments, runtime, defend_or_flee,
             allow_safe_recovery_movement):
             return True
-        if shoot_instead_of_evading(client, decision, assessments, state):
+        if try_evade_alternatives(client, decision, assessments, state, snapshot):
             return True
         threat_id = primary.entity.get("id")
+        record_strategy(client, strategy, decision, "selected")
+        record_strategy(client, strategy, decision, "attempted")
         escaped = run_away(client, primary.entity)
         runtime.record_evade_result(threat_id, escaped)
+        record_strategy(client, strategy, decision, "escaped" if escaped else "failed")
         if escaped:
             runtime.hold_recovery(8.0)
             return True
@@ -1534,6 +1545,7 @@ def defend_or_flee(
             runtime,
             equip_weapon=equip_best_weapon, fight=_fight_defensive_target,
         ):
+            record_strategy(client, TacticalStrategy.CORNERED, decision, "handled")
             return True
         if not runtime.should_escalate_to_combat(threat_id):
             # The attacker is still present. Recovery hysteresis after a failed escape made the bot
@@ -1549,6 +1561,7 @@ def defend_or_flee(
             relocate=_relocate_away_from,
             fight=_fight_defensive_target,
         ):
+            record_strategy(client, TacticalStrategy.CORNERED, decision, "handled")
             return True
         # Failed evasion permits in-place last-resort defense, not pursuit.
         print(
@@ -1556,6 +1569,8 @@ def defend_or_flee(
             f"{primary.entity.get('type')}; defending in place as a last resort"
         )
         # Allow adjacent strikes even below the ordinary retreat floor.
+        record_strategy(client, TacticalStrategy.CORNERED, decision, "selected")
+        record_strategy(client, TacticalStrategy.CORNERED, decision, "attempted")
         defeated = fight_without_pursuit(
             client,
             _fight_defensive_target,
@@ -1565,20 +1580,25 @@ def defend_or_flee(
             # hostile is nearby simply recreated the same no-op loop in crowded caves.
             abort_on_other_hostiles=False,
         )
+        record_strategy(
+            client, TacticalStrategy.CORNERED, decision, "defeated" if defeated else "failed",
+        )
         if defeated:
             runtime.record_evade_result(threat_id, True)
             runtime.hold_recovery(6.0)
         return True
 
+    record_strategy(client, strategy, decision, "attempted")
     defeated = _fight_defensive_target(
         client,
         primary.entity,
         **(
-            {"no_retreat": True, "abort_on_other_hostiles": False}
+            {"no_retreat": True, "abort_on_other_hostiles": False, "shielded_blaze": True}
             if shielded_blaze
             else {"retreat_health": 12.0, "abort_on_other_hostiles": True}
         ),
     )
+    record_strategy(client, strategy, decision, "defeated" if defeated else "failed")
     escaped = False
     if not defeated:
         escape_target = primary.entity
@@ -1590,7 +1610,13 @@ def defend_or_flee(
             )
             if updated:
                 escape_target = updated[0].entity
+        record_strategy(client, TacticalStrategy.ESCAPE, decision, "selected", target=escape_target)
+        record_strategy(client, TacticalStrategy.ESCAPE, decision, "attempted", target=escape_target)
         escaped = run_away(client, escape_target)
+        record_strategy(
+            client, TacticalStrategy.ESCAPE, decision, "escaped" if escaped else "failed",
+            target=escape_target,
+        )
     runtime.record_melee_result(primary.entity.get("id"), defeated or escaped)
     runtime.hold_recovery(6.0 if defeated else 10.0)
     return True

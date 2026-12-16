@@ -1,9 +1,15 @@
 """Replay synthetic combat journal and blackbox records offline."""
 
 import json
+from collections import deque
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
-from baritone_client.common.combat_report import main, report
+from baritone_client import observability
+from baritone_client.common.combat_director import TacticalStrategy, record_strategy
+from baritone_client.common.combat_interruption import RouteInterruption
+from baritone_client.common.combat_report import _read_records, main, report
+from baritone_client.common.combat_telemetry import get_combat_telemetry
 
 
 def event(name, timestamp, encounter="fight", session="run", **fields):
@@ -161,3 +167,103 @@ def test_out_of_range_health_and_duration_do_not_break_replay():
     encounter, = summary["encounters"]
     assert encounter["minimum_sampled_player_health"] is None
     assert summary["completed_duration_count"] == 0
+
+
+def test_tactical_replay_keeps_selection_attempt_and_verified_observation_distinct():
+    def strategy(timestamp, name, outcome):
+        return event(
+            "combat_action", timestamp, action="tactical_strategy",
+            strategy=name, outcome=outcome, target={"type": "blaze"},
+        )
+
+    verified = strategy(108, "cover", "verified")
+    summary = report([
+        event("combat_start", 100, player={"health": 16}),
+        strategy(101, "ranged", "selected"),
+        strategy(102, "ranged", "attempted"),
+        event("combat_action", 103, action="ranged_attack_observation", outcome="target_disappeared"),
+        strategy(104, "ranged", "handled"),
+        strategy(105, "cover", "selected"),
+        strategy(106, "cover", "attempted"),
+        event("combat_damage", 107, damage=2),
+        verified,
+        verified,
+        strategy(109, None, "selected"),
+        strategy(110, "escape", "selected"),
+        event("combat_end", 111, outcome="area_clear"),
+    ])
+    assert summary["tactical_strategy_outcomes"] == {
+        "ranged": {"selected": 1, "attempted": 1, "handled": 1},
+        "cover": {"selected": 1, "attempted": 1, "verified": 1},
+        "unknown": {"selected": 1},
+        "escape": {"selected": 1},
+    }
+    assert summary["observed_tactical_strategy_switches"] == 1
+    assert summary["outcomes"] == {"area_clear": 1}
+    assert summary["observed_player_health_loss"] == 2
+    assert summary["action_outcomes"]["ranged_attack_observation"] == {"target_disappeared": 1}
+
+
+def test_work_interruption_replay_retains_resumption_after_combat_ends():
+    def transition(timestamp, interruption_id, outcome, route="goto"):
+        return event(
+            "combat_work_interruption", timestamp, encounter=None,
+            interruption_id=interruption_id, route=route, outcome=outcome,
+        )
+
+    resumed = transition(107, "trip-1", "resumed")
+    summary = report([
+        transition(99, "earlier", "interrupted"),
+        event("combat_start", 101),
+        transition(102, "trip-1", "interrupted"),
+        transition(103, "earlier", "resumed"),
+        event("combat_end", 105, outcome="area_clear"),
+        resumed,
+        resumed,
+        transition(108, "trip-2", "interrupted", route="nether_goto"),
+        transition(109, "trip-2", "abandoned", route="nether_goto"),
+        transition(110, "trip-3", "interrupted"),
+        transition(111, None, None),
+    ], since=100)
+    assert summary["work_interruption_transitions_by_route"] == {
+        "goto": {"interrupted": 2, "resumed": 2, "unknown": 1},
+        "nether_goto": {"interrupted": 1, "abandoned": 1},
+    }
+    assert summary["observed_work_interruption_lifecycles"] == {
+        "resumed": 1, "abandoned": 1,
+        "missing_interrupted_record": 1, "no_terminal_record": 1,
+    }
+    assert summary["uncorrelated_work_interruption_records"] == 1
+    assert len(summary["encounters"]) == 1
+
+
+def test_runtime_tactics_and_interruption_survive_journal_serialization(tmp_path, monkeypatch):
+    monkeypatch.setattr(observability, "_OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(observability, "_RECENT_EVENTS", deque(maxlen=4000))
+    client = SimpleNamespace(transport=SimpleNamespace())
+    recorder = get_combat_telemetry(client)
+    recorder.begin_encounter(source="defend_or_flee", purpose="hostile_defense")
+    encounter_id = recorder.encounter_id
+    decision = SimpleNamespace(reason="ranged threat", primary=None)
+    record_strategy(client, TacticalStrategy.COVER, decision, "selected")
+    record_strategy(client, TacticalStrategy.COVER, decision, "attempted")
+    recorder.end_encounter(outcome="area_clear")
+
+    route = RouteInterruption(client, "goto", {"x": 4, "y": 65, "z": 8})
+    assert not route.recover(
+        {}, permitted=False, within_deadline=lambda: True,
+        verify=lambda state: state, route_safe=lambda state: True,
+    )
+
+    records = list(_read_records([tmp_path / "telemetry" / "events.jsonl"]))
+    strategy, = [row for row in records if row.get("outcome") == "selected"]
+    assert strategy["strategy"] == "cover"
+    assert strategy["encounter_id"] == encounter_id
+    interruptions = [row for row in records if row["event"] == "combat_work_interruption"]
+    assert len(interruptions) == 2
+    assert {row["session_id"] for row in interruptions} == {strategy["session_id"]}
+    assert len({row["interruption_id"] for row in interruptions}) == 1
+    summary = report(records)
+    assert summary["tactical_strategy_outcomes"] == {"cover": {"selected": 1, "attempted": 1}}
+    assert summary["observed_work_interruption_lifecycles"] == {"abandoned": 1}
+    assert summary["uncorrelated_work_interruption_records"] == 0

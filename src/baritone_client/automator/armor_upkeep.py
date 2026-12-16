@@ -364,6 +364,24 @@ def armor_work_allowed(signals: Any) -> bool:
     return float(getattr(signals, "health", 0.0) or 0.0) >= ARMOR_MIN_HEALTH
 
 
+def _can_replace_shield(client: Any) -> bool:
+    from ..common.combat_loadout import observe_combat_readiness
+
+    readiness = observe_combat_readiness(client, snapshot={})
+    return readiness.durable_shield_available is False and readiness.shield_materials_carried
+
+
+def _replace_shield(client: Any) -> Tuple[bool, str, int, int]:
+    from ..common.combat_loadout import SHIELD, expedition_shield_status
+
+    if not _can_replace_shield(client):
+        return False, "shield work no longer needed or materials unavailable", 0, 0
+    craft(client, SHIELD, 1)
+    shield = expedition_shield_status(client)
+    ready = shield is not None and (shield[0] or shield[1] is not None)
+    return ready, "durable shield observed" if ready else "shield craft unverified", 0, int(ready)
+
+
 def select_armor_opportunity(
     client: Any, signals: Any, cooldown_ready: bool, state: Any = None
 ):
@@ -409,8 +427,13 @@ def select_armor_opportunity(
             f"{len(worn_out)} armour piece(s) nearly broken with replacement ingots available",
         )
     if worn >= TARGET_ARMOR_PIECES:
+        from ..common.combat_loadout import SHIELD
         from .weapon_upkeep import sword_upgrade_target
 
+        if getattr(signals, "safe_for_local_work", False) and _can_replace_shield(client):
+            return LocalOpportunity(
+                OpportunityKind.ARMOR_UPKEEP, 175, "craft a durable shield", target_item=SHIELD
+            )
         if target := sword_upgrade_target(client):
             name = target.split(":")[1].replace("_", " ")
             return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 175, f"fully armoured; can craft {name}")
@@ -437,6 +460,10 @@ def select_armor_opportunity(
 
 
 def run_opportunity(client: Any, state: Any, opportunity: LocalOpportunity):
+    from ..common.combat_loadout import SHIELD
+
+    if opportunity.target_item == SHIELD:
+        return _replace_shield(client)
     if opportunity.target_item == COPPER:
         from .copper_supply import restock
 

@@ -55,3 +55,59 @@ acceptance requires a disposable, explicitly authorized test world; see the
 verified survival, task resumptions, actual loot or objective progress, and
 encounter outcomes before accepting a tactical change. Offline tests do not
 establish a live combat win rate.
+
+## Tactical action selection
+
+The tactical director builds on the shared defense decision; it does not
+replace its threat classifier or authorize offensive objectives. It records
+strategy selection, attempted actions, and their outcomes separately. A mob
+profile orders candidate interventions; each action independently checks
+fresh evidence and may decline. Unknown, boss, or otherwise unsupported
+threats retain the established conservative evasion and recovery behavior.
+
+- **Melee and shielded approach:** retain supervised targeting, cooldowns,
+  retreat thresholds, and the isolated-blaze exception. The latter is bounded
+  by live health, equipment and additional-threat checks during the fight.
+- **Ranged:** ordinary ranged defense retains its range, armor, health and
+  arrow budgets. An isolated flying target (blaze or ghast) may be shot from
+  range, but the bot does not pursue its drops through unverified terrain.
+- **Shield guard:** a short, exclusive offhand hold is available only for
+  qualified blockable threats. It requires measured equipment, safe footing,
+  fresh threat evidence and post-intervention observation; it does not
+  establish that projectile damage was blocked.
+- **Cover:** a one-block same-level step behind observed full terrain is
+  available for an isolated visible ranged attacker. The route uses restricted
+  movement settings (no breaking, placing, sprinting, parkour or falling),
+  requires safe support and clear foot/head space, and verifies arrival and
+  lost line of sight. This is not general terrain planning or a shelter builder.
+- **Escape and cornered defense:** preserve the existing conservative fallback
+  when an intervention is ineligible, unsuccessful, or unverified. A successful
+  short intervention is not proof that the encounter ended.
+
+Equipment upkeep favors durable carried combat equipment; an emergency melee
+weapon can still be used when no durable alternative exists. Shield replacement
+uses verified carried ingredients and observes the resulting shield. Bow upkeep
+uses measured durability rather than merely counting bows.
+
+### Interrupted routes
+
+A supervised three-dimensional coordinate route or Nether travel route can
+replan its original goal once after a canonical defense interruption and only while its original
+deadline remains open. A fresh, complete observation must establish the same
+world/player scope, healthy and fed grounded footing, bounded displacement,
+no active path or nearby assessed threats, and applicable route guards.
+Column-only chat goals and custom defense callbacks remain abort-only. A resumed
+dispatch requires an acknowledged new goal identity; it is not arrival or
+objective completion, and never resumes arbitrary mining, crafting, building,
+or inventory mutations. Those callers still own their task postconditions.
+
+### Measuring tactics
+
+The offline report exposes `tactical_strategy_outcomes`,
+`observed_tactical_strategy_switches`, and the observed route interruption
+transitions and lifecycles. Selections, attempts, handled actions, verified
+outcomes and failures are distinct; do not infer kills or prevented damage
+from a handled action. An interruption may be abandoned, resumed, or open in
+a partial journal. A resume is evidence that a route was replanned, not that
+it ultimately reached its goal. This report supports before/after comparisons
+without interpreting missing data as success.

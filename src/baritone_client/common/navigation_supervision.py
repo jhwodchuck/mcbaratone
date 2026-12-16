@@ -11,6 +11,8 @@ import time
 
 from .tasks import PlayerDeathDetected
 from .home_surface import below_home_surface, home_route_floor, protect_home_route
+from .combat_action import exclusive_combat_action
+from .combat_interruption import RouteInterruption
 
 
 _NO_MOVEMENT_TIMEOUT_SECONDS = 30.0
@@ -115,13 +117,20 @@ def _sleep_until(navigation, seconds: float, deadline: float) -> None:
 def _navigation_timeout(client, cancelled, last_state, defense_deferred: bool) -> bool:
     if not defense_deferred:
         return _end_navigation(client, cancelled, "timeout", last_state=last_state)
-    from .combat_action import exclusive_combat_action
-
     with exclusive_combat_action(client, blocking=False) as acquired:
         if acquired:
             return _end_navigation(client, cancelled, "timeout", last_state=last_state)
         _finish_navigation(client, "unknown", {"requested_outcome": "timeout"})
         return False
+
+
+def _defense_abort(client, cancelled, state, on_defense) -> bool:
+    if on_defense is not None:
+        with exclusive_combat_action(client, blocking=False) as acquired:
+            if acquired:
+                return _end_navigation(client, cancelled, "defense_abort", last_state=state)
+    _finish_navigation(client, "defense_abort", {"cancel_status": "unverified"})
+    return False
 
 
 @protect_home_route(safe_movement=True)
@@ -163,7 +172,11 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
         payload = {"x": x, "y": y, "z": z}
         if int(radius) > 0:
             payload["radius"] = int(radius)
-        navigation._dispatch_indeterminate_goal(client, "goto", payload)
+        def dispatch_goal():
+            navigation._dispatch_indeterminate_goal(client, "goto", payload)
+
+        dispatch_goal()
+        interruption = RouteInterruption(client, "goto", payload)
         goal_active = True
         state_window = navigation._VerifiedStateWindow(initial_state)
         deadline = navigation.time.monotonic() + max(0.0, float(timeout))
@@ -184,6 +197,9 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
             if state is None:
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
+            if not interruption.accepts(state):
+                _finish_navigation(client, "unknown", {"requested_outcome": "world_or_player_changed"})
+                return False
             last_state = state
             if route_guard and not route_guard(state):
                 return _end_navigation(client, cancelled, "route_guard_abort", last_state=state)
@@ -204,7 +220,19 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
             if defense:
-                return _end_navigation(client, cancelled, "defense_abort", last_state=state)
+                if interruption.recover(
+                    state, permitted=on_defense is None,
+                    within_deadline=lambda: navigation.time.monotonic() < deadline,
+                    verify=navigation._verified_navigation_state,
+                    route_safe=lambda fresh: (
+                        (route_guard is None or route_guard(fresh))
+                        and not below_home_surface(home_guard, fresh["block_position"], client)
+                    ),
+                ):
+                    last_position = None
+                    idle_unpathing_checks = 0
+                    continue
+                return _defense_abort(client, cancelled, state, on_defense)
             position = state["block_position"]
             px, py, pz = position["x"], position["y"], position["z"]
             distance = ((px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2) ** 0.5
@@ -275,7 +303,11 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
         home_guard = home_route_floor(client, x, anchor[1] if anchor else initial_y, z)
         if below_home_surface(home_guard, initial_state["block_position"], client):
             return False  # A column goal cannot prove upward egress.
-        navigation._dispatch_indeterminate_goal(client, "chat", {"message": f"#goto {x} {z}"})
+        def dispatch_goal():
+            navigation._dispatch_indeterminate_goal(client, "chat", {"message": f"#goto {x} {z}"})
+
+        dispatch_goal()
+        interruption = RouteInterruption(client, "goto_xz", {"x": x, "z": z})
         goal_active = True
         state_window = navigation._VerifiedStateWindow(initial_state)
         deadline = navigation.time.monotonic() + max(0.0, float(timeout))
@@ -294,6 +326,9 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
             if state is None:
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
+            if not interruption.accepts(state):
+                _finish_navigation(client, "unknown", {"requested_outcome": "world_or_player_changed"})
+                return False
             last_state = state
             if route_guard and not route_guard(state):
                 return _end_navigation(client, cancelled, "route_guard_abort", last_state=state)
@@ -310,7 +345,19 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
             if defense:
-                return _end_navigation(client, cancelled, "defense_abort", last_state=state)
+                if interruption.recover(
+                    state, permitted=on_defense is None,
+                    within_deadline=lambda: navigation.time.monotonic() < deadline,
+                    verify=navigation._verified_navigation_state,
+                    route_safe=lambda fresh: (
+                        (route_guard is None or route_guard(fresh))
+                        and not below_home_surface(home_guard, fresh["block_position"], client)
+                    ),
+                ):
+                    last_position = None
+                    idle_unpathing_checks = 0
+                    continue
+                return _defense_abort(client, cancelled, state, on_defense)
             position = state["block_position"]
             px, pz = float(position["x"]), float(position["z"])
             distance = math.hypot(px - x, pz - z)
