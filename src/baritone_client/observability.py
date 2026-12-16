@@ -65,6 +65,7 @@ _HISTORY_FIELDS = {
     "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
     "job_outcome": "kind outcome detail duration_ms before after",
     "tunnel_corridor_refused": "reason position deviation_m",
+    "tunnel_route_repeat": "position target ores dug raw repeats outcome",
     "tunnel_waypoint": "reason outcome position target beyond returning",
     "base_wall_pass": "scanned checked total placed open_cells gaps unresolved gates lap_done finished stalled first_issue reason",
     "base_light_audit": "checked total unverified remaining placed pending_columns entrance approach coverage measured inferred dark entrance_light",
