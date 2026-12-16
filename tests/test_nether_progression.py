@@ -10,6 +10,7 @@ from baritone_client.automator import adaptive_scheduler as scheduler
 from baritone_client.automator import bow_kit, iron_stockpile as mine, nether_kit, spent_gear
 from baritone_client.automator.phases import nether_prep
 from baritone_client.common import nether, piglin_ward, resources, tunnel_miner
+from baritone_client.common.tasks import PacingHoldRequired
 from tests.test_adaptive_scheduler import _post_food_planner, _signals
 from tests.test_bow_kit import crafting, home
 from tests.test_iron_stockpile import bot, gold, state, home as mining_home, crafted
@@ -77,7 +78,8 @@ def test_no_portal_entry_after_unverified_swap(monkeypatch):
     monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: False)
     monkeypatch.setattr(handler, "_persisted_portal_candidates", lambda *_: [(2, 64, 4)])
     monkeypatch.setattr(nether_prep, "enter_portal", lambda *a, **k: pytest.fail("unsafe departure"))
-    assert not handler._enter_nether(None, None)
+    with pytest.raises(PacingHoldRequired):
+        handler._enter_nether(None, None)
 
 
 @pytest.mark.parametrize("failure,empty,expected", [(1, True, True), (1, False, False), (2, True, False)])

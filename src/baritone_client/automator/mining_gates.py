@@ -5,8 +5,11 @@ from __future__ import annotations
 import time
 
 
-def departure_stock(client, state, signals) -> tuple[int | None, str]:
-    """Return validated iron stock or a stable explanation for both trips."""
+def departure_stock(client, state, signals, *, require_pickaxe=True) -> tuple[int | None, str]:
+    """Return validated iron stock or a stable explanation for both trips.
+
+    Mining prep is what makes the iron pickaxe, so it must not wait for one.
+    """
     from ..common.tunnel_miner import TunnelMiner, IRON_TIER_PICKAXES
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..inventory_evidence import _carried_slots
@@ -48,7 +51,7 @@ def departure_stock(client, state, signals) -> tuple[int | None, str]:
         picks = [i for i in tools if i["id"] in IRON_TIER_PICKAXES or i["id"] == "minecraft:stone_pickaxe"]
         if not has_usable(tools, "weapon"):
             return None, "missing_usable_weapon"
-        if not has_usable(picks, "pickaxe"):
+        if require_pickaxe and not has_usable(picks, "pickaxe"):
             return None, "missing_usable_pickaxe"
         failed = "stock_unverified"
         carried = sum(i["count"] for i in slots if i["id"] in (trips.IRON_INGOT, trips.RAW_IRON))

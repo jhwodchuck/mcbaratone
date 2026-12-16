@@ -47,11 +47,13 @@ def select_mining_prep(client, state, signals, current, cooldown_ready, trace=No
     elif not signals.safe_for_local_work:
         reason = "unsafe_local_work"
     elif trace is not None:
-        reason = trace.mining_blocker or _blocker(
-            client, state, trace.mining_stock, trace.mining_reasons.get("gold_trip"),
-            ward_priority=ward_priority)
+        stock, reason = trace.mining_stock, trace.mining_blocker
+        if reason == "missing_usable_pickaxe":
+            stock, reason = departure_stock(client, state, signals, require_pickaxe=False)
+        reason = reason or _blocker(client, state, stock, trace.mining_reasons.get("gold_trip"),
+                                    ward_priority=ward_priority)
     else:
-        stock, reason = departure_stock(client, state, signals)
+        stock, reason = departure_stock(client, state, signals, require_pickaxe=False)
         reason = reason or _blocker(client, state, stock, ward_priority=ward_priority)
     if reason:
         if trace is not None:
@@ -68,13 +70,13 @@ def run_mining_prep(client, state, *, ward_priority=False):
     anchor = _home(state)
     if anchor is None:
         return False, "mining prep: home unknown", 0, 0
-    stock, reason = departure_stock(client, state, None)
+    stock, reason = departure_stock(client, state, None, require_pickaxe=False)
     if blocker := reason or _blocker(client, state, stock, ward_priority=ward_priority):
         return False, f"mining prep: {blocker}", 0, 0
     if not mine._near(client, anchor, mine.HOME_RANGE):
         if not mine._walk_home(client, anchor) or not mine._near(client, anchor, mine.HOME_RANGE):
             return False, "mining prep: could not reach home", 0, 0
-        stock, reason = departure_stock(client, state, None)
+        stock, reason = departure_stock(client, state, None, require_pickaxe=False)
         if blocker := reason or _blocker(client, state, stock, ward_priority=ward_priority):
             return False, f"mining prep at home: {blocker}", 0, 0
     detail = mine._ensure_iron_pickaxe(client, state)

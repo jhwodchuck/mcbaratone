@@ -46,6 +46,9 @@ DARK_TRIP_SECONDS = 600
 DARK_PATIENCE = 5.0
 TORCH_RETRY_SECONDS = 3600.0
 ROOM_WANTED = 10
+# A gold trip carries back a few ingots' worth of raw gold, not a pack of iron,
+# and 101 of 130 live refusals came at 7-9 free slots.
+GOLD_ROOM_WANTED = 6
 STORAGE_FOOD_RESERVE = 64
 #: Clutter worth banking before a trip. Never tools, food, torches or armour.
 CLUTTER = frozenset("minecraft:" + name for name in (
@@ -642,7 +645,8 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     _make_room(client, state)
     from .iron_preparation import prepare_iron_inventory
 
-    if reason := prepare_iron_inventory(client, state):
+    room = (GOLD_ROOM_WANTED,) if trip.kind == "gold" else ()
+    if reason := prepare_iron_inventory(client, state, *room):
         return done(False, reason, retry_after=600.0)
     if trip.kind == "gold" and _gold_pickaxe_ready(client) is None:
         return done(False, "gold trip pickaxe durability unverified", retry_after=600.0)

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 from .. import observability
+from ..common import piglin_ward
 from . import food_opportunity, iron_stockpile, mining_prep
 from .end_readiness import FleetRole, prepared_food_reserve
 from .local_opportunity import LocalOpportunity, OpportunityKind, local_work_blockers, survival_work_allowed
@@ -162,6 +163,8 @@ class DecisionTrace:
                 selected=local.kind.value if local else None if hold else objective.phase.name,
                 held_phase=objective.phase.name if hold and objective else None,
                 hold_reason=hold or None, focus_reason=focus or None, nether_ward_gate=self.ward_gate,
+                ward_hold_age_s=(piglin_ward.ward_hold_age(self.state, now=now)
+                                 if self.ward_gate in ("held", "no_hold") else None),
                 candidates=candidates, candidate_count=max(1, len(self.offers)) if local else len(self.phases),
                 local_blockers=list(local_work_blockers(s)), cooldown_until=clocks,
                 mining_stock=self.mining_stock,
