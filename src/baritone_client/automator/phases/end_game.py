@@ -6,7 +6,7 @@ from math import dist, hypot, isfinite
 
 from ..blaze_resupply import clear_resupply, pending, request_resupply, service_resupply
 from ..gameplay_plan import GATEWAY_PEARLS, EyeNeeds, eye_needs
-from ..expedition_observation import observed_data, verified_active_portal
+from ..expedition_observation import expedition_identity, observed_data, verified_active_portal
 from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
 from ..state_manager import Phase, StateManager
@@ -14,7 +14,6 @@ from ...common import TaskResult, SequentialTask, ActionTask
 from ...common.combat import ensure_alive
 from ...common.resources import ensure_supplies
 from ...common.tasks import PacingHoldRequired
-from ...world_identity import WorldIdentity
 from ...common.inventory import (
     count_item,
     withdraw_required_from_catalog,
@@ -374,7 +373,7 @@ class WorldUnlockHandler(PhaseHandler):
         state.custom_data.setdefault("milestones", {})["dragon_defeated"] = True
         payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
         payload["dragon_defeated"] = True
-        world = self._strong_end_world(snapshot)
+        world = self._strong_end_world(state, snapshot)
         position = self._position(snapshot)
         payload.pop("dragon_verified_world", None)
         if world and position and hypot(position[0], position[2]) < _CENTRAL_END_RADIUS:
@@ -384,16 +383,13 @@ class WorldUnlockHandler(PhaseHandler):
         return True
 
     @staticmethod
-    def _strong_end_world(snapshot: dict) -> str | None:
+    def _strong_end_world(state: StateManager, snapshot: dict) -> str | None:
         if not isinstance(snapshot, dict) or snapshot.get("dimension") not in (
             "the_end", "minecraft:the_end",
         ):
             return None
-        try:
-            identity = WorldIdentity.from_state(snapshot)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        return identity.stable_hash if identity.strength == "strong" else None
+        identity = expedition_identity(state, snapshot)
+        return identity.stable_hash if identity else None
 
     @staticmethod
     def _coords(value) -> tuple[float, float, float] | None:
@@ -414,7 +410,7 @@ class WorldUnlockHandler(PhaseHandler):
     def _verify_outer_resume(self, client, state: StateManager, snapshot: dict) -> bool:
         """Continue outer-island work only when live landmarks corroborate both checkpoints."""
         position = self._position(snapshot)
-        world = self._strong_end_world(snapshot)
+        world = self._strong_end_world(state, snapshot)
         if not position or hypot(position[0], position[2]) < _OUTER_END_MIN_RADIUS or not world:
             return False
         payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
@@ -486,7 +482,7 @@ class WorldUnlockHandler(PhaseHandler):
             )
             payload = state.get_phase_payload(Phase.WORLD_UNLOCK)
             payload.pop("outer_gateway_verified_world", None)
-            arrival_world = self._strong_end_world(arrival)
+            arrival_world = self._strong_end_world(state, arrival)
             if arrival_world and arrival_world == payload.get("dragon_verified_world"):
                 payload["outer_gateway_verified_world"] = arrival_world
             state.record_phase_payload(Phase.WORLD_UNLOCK, payload)
@@ -499,7 +495,7 @@ class WorldUnlockHandler(PhaseHandler):
             ensure_alive(client, live)
             position = self._position(live)
             gateway = self._coords(state.custom_data.get("outer_end_gateway"))
-            world = self._strong_end_world(live)
+            world = self._strong_end_world(state, live)
             verified = state.get_phase_payload(Phase.WORLD_UNLOCK).get("outer_gateway_verified_world")
             if (not position or not gateway or hypot(position[0], position[2]) < _OUTER_END_MIN_RADIUS
                     or not world or world != verified):
@@ -512,7 +508,7 @@ class WorldUnlockHandler(PhaseHandler):
             if not self._coords(city) or hypot(city[0] - gateway[0], city[2] - gateway[2]) > 4096:
                 return False
             current = observed_data(client.transport.dispatch("get_state", {}))
-            if not current or self._strong_end_world(current) != world:
+            if not current or self._strong_end_world(state, current) != world:
                 return False
             ensure_alive(client, current)
             here = self._position(current)

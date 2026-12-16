@@ -20,6 +20,28 @@ def observed_data(response) -> dict | None:
     return data
 
 
+def expedition_identity(state: StateManager, snapshot: dict) -> WorldIdentity | None:
+    """Use a configured seed only for the live server pinned during this run."""
+    data = observed_data(snapshot)
+    if not data:
+        return None
+    try:
+        live = WorldIdentity.from_state(data)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if live.seed is not None:
+        return live if live.strength == "strong" else None
+
+    scope = getattr(state, "_expedition_seed_scope", None)
+    bound = getattr(state, "bound_world_identity", None)
+    if (not scope or not bound or not live.server_address
+            or not scope.server_address or not bound.server_address
+            or scope.strength != "strong" or scope.stable_hash != bound.stable_hash
+            or not scope.matches(live)):
+        return None
+    return scope
+
+
 def verified_active_portal(client, state: StateManager, snapshot: dict) -> bool:
     if snapshot.get("dimension") not in ("overworld", "minecraft:overworld"):
         return False
@@ -39,11 +61,8 @@ def verified_active_portal(client, state: StateManager, snapshot: dict) -> bool:
         or any(type(coord) is not int for coord in portal)
     ):
         return False
-    try:
-        live = WorldIdentity.from_state(snapshot)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if live.strength != "strong" or not bound.matches(live) or not (
+    live = expedition_identity(state, snapshot)
+    if not live or not bound.matches(live) or not (
         (bound.world_name and live.world_name)
         or (bound.server_address and live.server_address)
     ):

@@ -2,11 +2,74 @@ from types import SimpleNamespace
 
 import pytest
 
+from baritone_client.automator.automator import EndGameAutomator
 from baritone_client.automator.blaze_resupply import pending, request_resupply
 from baritone_client.automator.phases import end_game
 from baritone_client.automator.state_manager import Phase, StateManager
 from baritone_client.common.tasks import PacingHoldRequired, PlayerDeathDetected
 from baritone_client.world_identity import WorldIdentity
+
+
+def dedicated_session(client, tmp_path, seed=10):
+    controller = EndGameAutomator(client, checkpoint_dir=tmp_path, world_seed_override=seed)
+    identity = controller._get_current_world_identity()
+    controller.state.bind_world_identity(identity)
+    return controller.state
+
+
+@pytest.mark.parametrize("change", [
+    None, "address", "missing_address", "reported_seed", "bound_seed", "bound_address",
+    "no_override", "stale", "error", "changed_name",
+])
+def test_dedicated_portal_requires_live_config_and_matching_server(tmp_path, change):
+    data = {"server_address": "play.example", "world_name": "test"}
+    snapshot = {"dimension": "minecraft:overworld", "world_identity": data}
+    reads = []
+
+    def dispatch(route, payload):
+        if route == "get_state":
+            return snapshot
+        assert route == "get_block"
+        reads.append(payload)
+        return {"loaded": True, "id": "minecraft:end_portal"}
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    state = dedicated_session(client, tmp_path, None if change == "no_override" else 10)
+    if change == "stale":
+        state = StateManager(tmp_path)
+    state.bind_world_identity(WorldIdentity(
+        seed=11 if change == "bound_seed" else 10, world_name="test",
+        server_address="other.example" if change == "bound_address" else "play.example",
+    ))
+    state.custom_data.update(stronghold_coords=[110, 220], end_portal=[111, 35, 221])
+    state.record_phase_payload(Phase.WORLD_UNLOCK, {"eyes_ready": 12, "stronghold_coords": [110, 220]})
+    if change == "address":
+        data["server_address"] = "other.example"
+    if change == "missing_address":
+        data.pop("server_address")
+    if change == "reported_seed":
+        data["seed"] = 11
+    if change == "changed_name":
+        data["world_name"] = "different"
+    if change == "error":
+        snapshot["status"] = "error"
+    assert end_game.verified_active_portal(client, state, snapshot) is (change is None)
+    assert len(reads) == int(change is None)
+
+
+@pytest.mark.parametrize("initial", [
+    {"server_address": "initial.example"}, {"server_address": "other.example", "seed": 11}, {},
+])
+def test_later_checkpoint_cannot_pin_another_server(tmp_path, initial):
+    snapshot = {"dimension": "minecraft:the_end", "world_identity": initial}
+    client = SimpleNamespace(transport=SimpleNamespace(
+        dispatch=lambda *_: snapshot, host="other.example",
+    ))
+    controller = EndGameAutomator(client, checkpoint_dir=tmp_path, world_seed_override=10)
+    controller._get_current_world_identity()
+    snapshot["world_identity"] = {"server_address": "other.example"}
+    controller.state.bind_world_identity(controller._get_current_world_identity())
+    assert end_game.WorldUnlockHandler._strong_end_world(controller.state, snapshot) is None
 
 
 def player_in(dimension, *, health=20):
@@ -164,7 +227,7 @@ def test_stale_dimension_on_failed_response_does_not_start_preparation(tmp_path)
 
 @pytest.mark.parametrize("changed", [
     None, "world", "position", "landmark", "exploring", "duplicate", "missing", "gap", "airborne", "too_far",
-    "stale_city", "city_world_changed", "no_city",
+    "stale_city", "city_world_changed", "no_city", "dedicated", "dedicated_changed", "dedicated_stale",
 ])
 def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch, tmp_path, changed):
     handler = end_game.WorldUnlockHandler()
@@ -205,13 +268,22 @@ def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch,
     monkeypatch.setattr(end_game, "traverse_end_gateway", traverse)
     monkeypatch.setattr(end_game, "find_end_city", lambda _: None)
 
+    dedicated = str(changed).startswith("dedicated")
+    if dedicated:
+        snapshot["world_identity"] = {"server_address": "play.example"}
+        state = dedicated_session(client, tmp_path)
+        identity = state.bound_world_identity
+
     first = handler.execute(client, resources(), state)
 
     assert not first.success
     assert "Loot End City" in first.reason
     assert calls == ["fight", "traverse"]
     assert state.custom_data["outer_end_gateway"] == [1000, 65, 0]
-    state = StateManager(tmp_path)
+    state = (dedicated_session(client, tmp_path) if dedicated and changed != "dedicated_stale"
+             else StateManager(tmp_path))
+    if changed == "dedicated_changed":
+        snapshot["world_identity"]["server_address"] = "different.example"
     assert state.load_checkpoint(current_world_identity=identity, allow_legacy_without_identity=False)
 
     if changed == "world":
@@ -242,7 +314,7 @@ def test_outer_resume_requires_same_world_position_and_live_gateway(monkeypatch,
 
     retry = handler.execute(client, resources(), state)
 
-    if changed in (None, "exploring"):
+    if changed in (None, "exploring", "dedicated"):
         assert retry.success
         assert calls == ["fight", "traverse", "city"]
     elif changed == "position":

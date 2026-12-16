@@ -5,6 +5,7 @@ EndGame Automator - Main orchestrator for end-game automation.
 import time
 from typing import Optional, Callable, Any
 from .state_manager import StateManager, Phase
+from .expedition_observation import observed_data
 from .resource_manager import ResourceManager
 from .phase_executor import PhaseExecutor, PhaseHandler
 from .phase_verifier import PhaseVerifier
@@ -165,19 +166,27 @@ class EndGameAutomator:
     def _get_current_world_identity(self) -> Optional[WorldIdentity]:
         """Fetch stable world identity from bridge state telemetry."""
         try:
-            state = self.client.transport.dispatch("get_state", {})
             transport = self.client.transport
+            state = observed_data(transport.dispatch("get_state", {}))
             server_address = None
             host = getattr(transport, "host", None)
             port = getattr(transport, "port", None)
             if host:
                 server_address = f"{host}:{port}" if port is not None else str(host)
+            if not state:
+                return None
+            reported = WorldIdentity.from_state(state)
             identity = WorldIdentity.from_state(state, server_address=server_address)
             if self.world_seed_override is not None and identity.seed is None:
                 identity = WorldIdentity(
-                    seed=int(self.world_seed_override),
-                    world_name=identity.world_name,
+                    seed=int(self.world_seed_override), world_name=identity.world_name,
                     server_address=identity.server_address,
+                )
+            # Only a server address reported by the game can scope the configured
+            # seed. Never pin a bridge endpoint or re-pin on later checkpoint saves.
+            if self.world_seed_override is not None and not hasattr(self.state, "_expedition_seed_scope"):
+                self.state._expedition_seed_scope = (
+                    identity if reported.server_address and identity.seed == self.world_seed_override else None
                 )
             return identity if identity.available else None
         except Exception:
