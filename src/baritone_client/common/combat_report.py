@@ -49,6 +49,10 @@ def report(
 
     Action counts count telemetry records. A single route can emit an
     attempted record and a subsequent verified or failed record.
+    Strategy outcomes count explicit strategy records. Other combat evidence
+    remains at encounter scope. Switches compare observed selections only.
+    Work lifecycles require a session ID and interruption ID, and may be
+    partial when a capture or time window omits a transition.
     Death association is inferred from one recently observed open encounter
     in the same session, since death records carry no encounter ID.
     """
@@ -57,6 +61,10 @@ def report(
     if since is not None and until is not None and since >= until:
         raise ValueError("since must precede until")
     encounters: dict[tuple[str | None, str], dict[str, Any]] = {}
+    previous_strategies: dict[tuple[str | None, str], str] = {}
+    work_transitions: dict[str, Counter] = {}
+    work_lifecycles: dict[tuple[str, str], set[str]] = {}
+    uncorrelated_work_records = 0
     ordered: list[tuple[float, dict[str, Any]]] = []
     seen: set[str] = set()
     duplicate_records = 0
@@ -84,6 +92,16 @@ def report(
     for timestamp, record in sorted(ordered, key=lambda item: item[0]):
         event = record["event"]
         session = _label(record.get("session_id"))
+        if event == "combat_work_interruption":
+            route = _label(record.get("route")) or "unknown"
+            outcome = _label(record.get("outcome")) or "unknown"
+            work_transitions.setdefault(route, Counter())[outcome] += 1
+            interruption_id = _label(record.get("interruption_id"))
+            if session and interruption_id:
+                work_lifecycles.setdefault((session, interruption_id), set()).add(outcome)
+            else:
+                uncorrelated_work_records += 1
+            continue
         if event == "death_state":
             deaths += 1
             candidates = [
@@ -124,6 +142,8 @@ def report(
                 "decisions": Counter(),
                 "decision_reasons": Counter(),
                 "action_outcomes": {},
+                "tactical_strategy_outcomes": {},
+                "observed_tactical_strategy_switches": 0,
             }
         row = encounters[key]
         row["purpose"] = row["purpose"] or _label(record.get("purpose"))
@@ -143,8 +163,18 @@ def report(
         elif event == "combat_action":
             action = _label(record.get("action"))
             if action:
+                outcome = _label(record.get("outcome")) or "unknown"
                 outcomes = row["action_outcomes"].setdefault(action, Counter())
-                outcomes[_label(record.get("outcome")) or "unknown"] += 1
+                outcomes[outcome] += 1
+                if action == "tactical_strategy":
+                    strategy = _label(record.get("strategy")) or "unknown"
+                    row["tactical_strategy_outcomes"].setdefault(strategy, Counter())[outcome] += 1
+                    if outcome == "selected":
+                        previous = previous_strategies.pop(key, None)
+                        if strategy != "unknown":
+                            if previous is not None and previous != strategy:
+                                row["observed_tactical_strategy_switches"] += 1
+                            previous_strategies[key] = strategy
         elif event in ("combat_damage", "combat_target_damage"):
             damage = _number(record.get("damage"))
             if damage is not None and damage > 0:
@@ -171,6 +201,7 @@ def report(
     rows = list(encounters.values())
     outcomes = Counter(row["outcome"] for row in rows if row["outcome"])
     actions: dict[str, Counter] = {}
+    strategy_outcomes: dict[str, Counter] = {}
     decisions: Counter = Counter()
     reasons: Counter = Counter()
     target_types: Counter = Counter()
@@ -187,12 +218,25 @@ def report(
             completed_durations.append(row["duration_s"])
         for action, action_outcomes in row["action_outcomes"].items():
             actions.setdefault(action, Counter()).update(action_outcomes)
+        for strategy, observations in row["tactical_strategy_outcomes"].items():
+            strategy_outcomes.setdefault(strategy, Counter()).update(observations)
         decisions.update(row["decisions"])
         reasons.update(row["decision_reasons"])
         target_types.update(row["target_types"])
         threat_types.update(row["observed_threat_types"])
         row["target_types"] = sorted(row["target_types"])
         row["observed_threat_types"] = sorted(row["observed_threat_types"])
+    work_lifecycle_counts: Counter = Counter()
+    for states in work_lifecycles.values():
+        terminals = states & {"resumed", "abandoned"}
+        if len(terminals) > 1:
+            work_lifecycle_counts["conflicting_outcomes"] += 1
+        elif "interrupted" not in states:
+            work_lifecycle_counts["missing_interrupted_record"] += 1
+        elif terminals:
+            work_lifecycle_counts[next(iter(terminals))] += 1
+        else:
+            work_lifecycle_counts["no_terminal_record"] += 1
     return {
         "encounters": rows,
         "outcomes": dict(outcomes),
@@ -200,6 +244,13 @@ def report(
         "failed_escape_attempts": actions.get("escape_route", {}).get("failed", 0),
         "action_counts": {action: sum(counts.values()) for action, counts in actions.items()},
         "action_outcomes": actions,
+        "tactical_strategy_outcomes": strategy_outcomes,
+        "observed_tactical_strategy_switches": sum(
+            row["observed_tactical_strategy_switches"] for row in rows
+        ),
+        "work_interruption_transitions_by_route": work_transitions,
+        "observed_work_interruption_lifecycles": work_lifecycle_counts,
+        "uncorrelated_work_interruption_records": uncorrelated_work_records,
         "decisions": decisions,
         "decision_reasons": reasons,
         "encounters_by_observed_target_type": target_types,

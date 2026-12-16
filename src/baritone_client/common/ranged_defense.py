@@ -28,7 +28,9 @@ MIN_RANGE = {
     "creeper": 10.0, "phantom": 3.0,
     "zombie": 4.0, "husk": 4.0, "drowned": 4.0, "zombie_villager": 4.0,
     "spider": 4.0, "cave_spider": 4.0,
+    "blaze": 7.0, "ghast": 10.0,
 }
+_FLYING_RANGED_TARGETS = {"blaze", "ghast"}
 MAX_RANGE = 24.0
 MIN_HEALTH = 14.0
 MIN_ARMOR = 4
@@ -45,7 +47,7 @@ _SHOTS = "_ranged_defense_shots"
 
 @dataclass
 class _ShotHistory:
-    fired: int = 0
+    attempted: int = 0
     without_progress: int = 0
 
 
@@ -68,6 +70,8 @@ def shot_allowed(primary: Any, assessments: Sequence[Any], state: Mapping[str, A
         return "out of bow range"
     if primary.entity.get("can_see_player") is not True:
         return "no line of sight"
+    if state.get("eyes_in_water") or state.get("is_in_water"):
+        return "underwater"
     if float(state.get("health", 0) or 0) < MIN_HEALTH:
         return "health too low"
     if int(state.get("armor_count", 0) or 0) < MIN_ARMOR:
@@ -76,6 +80,10 @@ def shot_allowed(primary: Any, assessments: Sequence[Any], state: Mapping[str, A
                  if a.distance <= CROWD_RADIUS and a.entity_type not in _PROJECTILE_TYPES)
     if nearby > MAX_NEARBY:
         return "too many hostiles"
+    if primary.entity_type in _FLYING_RANGED_TARGETS and any(
+        threat is not primary and threat.distance <= CROWD_RADIUS for threat in assessments
+    ):
+        return "flying target is not isolated"
     return ""
 
 
@@ -151,6 +159,18 @@ def shoot_instead_of_evading(
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
     """Fire one arrow at the evade target; True when the tick was spent shooting."""
+    return try_ranged_defense(client, decision, assessments, state, sleep=sleep) is True
+
+
+def try_ranged_defense(
+    client: Any,
+    decision: Any,
+    assessments: Sequence[Any],
+    state: Mapping[str, Any],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool | None:
+    """Report dispatched (True), preflight refusal (False), or uncertain (None)."""
     from .combat_telemetry import record_combat_action
     from .combat_ranged import fire_best_ranged_attack, ranged_loadout_ready
     from .kill_drops import collect_kill_drops
@@ -165,17 +185,18 @@ def shoot_instead_of_evading(
     target_key = target.get("uuid") or target_id
     shots = _shots(client)
     history = shots.get(target_key) or _ShotHistory()
-    if (history.fired >= MAX_ARROWS_PER_TARGET
+    if (history.attempted >= MAX_ARROWS_PER_TARGET
             or history.without_progress >= MAX_SHOTS_WITHOUT_PROGRESS):
         return False
     if not ranged_loadout_ready(client):
         return False
-    if not fire_best_ranged_attack(client, target):
-        return False
     shots[target_key] = history
-    history.fired += 1
+    history.attempted += 1
+    if not fire_best_ranged_attack(client, target):
+        history.without_progress += 1
+        return None
     print(f"DEFENSE: shot {primary.entity_type} at {primary.distance:.1f}m "
-          f"(arrow {history.fired}/{MAX_ARROWS_PER_TARGET})")
+          f"(attempt {history.attempted}/{MAX_ARROWS_PER_TARGET})")
     outcome, observed = (
         _shot_outcome(client, target) if _await_hit(client, sleep) else ("unknown", None)
     )
@@ -184,7 +205,8 @@ def shoot_instead_of_evading(
     if outcome == "target_dead":
         shots.pop(target_key, None)
         print(f"DEFENSE: observed {primary.entity_type} dead after shooting")
-        collect_kill_drops(client, (observed or {}).get("position") or target.get("position") or {})
+        if primary.entity_type not in _FLYING_RANGED_TARGETS:
+            collect_kill_drops(client, (observed or {}).get("position") or target.get("position") or {})
     elif outcome == "damage_observed":
         history.without_progress = 0
     else:
@@ -192,4 +214,7 @@ def shoot_instead_of_evading(
     return True
 
 
-__all__ = ["MAX_ARROWS_PER_TARGET", "MIN_RANGE", "shoot_instead_of_evading", "shot_allowed"]
+__all__ = [
+    "MAX_ARROWS_PER_TARGET", "MIN_RANGE", "shoot_instead_of_evading",
+    "shot_allowed", "try_ranged_defense",
+]

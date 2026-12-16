@@ -11,9 +11,9 @@ from .combat_action import (
     exclusive_combat_action,
     held_item_quarantine_seconds,
 )
-from .combat_loadout import remaining_durability, select_exact_item
+from .combat_loadout import choose_combat_bow, select_exact_item
 from .combat_targeting import normalize_mob_type
-from .tasks import PlayerDeathDetected
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 BOW_CHARGE_MS = 1100
 _ARROWS = {
@@ -53,22 +53,14 @@ def _inventory_entries(client: Any) -> list[dict]:
 def _find_ranged_item(
     entries: list[dict], *, allow_throwables: bool
 ) -> tuple[dict, int] | None:
-    bows = [entry for entry in entries if entry.get("id") == "minecraft:bow"]
-    usable_bows = [
-        entry
-        for entry in bows
-        if remaining_durability(entry) is None or remaining_durability(entry) > 3
-    ]
-    usable_bow = max(
-        usable_bows,
-        key=lambda entry: (
-            float("inf")
-            if remaining_durability(entry) is None
-            else remaining_durability(entry),
-            -int(entry.get("slot", -1)),
-        ),
-        default=None,
-    )
+    usable_bow = choose_combat_bow(entries)
+    if usable_bow is None:
+        usable_bow = min(
+            (entry for entry in entries if entry.get("id") == "minecraft:bow"
+             and "max_damage" not in entry and "damage" not in entry),
+            key=lambda entry: int(entry.get("slot", -1)),
+            default=None,
+        )
     arrow_count = sum(
         int(entry.get("count", 0) or 0)
         for entry in entries
@@ -90,24 +82,17 @@ def ranged_loadout_ready(client: Any, *, minimum_arrows: int = 1) -> bool:
     """Verify a durable bow and arrow reserve from one fresh inventory read."""
     try:
         entries = _inventory_entries(client)
-        bow = next(
-            (
-                entry
-                for entry in entries
-                if entry.get("id") == "minecraft:bow"
-                and (
-                    remaining_durability(entry) is None
-                    or remaining_durability(entry) > 3
-                )
-            ),
-            None,
-        )
         arrows = sum(
             int(entry.get("count", 0) or 0)
             for entry in entries
             if entry.get("id") in _ARROWS
         )
-        return bow is not None and arrows >= max(1, int(minimum_arrows))
+        return (
+            arrows >= max(1, int(minimum_arrows))
+            and _find_ranged_item(entries, allow_throwables=False) is not None
+        )
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         return False
 
@@ -181,7 +166,7 @@ def fire_best_ranged_attack(
             return _fire_owned_ranged_attack(
                 client, target, aim, allow_throwables=allow_throwables
             )
-    except PlayerDeathDetected:
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception as exc:
         combat_telemetry.record_combat_action(

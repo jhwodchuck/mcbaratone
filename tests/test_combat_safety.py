@@ -2560,6 +2560,7 @@ def test_full_armor_and_shield_engages_small_close_blaze_pack(
                 "purpose": "hostile_defense",
                 "source": "defend_or_flee",
                 "target_metadata": blaze,
+                "shielded_blaze": True,
                 "no_retreat": True,
                 "abort_on_other_hostiles": False,
             },

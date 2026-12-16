@@ -6,6 +6,7 @@ from typing import Callable, Optional
 
 from . import nether as api
 from .combat_action import exclusive_combat_action
+from .combat_interruption import RouteInterruption
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 
@@ -75,40 +76,6 @@ class FortressDefenseInterrupted(Exception):
     """Stop the hunt before it can dispatch an alternate goal into danger."""
 
 
-def _resume_after_defense(client, goal, deadline, retried):
-    from .defense import assess_threats, is_projectile_threat
-    from .navigation import _verified_navigation_state
-
-    reply = api._unwrap(client.transport.dispatch("cancel", {}))
-    if reply.get("cancelled") is not True or reply.get("success") is False:
-        raise FortressDefenseInterrupted("unconfirmed path cancellation")
-    if retried or time.time() >= deadline or getattr(client, "_last_defense_intervention", None):
-        raise FortressDefenseInterrupted("defense retry unavailable")
-    snapshot = api._unwrap(client.transport.dispatch("get_combat_snapshot", {"radius": 16}))
-    entities = snapshot.get("entities")
-    if (snapshot.get("success") is False or snapshot.get("snapshot_version") != 1
-            or type(snapshot.get("tick")) is not int or snapshot["tick"] < 0
-            or snapshot.get("radius") != 16 or not isinstance(entities, list)
-            or type(snapshot.get("count")) is not int or snapshot["count"] != len(entities)
-            or type(snapshot.get("skipped_count")) is not int or snapshot["skipped_count"] != 0
-            or snapshot.get("serialization_errors")
-            or any(not isinstance(e, dict) or not isinstance(e.get("type"), str) or not e["type"]
-                   or type(e.get("distance")) not in (int, float) or not 0 <= e["distance"] < math.inf
-                   or is_projectile_threat(e["type"])
-                   for e in entities)):
-        raise FortressDefenseInterrupted("incomplete combat observation")
-    state = _verified_navigation_state(snapshot.get("player"))
-    if (nether_position(state) is None or state.get("is_dead") is not False
-            or state.get("is_on_ground") is not True or state.get("on_fire") is not False
-            or state.get("is_pathing") is not False or state.get("path_calculating") is not False
-            or state["health"] < 16 or state["food_level"] < 14 or assess_threats(entities, state)
-            or time.time() >= deadline):
-        raise FortressDefenseInterrupted("unsafe or expired after defense")
-    api.logger.info("Resuming fortress approach once after defense: %s", goal)
-    if not _dispatch_travel_goal(client, goal):
-        raise FortressDefenseInterrupted("resume goal rejected")
-
-
 def _arrived(client, require_nether, defense_retried):
     # Our arrival tolerance is wider than GoalNear. Release the
     # previous goal before camping, even if path flags are missing.
@@ -153,7 +120,7 @@ def execute_nether_travel(
     stalled = 0
     egress_attempted = False
     approach_stalled = False
-    defense_retried = False
+    interruption = RouteInterruption(client, "nether_goto", goal)
     while time.time() < deadline:
         # Own the entire decision, including any cancel, safety recheck and
         # retry. The navigation callback takes the same reentrant transport lock.
@@ -162,26 +129,36 @@ def execute_nether_travel(
             if acquired:
                 try:
                     state = api._unwrap(client.transport.dispatch("get_state", {}))
+                    if not interruption.accepts(state):
+                        if require_nether:
+                            raise FortressDefenseInterrupted("resumed goal or world changed")
+                        return False
                     from .combat import survival_tick
-                    from .navigation import run_navigation_defense
+                    from .navigation import _verified_navigation_state, run_navigation_defense
 
                     if survival_tick(client, state):
                         client.transport.dispatch("cancel", {})
-                        if require_nether and defense_retried:
+                        if require_nether and interruption.resumed:
                             raise FortressDefenseInterrupted("survival intervention after retry")
                         return False
                     if require_nether and nether_position(state) is None:
                         break
                     defense = run_navigation_defense(client, on_defense)
                     if defense:
-                        if not require_nether:
-                            client.transport.dispatch("cancel", {})
-                            return False
-                        _resume_after_defense(client, goal, deadline, defense_retried)
-                        defense_retried = True
-                        best_distance = math.inf
-                        stalled = 0
-                        continue
+                        if interruption.recover(
+                            state, permitted=on_defense is None,
+                            within_deadline=lambda: time.time() < deadline,
+                            verify=_verified_navigation_state,
+                            route_safe=lambda fresh: not require_nether or nether_position(fresh) is not None,
+                            confirm_stop=require_nether,
+                        ):
+                            best_distance = math.inf
+                            stalled = 0
+                            continue
+                        if require_nether:
+                            raise FortressDefenseInterrupted("defense retry unavailable")
+                        client.transport.dispatch("cancel", {})
+                        return False
                 except FortressDefenseInterrupted:
                     raise
                 except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -208,7 +185,7 @@ def execute_nether_travel(
                     # Count vertical progress and allow active paths time for stair bends.
                     remaining = math.dist(pos, (x, y, z))
                     if remaining <= radius + 2:
-                        return _arrived(client, require_nether, defense_retried)
+                        return _arrived(client, require_nether, interruption.resumed)
         if defense is None:
             time.sleep(min(interval, max(0.0, deadline - time.time())))
             continue

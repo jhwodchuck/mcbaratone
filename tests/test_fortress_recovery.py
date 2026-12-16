@@ -346,27 +346,30 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
     state = _state()
     state.get_locations = lambda key: {key: [dict(x=190, y=64, z=0, dimension="the_nether")]}
     rods = 0
+    scoped = dict(SNAPSHOT, entity_uuid="fixture-player", world_seed=18, world_time=70,
+                  navigation={"goal_id": 6})
 
     def dispatch(route, payload):
         if route == "goto":
             goals.append(payload.copy())
             assert len(goals) <= attempts
-            return {"accepted": True}
+            return {**payload, "accepted": True, "applied": True,
+                    "goal_id": 5 + len(goals), "applied_tick": 80}
         if route == "get_state":
             if len(goals) == 2:
-                return dict(SNAPSHOT, block_position=goals[-1])
-            return SNAPSHOT
+                return dict(scoped, block_position=goals[-1], world_time=82,
+                            navigation={"goal_id": 7})
+            return scoped
         if route == "cancel":
             cancellations.append(len(goals))
             failed = case == "cancel_failed" or (case == "arrival_cancel_failed" and len(goals) == 2)
             return {"cancelled": not failed}
         if route == "get_combat_snapshot":
-            assert cancellations == [1]
             if case == "deadline":
                 now[0] += 60
-            player = dict(SNAPSHOT, health=20, food_level=20, is_dead=case == "death",
+            player = dict(scoped, world_time=81, health=20, food_level=20, is_dead=case == "death",
                           is_pathing=case == "path_active", path_calculating=False,
-                          is_on_ground=True, on_fire=case == "burning")
+                          is_on_ground=True, on_fire=case == "burning", eyes_in_water=False)
             if case == "wrong_world":
                 player["dimension"] = "minecraft:overworld"
             entities = [{"type": "minecraft:small_fireball", "distance": 3}] if case == "threat" else []
@@ -404,5 +407,10 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
         assert nether.hunt_blazes(client, 6, 60, state=state) == (6 if case in ("fortress", "spawner") else 0)
     assert len(goals) == attempts and goals == [goals[0]] * attempts
     assert goals[0]["x"] == (190 if case == "fortress" else FAILED[0])
-    assert cancellations[0] == 1 and cancellations[-1] == attempts
+    if attempts == 2:
+        assert cancellations == [1, 2]
+    elif case in ("cancel_failed", "death"):
+        assert cancellations == [1]
+    else:
+        assert cancellations == []
     assert not BlazeApproachRecovery(state, SNAPSHOT).targets

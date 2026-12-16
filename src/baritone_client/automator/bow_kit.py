@@ -13,6 +13,7 @@ from __future__ import annotations
 from math import hypot
 from typing import Any, Optional, Tuple
 
+from ..common.combat_loadout import BOW_RESERVE_USES, choose_combat_bow
 from .local_opportunity import LocalOpportunity, OpportunityKind
 
 BOW = "minecraft:bow"
@@ -23,7 +24,7 @@ FLINT = "minecraft:flint"
 STICK = "minecraft:stick"
 SCORE = 165
 #: A bow nearer breaking than this is replaced before it fails mid-fight.
-BOW_MIN_USES = 24
+BOW_MIN_USES = BOW_RESERVE_USES
 #: Restock below this many arrows, by up to ``ARROW_BATCHES`` crafts of four.
 ARROW_MIN = 16
 ARROW_BATCHES = 4
@@ -42,12 +43,7 @@ def _carried(client: Any, item_id: str) -> int:
 
 
 def has_durable_bow(client: Any) -> bool:
-    from ..common.combat_loadout import remaining_durability
-
-    return any(
-        i.get("id") == BOW and (remaining_durability(i) is None or remaining_durability(i) > BOW_MIN_USES)
-        for i in _entries(client)
-    )
+    return choose_combat_bow(_entries(client), durable=True) is not None
 
 
 def banked(client: Any, state: Any, item_id: str) -> int:
