@@ -41,6 +41,11 @@ _INVENTORY_COUNTS: Optional[Dict[str, int]] = None
 _LAST_STATE_SAMPLE_NS = 0
 _RECENT_EVENTS = deque(maxlen=4000)
 _ACTIVE_NAVIGATION: Optional[Dict[str, Any]] = None
+# A cancel closes the navigation record before its supervisor can say why it
+# cancelled (12-15: 243 "cancelled", 0 abort reasons). Keep the cancelled
+# record briefly so the supervisor's real outcome can still be linked to it.
+_CANCELLED_NAVIGATION: Optional[Dict[str, Any]] = None
+_OUTCOME_LINK_NS = 10_000_000_000
 _ACTIVE_CONTAINER: Optional[Dict[str, Any]] = None
 _PLAYER_DEAD = False
 _LAST_POSITION: Optional[Dict[str, Any]] = None
@@ -567,7 +572,7 @@ def observe_command_response(
     route: str, payload: Dict[str, Any], response: Dict[str, Any]
 ) -> None:
     """Track navigation goals and active container context from commands."""
-    global _ACTIVE_NAVIGATION, _ACTIVE_CONTAINER
+    global _ACTIVE_NAVIGATION, _ACTIVE_CONTAINER, _CANCELLED_NAVIGATION
     effective_route = route
     effective_payload = payload
     if route == "command":
@@ -583,6 +588,7 @@ def observe_command_response(
             goal = {
                 key: effective_payload[key] for key in ("x", "y", "z")
             }
+        _CANCELLED_NAVIGATION = None
         _ACTIVE_NAVIGATION = {
             "navigation_id": uuid.uuid4().hex,
             "route": effective_route,
@@ -598,8 +604,10 @@ def observe_command_response(
             goal=goal,
             command_payload=effective_payload,
         )
-    elif effective_route in {"cancel", "command/cancel"}:
-        finish_navigation("cancelled", {"route": effective_route})
+    elif effective_route in {"cancel", "command/cancel"} and _ACTIVE_NAVIGATION:
+        active, source = _ACTIVE_NAVIGATION, threading.current_thread().name
+        finish_navigation("cancelled", {"route": effective_route, "cancel_source": source})
+        _CANCELLED_NAVIGATION = dict(active, cancel_source=source, cancelled_ns=time.monotonic_ns())
     elif effective_route in {"open_container", "open_chest"}:
         if all(key in effective_payload for key in ("x", "y", "z")):
             _ACTIVE_CONTAINER = {
@@ -621,7 +629,7 @@ def finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]] = None) -
     """Finish active navigation after explicit destination/failure evidence."""
     global _ACTIVE_NAVIGATION
     if not _ACTIVE_NAVIGATION:
-        return False
+        return _link_cancelled_outcome(outcome, evidence)
     navigation = _ACTIVE_NAVIGATION
     _ACTIVE_NAVIGATION = None
     fields: Dict[str, Any] = {
@@ -632,6 +640,24 @@ def finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]] = None) -
     if isinstance(evidence, dict):
         fields["evidence"] = evidence
     emit_event("navigation_ended", **fields)
+    return True
+
+
+def _link_cancelled_outcome(outcome: str, evidence: Optional[Dict[str, Any]]) -> bool:
+    """Emit the supervisor's outcome for a navigation its cancel already closed."""
+    global _CANCELLED_NAVIGATION
+    cancelled, _CANCELLED_NAVIGATION = _CANCELLED_NAVIGATION, None
+    if not cancelled or time.monotonic_ns() - cancelled["cancelled_ns"] > _OUTCOME_LINK_NS:
+        return False
+    fields: Dict[str, Any] = {
+        "navigation_id": cancelled["navigation_id"],
+        "route": cancelled["route"],
+        "outcome": str(outcome),
+        "cancel_source": cancelled["cancel_source"],
+    }
+    if isinstance(evidence, dict):
+        fields["evidence"] = evidence
+    emit_event("navigation_outcome", **fields)
     return True
 
 

@@ -1339,6 +1339,9 @@ def _handle_defense_recovery(
     if allow_safe_recovery_movement and decision.primary is None:
         client._last_defense_intervention = "recovery_movement"
         return False
+    from .defence_walks import idle_hysteresis
+    if idle_hysteresis(client, decision):
+        return False  # fed and healthy: #stop would only end the walk
     print(f"DEFENSE: Recovery mode ({decision.reason})")
     _stop_for_defense(client)
     # Wait for the bite; restarting asynchronous use each tick prevents

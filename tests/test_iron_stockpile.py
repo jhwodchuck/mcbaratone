@@ -1018,3 +1018,21 @@ def test_mining_tops_up_below_target_and_rechecks_next_trip(bot, monkeypatch, st
     bot.pos, bot.torches = ENTRANCE, 6
     iron_stockpile.run_supply_trip(bot, st, now=2000.0)
     assert requests == ([12, 12] if start < 12 else [12])
+
+
+def test_a_defence_abort_on_the_entrance_approach_walks_again(bot, monkeypatch):
+    """Live A1 2026-12-15: every 'could not reach the mine entrance' followed a DEFENSE line."""
+    with_ore(bot, 64)
+    real_goto, approaches = bot.goto, []
+    monkeypatch.setattr("baritone_client.common.defence_walks._settle", lambda *_a: True)
+
+    def interrupted(client, x, y, z, **kwargs):
+        if kwargs.get("tolerance") == 0.8 and not approaches:
+            approaches.append((x, y, z))
+            client._last_navigation_outcome = "defense_abort"
+            return False
+        return real_goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr("baritone_client.common.navigation.goto", interrupted)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000.0)
+    assert approaches and ok and "mined" in detail
