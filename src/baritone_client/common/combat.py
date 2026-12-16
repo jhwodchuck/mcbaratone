@@ -1065,7 +1065,14 @@ def hunt_mobs(
             if assess_threats([entity], live_state)
             else "passive_hunt"
         )
-        defeated = safe_combat(
+        defeated = False
+        if target_purpose == "hostile_hunt" and "blaze" in str(entity.get("type") or ""):
+            from .ranged_defense import shoot_from_here
+
+            # Arrows first, from where the bot stands, so a blaze does not
+            # pull it into the open before melee.
+            defeated = shoot_from_here(client, entity, live_state)
+        defeated = defeated or safe_combat(
             client,
             target_id,
             retreat_health=heal_threshold - 2,

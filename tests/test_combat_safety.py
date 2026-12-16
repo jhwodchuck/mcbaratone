@@ -3120,3 +3120,34 @@ def test_night_ends_a_hunt_only_where_there_is_night(monkeypatch, dimension, end
     )
     assert not result.success
     assert (result.reason == "Night detected") is ends_for_night
+
+
+@pytest.mark.parametrize("kind, shoots", [("minecraft:blaze", True), ("minecraft:zombie", False)])
+def test_a_blaze_hunt_opens_with_arrows_from_where_it_stands(monkeypatch, kind, shoots):
+    from baritone_client.common import ranged_defense
+
+    target = {"id": 5, "type": kind, "distance": 9.0, "position": {"x": 9.0, "y": 64.0, "z": 0.0}}
+    client = SimpleNamespace(transport=CombatTransport())
+    rods = {"n": 0}
+    shot, meleed = [], []
+    monkeypatch.setattr(combat, "count_item", lambda *_a: rods["n"])
+    monkeypatch.setattr(combat, "heal_if_needed", lambda *_a, **_k: False)
+    monkeypatch.setattr(combat, "find_entity_by_type", lambda *_a, **_k: target)
+    monkeypatch.setattr(combat, "assess_threats", lambda entities, _state: list(entities))
+    monkeypatch.setattr(combat.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(combat, "goto", lambda *_a, **_k: rods.__setitem__("n", 1) or True)
+
+    def shoot(_client, entity, _state):
+        shot.append(entity["id"])
+        return True
+
+    def melee(*_a, **_k):
+        meleed.append(True)
+        return True
+
+    monkeypatch.setattr(ranged_defense, "shoot_from_here", shoot)
+    monkeypatch.setattr(combat, "safe_combat", melee)
+    result = combat.hunt_mobs(client, ["blaze", "zombie"], {"minecraft:blaze_rod": 1}, timeout=30)
+    assert result.success
+    assert (shot == [5]) is shoots
+    assert bool(meleed) is not shoots
