@@ -159,3 +159,67 @@ def test_records_consumption_only_after_verified_machine_craft(home, monkeypatch
     assert outcome["success"] is (issue is None)
     assert outcome["produced"] == (1 if issue is None else None)
     assert outcome["consumed"] == ({MC + "oak_planks": 8} if issue is None else None)
+
+
+@pytest.mark.parametrize("outcome", ["arrived", "stalled", "timeout"])
+def test_in_reach_approach_can_finish_the_slab_and_composter_plan(home, monkeypatch, outcome):
+    home.add(MC + "oak_planks", 6)
+    walks = []
+    events = []
+    table = (1, 65, 2)
+
+    def walk(client, stand, distance):
+        walks.append(stand)
+        client._last_navigation_evidence = {}
+        client._last_navigation_outcome = outcome
+        return outcome == "arrived"
+
+    monkeypatch.setattr(m.jobs, "approach_container", m.container_reads.approach_container)
+    monkeypatch.setattr(m.container_reads, "_walk_to_stand", walk)
+    monkeypatch.setattr(m, "emit_diagnostic", lambda event, **fields: events.append((event, fields)))
+    assert m.supply(home, STATE, items(composter=1))
+    assert 1 <= len(walks) <= 2
+    assert home.actions == [MC + "oak_slab", MC + "oak_slab", MC + "composter"]
+    assert home._container_access[table] == (HOME, True)
+    assert ("workstation_access", dict(station=table, access_stand=HOME, verified=True)) in events
+
+
+@pytest.mark.parametrize("case", ["stale", "abort", "survival", "storage", "distant", "unsafe", "blocked",
+                                   "moving", "missing_floor", "wrong_table"])
+def test_alternate_stand_never_bypasses_safety_or_replays_a_failed_open(home, monkeypatch, case):
+    home.add(MC + "oak_planks", 6)
+    home._last_navigation_evidence = {}
+    home._last_navigation_outcome = "arrived"
+    opened = []
+
+    def approach(client, table):
+        if case != "stale":
+            client._last_navigation_evidence = {}
+        if case == "abort":
+            client._last_navigation_outcome = "defense_abort"
+        client._last_navigation_survival_abort = case == "survival"
+        client._storage_survival_abort = case == "storage"
+        return False
+
+    dispatch = home.dispatch
+
+    def read(route, params, **kwargs):
+        data = dispatch(route, params, **kwargs)
+        if route == "get_state":
+            if case == "distant":
+                data["block_position"]["x"] += 6
+            if case == "moving":
+                data["is_pathing"] = True
+            if case == "unsafe":
+                data["health"] = 10
+        if route == "get_block" and ((case == "missing_floor" and params["y"] == HOME[1] - 1)
+                                     or (case == "wrong_table" and params["x"] == 1)):
+            return {"id": MC + "air"}
+        return data
+
+    monkeypatch.setattr(home, "dispatch", read)
+    monkeypatch.setattr(m.jobs, "approach_container", approach)
+    monkeypatch.setattr(m, "open_container", lambda c, pos, **kw: opened.append(kw) or False)
+    assert not m.supply(home, STATE, items(composter=1))
+    assert not home.actions
+    assert opened == ([dict(attempts=1, allow_reposition=False)] if case == "blocked" else [])
