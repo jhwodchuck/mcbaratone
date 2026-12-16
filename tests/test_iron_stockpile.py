@@ -997,3 +997,24 @@ def test_a_trip_digs_wanted_ore_it_passes_and_says_so(bot, monkeypatch, pickaxe)
     assert ok and lapis <= seen[0] and "dug 3 lapis ore" in detail
     assert asked == [pickaxe == "minecraft:iron_pickaxe"], "diamond/emerald only with an iron-tier pickaxe"
     assert not piglin_ward.GOLD_ORES & seen[0]
+
+@pytest.mark.parametrize("start", [6, 11, 12])
+def test_mining_tops_up_below_target_and_rechecks_next_trip(bot, monkeypatch, start):
+    bot.torches = start
+    requests, events = [], []
+
+    def refill(client, state, wanted, anchor):
+        requests.append(wanted)
+        client.torches = wanted
+
+    monkeypatch.setattr("baritone_client.automator.base_lighting.ensure_torches", refill)
+    monkeypatch.setattr("baritone_client.observability.emit_diagnostic",
+                        lambda event, **fields: events.append(fields) if event == "mining_torches" else None)
+    st = state()
+    iron_stockpile.run_supply_trip(bot, st, now=1000.0)
+    assert events[0]["before"] == start and events[0]["after"] == 12
+    assert events[0]["attempted"] == (start < 12)
+    assert events[0]["retry_at"] is None
+    bot.pos, bot.torches = ENTRANCE, 6
+    iron_stockpile.run_supply_trip(bot, st, now=2000.0)
+    assert requests == ([12, 12] if start < 12 else [12])

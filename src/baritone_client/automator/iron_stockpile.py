@@ -648,7 +648,11 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         return done(False, "gold trip pickaxe durability unverified", retry_after=600.0)
     if made := _ensure_iron_pickaxe(client, state):
         print(f"IRON SUPPLY: {made}")
-    if _count(client, TORCH) <= MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
+    from ..observability import emit_diagnostic
+
+    torch_before = _count(client, TORCH)
+    refill = torch_before < WANT_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0)
+    if refill:
         from .base_lighting import ensure_torches
 
         rec["torch_retry"] = current + TORCH_RETRY_SECONDS  # never loop on this
@@ -663,12 +667,19 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         if early_gold:
             reason += f" and {IRON_PICKAXE_MIN_INGOTS} carried iron ingots"
         return done(False, reason, retry_after=600.0)
-    lit = _count(client, TORCH) >= MIN_TORCHES
+    torch_after = _count(client, TORCH)
+    if torch_after >= WANT_TORCHES:
+        rec.pop("torch_retry", None)  # A successful refill must not delay the next trip's supplies.
+    lit = torch_after >= MIN_TORCHES
     saved_spine = rec.get("spine", [])
-    if not lit and saved_spine and min(c[1] for c in saved_spine) < saved_spine[0][1] - 12:
+    deep_dark = not lit and saved_spine and min(c[1] for c in saved_spine) < saved_spine[0][1] - 12
+    if deep_dark:
         # The miner refuses deep unlit work. Do not spend the entire trip
         # walking down a saved route whose prerequisite is still missing.
         rec["torch_retry"] = min(float(rec.get("torch_retry", current) or current), current + 600.0)
+    emit_diagnostic("mining_torches", kind=trip.kind, before=torch_before, after=torch_after,
+                    target=WANT_TORCHES, attempted=refill, retry_at=rec.get("torch_retry"))
+    if deep_dark:
         return done(False, "deep saved mine needs torches before descent; route preserved", retry_after=600.0)
     if not lit:
         print("IRON SUPPLY: no torches; running a shorter dark trip")
