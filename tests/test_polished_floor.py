@@ -12,8 +12,8 @@ def test_mixed_starter_floor_counts_all_tiles(monkeypatch):
     monkeypatch.setattr(base, "wait_for_chunk_loaded", lambda *args: True)
     monkeypatch.setattr(base, "_house_door_aligned", lambda *args: True)
     monkeypatch.setattr(base, "house_interior_clutter", lambda *args: [])
-    monkeypatch.setattr(base, "_house_block_id", lambda client, x, y, z:
-                        POLISHED if x % 2 else "minecraft:cobblestone")
+    materials = (POLISHED, "minecraft:cobblestone", "minecraft:cobbled_deepslate")
+    monkeypatch.setattr(base, "_house_block_id", lambda client, x, y, z: materials[x % 3])
     progress = base.summarize_house_progress(None, 0, 64, 0)
     assert progress["floor"] == progress["floor_total"] == 49
     for invalid in ("", "minecraft:air", "minecraft:polished_andesite_slab", "minecraft:dirt"):
