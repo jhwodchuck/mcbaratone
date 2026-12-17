@@ -72,7 +72,12 @@ effect and consumption of one item, then checks restoration of the previous
 offhand and preservation of the main hand. A failed or ambiguous swap
 does not trigger a second use. Check `offhand_action` in the event journal
 or compact job history. Investigate `restored=false` before assuming the
-shield is available. Disable borrowing by removing the setting.
+shield is available. If a menu interrupts a return before the click, the safety
+loop waits for idle controls and checks both stacks before returning the
+shield. It never closes the menu or repeats a sent return click. On startup
+it can reclaim a stranded plain routine stack only after recent failed
+restoration evidence in the same run directory and with one unambiguous
+durable shield. Disable borrowing by removing the setting.
 
 For a local server, set `MCBARATONE_STATS_DIR` to the connected world's
 readable `players/stats` directory. Leave it unset for remote servers

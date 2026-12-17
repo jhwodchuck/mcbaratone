@@ -180,3 +180,66 @@ def test_late_threat_restores_shield_without_using(world, monkeypatch):
     monkeypatch.setattr(offhand, "_clear", lambda client: next(clear))
     assert world.run() is False
     assert not world.uses and world.hand["id"] == SHIELD
+
+
+def test_defer_until_container_closes(world):
+    def meal():
+        world.player["screen"] = "ContainerScreen"
+        return world.consume()
+    assert world.run(meal) is False
+    assert world.events[-1][1]["reason"] == "restore_unverified"
+    offhand.recover_shield(world, world.player)
+    assert world.clicks == [41]
+    world.player["screen"] = "none"
+    offhand.recover_shield(world, world.player)
+    assert world.clicks == [41, 41] and world.hand["id"] == SHIELD
+    assert world.inventory[5]["count"] == 3 and world.uses == 1
+    assert world.events[-1][1]["reason"] == "shield_returned"
+
+
+def test_no_repeated_return_click_after_timeout(world):
+    world.drop = 2
+    world.timeout = True
+    assert world.run() is False
+    offhand.recover_shield(world, world.player)
+    assert world.clicks == [41, 41]
+    assert world.events[-1][1]["reason"] == "return_click_unverified"
+
+
+@pytest.mark.parametrize("change", ["none", "no_log", "old", "custom", "two", "different", "already_sent"])
+def test_startup_only_reclaims_recent_unambiguous_borrow(world, tmp_path, monkeypatch, change):
+    from baritone_client import observability
+    import json
+    import time
+
+    monkeypatch.setattr(observability, "_event_path", lambda: tmp_path / "events.jsonl")
+    world.player["off_hand"] = TORCH
+    world.hand = stack(40, TORCH, 3)
+    world.inventory[5] = dict(stack(5, SHIELD, 1), damage=60, max_damage=336)
+    world.inventory[31] = dict(stack(31, SHIELD, 1), damage=100 if change == "two" else 314, max_damage=336)
+    if change == "custom":
+        world.hand["plain_for_crafting"] = False
+    if change != "no_log":
+        record = dict(event="offhand_action", item=TORCH if change != "different" else "minecraft:stone",
+                      context="torch", previous=SHIELD, restored=False,
+                      reason="return_click_unverified" if change == "already_sent" else "restore_unverified",
+                      unix_time=time.time() - (8000 if change == "old" else 15))
+        skip = dict(event="offhand_action", outcome="skipped", reason="occupied_offhand")
+        (tmp_path / "job_history.jsonl").write_text(json.dumps(record) + "\n" + json.dumps(skip) + "\n")
+    offhand.recover_shield(world, world.player)
+    offhand.recover_shield(world, world.player)
+    if change == "none":
+        assert world.clicks == [41] and world.hand["id"] == SHIELD and world.inventory[5]["count"] == 3
+    else:
+        assert not world.clicks
+
+
+def test_pending_retires_on_same_item_drift(world):
+    def interrupted():
+        world.player["screen"] = "ContainerScreen"
+        return world.consume()
+    assert world.run(interrupted) is False
+    world.player["screen"] = "none"
+    world.hand["count"] -= 1
+    offhand.recover_shield(world, world.player)
+    assert world.transport._offhand_pending is None and world.clicks == [41]
