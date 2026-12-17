@@ -23,9 +23,18 @@ import time
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 CARROT = "minecraft:carrot"
+WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak",
+          "bamboo", "crimson", "warped")
+#: Pickups no trip uses, banked when the pack needs room. Live A1 2026-12-17:
+#: a button, a bottle, roots, magma cream, bone meal, fences and slabs held 7
+#: of 28 used slots, the iron trip needed 10 free and had 8-9, and no bank list
+#: named any of them, so every tidy ended "no_excess".
 BANKABLE_PICKUPS = frozenset({
-    "minecraft:oak_fence", "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
-})
+    "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
+    "minecraft:bone_meal",  # composter output; nothing spends it from the pack
+    "minecraft:ominous_bottle", "minecraft:crimson_roots", "minecraft:warped_roots",  # no consumer
+    "minecraft:magma_cream",  # brewing withdraws it from home
+}) | frozenset(f"minecraft:{wood}_{kind}" for wood in WOODS for kind in ("button", "fence", "slab"))
 #: Most an item may be carried before the surplus is banked at home.
 CARRY_LIMITS: Mapping[str, int] = {
     CARROT: 64,  # the iron prep's STORAGE_FOOD_RESERVE

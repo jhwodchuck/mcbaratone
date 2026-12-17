@@ -555,6 +555,17 @@ def test_tending_repairs_missing_fence_from_storage_before_leading(monkeypatch, 
     assert len(seen) == 1 and yard.block(gap) == "minecraft:chest"
 
 
+def test_repair_fetches_a_banked_fence_of_any_wood(monkeypatch):
+    """A pack tidy banks every wood's fences, so repair must fetch them back, not only oak."""
+    yard, state = Yard(monkeypatch), _state()
+    yard.pack["minecraft:oak_fence"] = 0
+    yard.home["minecraft:birch_fence"] = 2
+    animal_pen._repair_stock(yard.client, state, 2)
+    assert yard.pack["minecraft:birch_fence"] == 2 and not yard.home["minecraft:birch_fence"]
+    assert ("minecraft:birch_fence", 2) in yard.withdrawals
+    assert yard.withdrawals[-1][0] == "minecraft:birch_fence"  # stops once the pack has enough
+
+
 def test_unverified_gate_blocks_tending_and_retries_in_five_minutes(monkeypatch):
     from baritone_client.automator import pen_herd
 

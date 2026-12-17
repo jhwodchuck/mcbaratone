@@ -9,8 +9,8 @@ bone meal.
 
 The composter is a one-block ``Blueprint``. A visit composts at most
 ``MAX_ITEMS`` of whatever is over its keep, carried or in home storage, and
-empties the composter whenever it is full. Bone meal stays in the pack for
-the crops.
+empties the composter whenever it is full. The bone meal is banked at home
+when the pack needs room.
 """
 
 from __future__ import annotations

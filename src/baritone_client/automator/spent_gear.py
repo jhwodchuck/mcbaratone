@@ -94,15 +94,21 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
     return spent
 
 
+def _pressed(entries):
+    """Whether the pack holds more stacks than an iron trip leaves room for."""
+    from .iron_stockpile import ROOM_WANTED
+
+    return sum(type(e.get("count")) is int and e["count"] > 0 for e in entries) > 36 - ROOM_WANTED
+
+
 def _surplus_armor(entries):
     """Bank plain iron duplicates under pressure, keeping the best usable spare.
 
     This is storage only. Never classify usable spares as recycling inputs.
     """
     from ..common.inventory import MIN_COMBAT_ARMOR_DURABILITY
-    from .iron_stockpile import ROOM_WANTED
 
-    if sum(type(e.get("count")) is int and e["count"] > 0 for e in entries) <= 36 - ROOM_WANTED:
+    if not _pressed(entries):
         return set()
     surplus = set()
     for piece in ("helmet", "chestplate", "leggings", "boots"):
@@ -129,9 +135,8 @@ def _spare_picks(entries):
     a slot number between views or use wear alone to identify an identical twin.
     """
     from ..common.tunnel_miner import PICKAXE_RETURN_RESERVE
-    from .iron_stockpile import ROOM_WANTED
 
-    if sum(e["count"] > 0 for e in entries) <= 36 - ROOM_WANTED:
+    if not _pressed(entries):
         return set()
 
     def usable(e, item, maximum):
@@ -146,7 +151,57 @@ def _spare_picks(entries):
     return {slot for _, slot in picks[1:]}
 
 
-def _retired_pick(source, player):
+_STONE_SWORD = "minecraft:stone_sword"
+_SHIELD = "minecraft:shield"
+_GOOD_SWORDS = ("minecraft:iron_sword", "minecraft:diamond_sword", "minecraft:netherite_sword")
+
+
+def _uses(e):
+    damage, maximum = e.get("damage"), e.get("max_damage")
+    if e.get("count") != 1 or type(damage) is not int or type(maximum) is not int or not 0 <= damage < maximum:
+        return None
+    return maximum - damage
+
+
+def _spare_swords(entries):
+    """Under pack pressure, slots of plain stone swords beyond the best one, beside a sound better sword.
+
+    Live A1 2026-12-17: two stone swords at 57 and 75 uses rode beside an
+    iron sword at 215, while the iron trip lacked one free slot.
+    """
+    from .weapon_upkeep import WORN_OUT_USES
+
+    if not _pressed(entries) or not any(
+            e.get("id") in _GOOD_SWORDS and (_uses(e) or 0) > WORN_OUT_USES for e in entries):
+        return set()
+    swords = sorted((e["damage"], e["slot"]) for e in entries if e.get("id") == _STONE_SWORD
+                    and (_uses(e) or 0) > WORN_OUT_USES and e.get("plain_for_repair") is True)
+    return {slot for _, slot in swords[1:]}
+
+
+def _spare_shields(entries, worn=()):
+    """Under pack pressure, slots of plain carried shields too worn to take on an expedition.
+
+    Only while another shield, carried or in the offhand, has twice the
+    expedition floor: one barely over it would leave no fallback when it
+    breaks. Live A1 2026-12-17: a spare at 22 uses rode beside a 175-use
+    offhand shield, while the iron trip lacked one free slot.
+    """
+    from ..common.combat_loadout import EXPEDITION_SHIELD_MIN_USES as ENOUGH
+
+    shields = [e for e in (*entries, *worn) if isinstance(e, dict) and e.get("id") == _SHIELD]
+    if not _pressed(entries) or not any((_uses(e) or 0) >= 2 * ENOUGH for e in shields):
+        return set()
+    return {e["slot"] for e in entries if e.get("id") == _SHIELD and e.get("plain_for_repair") is True
+            and _uses(e) is not None and _uses(e) < ENOUGH}
+
+
+def _spare_gear(entries, worn=()):
+    """Slots of usable spares this screen may bank: stone picks, stone swords, worn shields."""
+    return _spare_picks(entries) | _spare_swords(entries) | _spare_shields(entries, worn)
+
+
+def _retired_pick(source, player, worn=()):
     # Older bridges omit the plain flag. Keep their existing wear-only rule
     # for retired picks, but never apply that fallback to usable spares.
     return (source.get("plain_for_repair", True) is True
@@ -161,18 +216,22 @@ def _bank_protection(state, player, worn):
     }
 
 
-def _still_retired(source, player):
+def _still_retired(source, player, worn=()):
     return (source["id"], source["damage"]) in spent_gear(player)
 
 
-def _still_surplus(source, player):
-    if source["id"] == _STONE_PICK:
-        return source["slot"] in _spare_picks(player)
+def _still_surplus(source, player, worn=()):
+    if source["id"] in (_STONE_PICK, _STONE_SWORD, _SHIELD):
+        return source["slot"] in _spare_gear(player, worn)
     return (source["id"], source["damage"]) in _surplus_armor(player)
 
 
 def _carried_spent(client: Any, state: Any) -> Tuple[list, Set[Tuple[str, int]]]:
-    """``(worn, spent)`` from one fresh inventory read; nothing is spent when unread."""
+    """``(worn, spent)`` from one fresh inventory read; nothing is spent when unread.
+
+    ``worn`` is the armour plus the offhand, so a shield held there covers a
+    worn spare in the pack.
+    """
     from ..inventory_evidence import _carried_slots, unwrap_inventory, valid_inventory
 
     raw = client.transport.dispatch("get_inventory", {})
@@ -181,9 +240,10 @@ def _carried_spent(client: Any, state: Any) -> Tuple[list, Set[Tuple[str, int]]]
         return [], set()
     carried = [e for e in data["inventory"] if isinstance(e, dict)
                and type(e.get("slot")) is int and 0 <= e["slot"] < 36]
-    worn = data.get("armor") if isinstance(data.get("armor"), list) else []
-    spare = _spare_picks(_carried_slots(raw) or []) if data.get("snapshot_valid") is True else set()
-    picks = {(_STONE_PICK, e["damage"]) for e in carried if e["slot"] in spare}
+    worn = [e for key in ("armor", "offhand") if isinstance(data.get(key), list)
+            for e in data[key] if isinstance(e, dict)]
+    spare = _spare_gear(_carried_slots(raw) or [], worn) if data.get("snapshot_valid") is True else set()
+    picks = {(e["id"], e["damage"]) for e in carried if e["slot"] in spare}
     candidates = spent_gear(carried, worn) | _surplus_armor(carried) | picks
     protected = _bank_protection(state, carried, worn)
     available = {(e["id"], e["damage"]) for e in carried if e["slot"] not in protected
@@ -387,8 +447,8 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         # A chest screen shows no armour slots, so the worn set comes from the
         # inventory read; opening a chest does not change what is worn.
         retired = spent_gear(player, worn)
-        spare = _spare_picks(player)
-        picks = {(_STONE_PICK, s["damage"]) for s in player if s["slot"] in spare}
+        spare = _spare_gear(player, worn)
+        picks = {(s["id"], s["damage"]) for s in player if s["slot"] in spare}
         wanted = (retired | _surplus_armor(player) | picks) & spent
         protected = _bank_protection(state, player, worn)
         expected = Counter()
@@ -413,7 +473,7 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
 
             def still_bankable(source, current):
                 return (source["slot"] not in _bank_protection(state, current, worn)
-                        and (guard is None or guard(source, current)))
+                        and (guard is None or guard(source, current, worn)))
 
             if verified_quick_move(client, slot=stack["slot"], item_id=stack["id"], before_count=count,
                                    sync_id=sync_id, expected_damage=stack["damage"],

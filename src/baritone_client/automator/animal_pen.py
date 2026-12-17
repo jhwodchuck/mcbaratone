@@ -529,9 +529,17 @@ def _repair_stock(client, state, wanted):
     from ..common.home_respawn import withdraw_from_home_containers
     from .spent_gear import HOME_RADIUS, HOME_VERTICAL
 
+    from .pack_upkeep import WOODS
+
     anchor = _base_anchor(state)
-    if not _carried_fences(client) and anchor is not None:
-        withdraw_from_home_containers(client, state, "minecraft:oak_fence", wanted,
+    if _carried_fences(client) or anchor is None:
+        return
+    # A pack tidy banks every wood's fences; a wood with none at home costs only a catalog lookup.
+    for wood in WOODS:
+        have = sum(n for n, _item in _carried_fences(client))
+        if have >= wanted:
+            break
+        withdraw_from_home_containers(client, state, f"minecraft:{wood}_fence", wanted - have,
                                       origin=anchor, radius=HOME_RADIUS, max_vertical=HOME_VERTICAL,
                                       recovery=True)
 
