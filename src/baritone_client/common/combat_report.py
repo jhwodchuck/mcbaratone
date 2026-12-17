@@ -62,7 +62,7 @@ def report(
     duplicate_records = 0
     for record in records:
         event = _label(record.get("event"))
-        if not event or not (event.startswith("combat_") or event == "death_state"):
+        if not event or not (event.startswith("combat_") or event in {"death_state", "shield_damage", "offhand_action"}):
             continue
         timestamp = _timestamp(record)
         if since is not None and (timestamp is None or timestamp < since):
@@ -70,13 +70,24 @@ def report(
         if until is not None and (timestamp is None or timestamp >= until):
             continue
         if timestamp is not None or record.get("monotonic_ns") is not None:
-            fingerprint = json.dumps(record, sort_keys=True, separators=(",", ":"))
+            # Compact history drops thread, phase and monotonic clock metadata.
+            evidence = record
+            if event in ("shield_damage", "offhand_action"):
+                from ..observability import _HISTORY_FIELDS
+
+                keys = "event session_id pid unix_time attempt_id " + _HISTORY_FIELDS[event]
+                evidence = {k: record[k] for k in keys.split() if k in record}
+            fingerprint = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
             if fingerprint in seen:
                 duplicate_records += 1
                 continue
             seen.add(fingerprint)
         ordered.append((timestamp if timestamp is not None else math.inf, record))
 
+    shield_status = Counter()
+    blocked = []
+    offhand = {}
+    restoration_failures = 0
     deaths = 0
     unassigned_deaths = 0
     first_seen: dict[tuple[str | None, str], float] = {}
@@ -84,6 +95,29 @@ def report(
     for timestamp, record in sorted(ordered, key=lambda item: item[0]):
         event = record["event"]
         session = _label(record.get("session_id"))
+        if event == "shield_damage":
+            status = _label(record.get("status"))
+            if status == "measured":
+                start = _number(record.get("from_saved_at"))
+                end = _number(record.get("saved_at"))
+                amount = _number(record.get("blocked_hp"))
+                if (start is None or end is None or not 0 <= start < end <= timestamp
+                        or not math.isfinite(timestamp)
+                        or amount is None or not 0 <= amount <= 2**31 / 10):
+                    status = "invalid"
+                elif since is not None and start < since:
+                    status = "partial_window"
+                else:
+                    blocked.append(amount)
+            shield_status[status or "invalid"] += 1
+            continue
+        if event == "offhand_action":
+            context = _label(record.get("context"))
+            outcome = _label(record.get("outcome"))
+            if context and outcome:
+                offhand.setdefault(context, Counter())[outcome] += 1
+            restoration_failures += int(record.get("restored") is False)
+            continue
         if event == "death_state":
             deaths += 1
             candidates = [
@@ -194,6 +228,10 @@ def report(
         row["target_types"] = sorted(row["target_types"])
         row["observed_threat_types"] = sorted(row["observed_threat_types"])
     return {
+        "shield_blocked_damage_points": round(sum(blocked), 1) if blocked else None,
+        "shield_save_status": dict(shield_status),
+        "offhand_outcomes": offhand,
+        "offhand_unverified_restores": restoration_failures,
         "encounters": rows,
         "outcomes": dict(outcomes),
         "failed_escape_outcomes": outcomes["escape_failed"],
