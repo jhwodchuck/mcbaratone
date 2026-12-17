@@ -24,10 +24,10 @@ KEY = "machine_site"
 COBBLE, DIRT, WATER = "minecraft:cobblestone", "minecraft:dirt", "minecraft:water"
 #: The cane survey's soil and floor (cane_machine.SOIL and FLOOR).
 CANE_SOIL = frozenset({DIRT, "minecraft:grass_block", "minecraft:sand"})
-CANE_FLOOR = CANE_SOIL | {"minecraft:stone", COBBLE, "minecraft:stone_bricks"}
+CANE_FLOOR = CANE_SOIL | {"minecraft:stone", COBBLE, "minecraft:stone_bricks", "minecraft:polished_andesite"}
 #: The crafter survey's floor (crafter_machine.FLOOR).
 CRAFTER_FLOOR = frozenset({"minecraft:" + b for b in ("stone", "cobblestone", "grass_block", "dirt",
-                                                      "stone_bricks", "smooth_stone", "cobbled_deepslate")})
+                                                      "stone_bricks", "smooth_stone", "polished_andesite", "cobbled_deepslate")})
 SCORE = 90
 FAIL_RETRY_SECONDS = 3600.0
 #: The machines check their origin within 24 m of home; the site's middle stays inside that.

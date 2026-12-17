@@ -1420,7 +1420,7 @@ def _good_house_plan(x: int, y: int, z: int, size: int = 7, height: int = 4):
 
 def _matches_house_role(block_id: str, role: str) -> bool:
     if role == "floor":
-        return block_id == "minecraft:cobblestone"
+        return block_id in ("minecraft:cobblestone", "minecraft:polished_andesite")
     if block_id in STONE_SHELL_BLOCKS:  # walls and roof (see automator.stone_house)
         # Stone is the upgrade: swapping planks back in would undo it and spend
         # the eight planks reserved for the supply chest, deadlocking the base.

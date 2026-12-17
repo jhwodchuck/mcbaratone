@@ -58,7 +58,7 @@ PARTS = {
 }
 MENUS = {CRAFTER: ("CrafterMenu", 46), BARREL: ("ChestMenu", 63), HOPPER: ("HopperMenu", 41)}
 FLOOR = {"minecraft:" + b for b in ("stone", "cobblestone", "grass_block", "dirt",
-                                     "stone_bricks", "smooth_stone", "cobbled_deepslate")}
+                                     "stone_bricks", "smooth_stone", "polished_andesite", "cobbled_deepslate")}
 
 
 def _need(ok, reason):

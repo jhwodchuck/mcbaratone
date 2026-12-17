@@ -29,7 +29,7 @@ from .house_upkeep import _house_origin
 KEY = "cane_machine"
 AIR = {"minecraft:air", "minecraft:cave_air"}
 SOIL = {"minecraft:dirt", "minecraft:grass_block", "minecraft:sand"}
-FLOOR = SOIL | {"minecraft:stone", "minecraft:cobblestone", "minecraft:stone_bricks"}
+FLOOR = SOIL | {"minecraft:stone", "minecraft:cobblestone", "minecraft:stone_bricks", "minecraft:polished_andesite"}
 CANE = "minecraft:sugar_cane"
 REAR = (0, 2, 3)
 CHEST = (0, 1, -2)
