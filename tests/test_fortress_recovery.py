@@ -492,3 +492,88 @@ def test_portal_approach_survives_a_defence_cancel(monkeypatch, results, health,
         dispatch=lambda route, _p: dict(SNAPSHOT, health=health)))
     assert nether._approach_and_relocate(client, (-50, 82, -7)) is expected
     assert len(calls) == walks
+
+
+def _camp_spies(monkeypatch, rods, hunt_ok=True):
+    """Record hunts, surveys and activity marks around one camp."""
+    from baritone_client.common import fortress_shelter, nether_activity
+
+    hunts, surveys, marks = [], [], []
+
+    def hunt(client, **kwargs):
+        hunts.append(kwargs)
+        rods[0] += 2
+        return TaskResult.ok("loot acquired") if hunt_ok else TaskResult.fail("unsafe recovery")
+
+    monkeypatch.setattr(blaze_spawners, "hunt_mobs", hunt)
+    monkeypatch.setattr(blaze_spawners, "count_item", lambda *_: rods[0])
+    monkeypatch.setattr(fortress_shelter, "survey_shelter",
+                        lambda *args, **kwargs: surveys.append((args, kwargs)))
+    monkeypatch.setattr(nether_activity, "mark", lambda activity, **kwargs: marks.append((activity, kwargs)))
+    return hunts, surveys, marks
+
+
+@pytest.mark.parametrize("hunt_ok, rods_after, expected, marks_seen", [
+    (True, 6, True, ["camp_fight", "camp_done"]),
+    (False, 6, False, ["camp_fight", "camp_left"]),
+    (True, 2, False, ["camp_fight", "camp_return"]),
+])
+def test_camp_surveys_after_each_hunt_and_marks_its_activity(hunt_ok, rods_after, expected, marks_seen,
+                                                             monkeypatch):
+    spawner, approach = (0, 64, 40), (0, 64, 0)
+    recovery = BlazeApproachRecovery(_state(), SNAPSHOT)
+    rods = [rods_after - 2]
+    hunts, surveys, marks = _camp_spies(monkeypatch, rods, hunt_ok)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: pytest.fail("no bridge call")))
+    assert blaze_spawners._camp(client, spawner, target_count=6, deadline=nether.time.time() + 20,
+                                travel_to=lambda *_a, **_k: False, approach=approach,
+                                recovery=recovery) is expected
+    anchor = blaze_spawners._retreat_anchor(spawner, approach)
+    assert anchor == (0, 64, 16)
+    assert surveys == [((client, recovery, spawner), {})]
+    assert [activity for activity, _ in marks] == marks_seen
+    assert all(kwargs == {"spawner": spawner} for _, kwargs in marks)
+    assert hunts == [dict(
+        mob_types=["blaze"], required_loot={"minecraft:blaze_rod": 8 - rods_after}, search_radius=20,
+        timeout=hunts[0]["timeout"], heal_threshold=16.0, explore_when_empty=False, no_retreat=True,
+        recover_after_combat=True, recovery_anchor=anchor,
+    )]
+
+
+def test_camp_passes_its_recovery_to_every_survey(monkeypatch):
+    recovery = BlazeApproachRecovery(_state(), SNAPSHOT)
+    rods = [4]
+    hunts, surveys, marks = _camp_spies(monkeypatch, rods)
+    monkeypatch.setattr(blaze_spawners, "has_full_armor", lambda *_, **__: True)
+
+    def dispatch(route, _):
+        if route == "get_state":
+            return SNAPSHOT
+        if route == "get_block":
+            return {"id": "minecraft:spawner"}
+        pytest.fail(route)
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert blaze_spawners.camp_blaze_spawner(
+        client, FAILED, target_count=6, deadline=nether.time.time() + 20,
+        travel_to=lambda *_a, **_k: True, recovery=recovery,
+    )
+    # Once from the approach, before walking in, and once after the hunt.
+    assert surveys == [((client, recovery, FAILED), {})] * 2 and len(hunts) == 1
+    assert [activity for activity, _ in marks] == ["spawner_approach", "camp_fight", "camp_done"]
+
+
+def test_a_raising_survey_leaves_the_camp_result_unchanged(monkeypatch):
+    from baritone_client.common import fortress_shelter
+
+    def broken(*_args):
+        raise RuntimeError("view unavailable")
+
+    real = fortress_shelter.survey_shelter
+    _camp_spies(monkeypatch, [4])
+    monkeypatch.setattr(fortress_shelter, "survey_shelter", real)
+    monkeypatch.setattr(fortress_shelter, "_survey", broken)
+    recovery = BlazeApproachRecovery(_state(), SNAPSHOT)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: pytest.fail("no bridge call")))
+    assert blaze_spawners._camp(client, (0, 64, 40), target_count=6, deadline=nether.time.time() + 20,
+                                travel_to=lambda *_a, **_k: False, approach=(0, 64, 0), recovery=recovery)
