@@ -88,6 +88,8 @@ _HISTORY_FIELDS = {
     "cane_machine": "origin placed output gain step error",
     "crafter_machine": "success detail recipe queued pending",
     "machine_materials": "outcome reason shortages suppliers consumer",
+    "offhand_action": "context item previous outcome restored reason",
+    "shield_damage": "status reason total_tenths blocked_hp from_saved_at saved_at",
     "pen_lead": "family step gap_m reason recovery",
     "pen_yield": "action family before after gate_closed secured success offspring meat_collected detail",
     "furnace_station": "station status block detail loaded collected fuelled",

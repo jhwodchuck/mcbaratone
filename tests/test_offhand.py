@@ -1,0 +1,182 @@
+"""Offhand tests model the bridge's inventory slots and lost receipts."""
+
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from baritone_client.common import offhand
+from baritone_client.common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+AIR, TORCH, SHIELD = "minecraft:air", "minecraft:torch", "minecraft:shield"
+
+
+def stack(slot, item=AIR, n=0):
+    entry = dict(slot=slot, id=item, count=n)
+    if n:
+        entry.update(plain_for_crafting=True, component_hash=99 if item == SHIELD else 22)
+    return entry
+
+
+class World:
+    def __init__(self):
+        self.transport = SimpleNamespace(dispatch=self.dispatch)
+        self.player = dict(velocity={"x": 0, "z": 0, "y": -0.0784}, path_calculating=False,
+                           dimension="minecraft:overworld", is_on_ground=True, health=20, food_level=17,
+                           is_dead=False, screen="none", is_using_item=False, is_pathing=False,
+                           has_gui=False, on_fire=False, eyes_in_water=False)
+        self.frame = dict(radius=12, entities=[], count=0, skipped_count=0, player=self.player)
+        self.menu = dict(type="InventoryMenu", cursor_empty=True, sync_id=0)
+        self.inventory = [stack(i) for i in range(36)]
+        self.inventory[1] = stack(1, "minecraft:iron_pickaxe", 1)
+        self.inventory[5] = stack(5, TORCH, 4)
+        self.hand = stack(40, SHIELD, 1)
+        self.selected = 1
+        self.clicks = []
+        self.calls = []
+        self.events = []
+        self.uses = 0
+        self.timeout = False
+        self.drop = None
+        self.fail_read = 0
+
+    def dispatch(self, route, params):
+        self.calls.append(route)
+        if route == "get_screen":
+            return self.menu
+        if route == "get_state":
+            return self.player
+        if route == "get_inventory":
+            if self.fail_read:
+                self.fail_read -= 1
+                raise TimeoutError
+            return deepcopy(dict(selected_slot=self.selected, inventory=self.inventory,
+                                 offhand=[self.hand], snapshot_valid=True))
+        if route == "get_combat_snapshot":
+            return self.frame
+        assert route == "inventory_click"
+        assert not self.player["is_using_item"]
+        assert params == dict(type="SWAP", slot=params["slot"], button=40, sync_id=0)
+        self.clicks.append(params["slot"])
+        if self.drop != len(self.clicks):
+            i = params["slot"] % 36
+            self.hand, self.inventory[i] = dict(self.inventory[i], slot=40), dict(self.hand, slot=i)
+        if self.timeout:
+            raise TimeoutError
+
+    def consume(self):
+        assert self.hand["id"] == TORCH
+        self.uses += 1
+        self.hand["count"] -= 1
+        if not self.hand["count"]:
+            self.hand = stack(40)
+        return True
+
+    def run(self, use=None):
+        return offhand.try_offhand(self, TORCH, "torch", use or self.consume)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = World()
+    monkeypatch.setenv("MCBARATONE_CONTEXT_OFFHAND", "1")
+    monkeypatch.setattr(offhand, "emit_diagnostic", lambda name, **kw: w.events.append((name, kw)))
+    monkeypatch.setattr(offhand.time, "sleep", lambda _: None)
+    return w
+
+
+@pytest.mark.parametrize("source", [5, 12])
+@pytest.mark.parametrize("count", [1, 4])
+@pytest.mark.parametrize("shield", [True, False])
+def test_one_item_used_then_prior_hand_restored(world, source, count, shield):
+    world.inventory[5] = stack(5)
+    world.inventory[source] = stack(source, TORCH, count)
+    if not shield:
+        world.hand = stack(40)
+    before = dict(world.hand)
+    world.timeout = True
+    world.frame.update(entities=[{"type": "minecraft:cow", "is_aggressive": False},
+                                 {"type": "minecraft:item"}], count=2)
+    assert world.run() is True
+    assert world.hand == before and world.inventory[source]["count"] == count - 1
+    assert world.uses == 1 and world.selected == 1
+    assert world.clicks == [source + 36 if source < 9 else source] * (1 if count == 1 and not shield else 2)
+    assert world.events[-1][1]["restored"] is True
+
+
+def test_opt_in(world, monkeypatch):
+    monkeypatch.delenv("MCBARATONE_CONTEXT_OFFHAND")
+    assert world.run() is None and not world.calls
+
+
+@pytest.mark.parametrize("change", [
+    lambda w: w.player.update(dimension="minecraft:the_nether"),
+    lambda w: w.player.update(health=12),
+    lambda w: w.player.update(path_calculating=True),
+    lambda w: w.player.update(velocity={"x": .04, "z": .04}),
+    lambda w: w.player.update(is_on_ground=False),
+    lambda w: w.player.update(is_using_item=True),
+    lambda w: w.player.update(has_gui=True),
+    lambda w: w.frame.update(radius=8),
+    lambda w: w.frame.update(skipped_count=1),
+    lambda w: w.frame.update(entities=[dict(type="minecraft:zombie")], count=1),
+    lambda w: w.menu.update(cursor_empty=False),
+    lambda w: w.inventory[5].update(plain_for_crafting=False),
+    lambda w: w.hand.update(id="minecraft:totem_of_undying"),
+    lambda w: w.inventory.pop(),
+    lambda w: setattr(w, "selected", 5),
+])
+def test_unsafe_or_incomplete_preconditions_leave_hands_alone(world, change):
+    change(world)
+    assert world.run() is None and not world.clicks and not world.uses
+    assert world.events[-1][1]["outcome"] == "skipped"
+
+
+@pytest.mark.parametrize("drop", [1, 2])
+def test_never_repeat_uncertain_click(world, drop):
+    world.drop = drop
+    world.timeout = True
+    assert world.run() is False
+    assert world.uses == drop - 1
+    assert len(world.clicks) == drop
+
+
+@pytest.mark.parametrize("error", [PlayerDeathDetected, SurvivalRecoveryRequired, TimeoutError])
+def test_exception_while_holding_restores_shield_and_propagates_survival(world, error):
+    def interrupted():
+        world.fail_read = 1
+        raise error()
+    if error == TimeoutError:
+        assert world.run(interrupted) is False
+    else:
+        with pytest.raises(error):
+            world.run(interrupted)
+    assert world.hand == stack(40, SHIELD, 1)
+
+
+def test_changed_stack_blocks_restore(world):
+    def changed():
+        world.inventory[5]["component_hash"] = 120
+        return world.consume()
+    assert world.run(changed) is False
+    assert world.clicks == [41] and world.events[-1][1]["restored"] is False
+
+
+def test_callback_success_without_item_delta_is_not_proof(world):
+    assert world.run(lambda: True) is False
+    assert world.hand["id"] == SHIELD
+
+
+def test_restoration_waits_for_release(world, monkeypatch):
+    def eating():
+        world.player["is_using_item"] = True
+        return world.consume()
+    monkeypatch.setattr(offhand.time, "sleep", lambda _: world.player.update(is_using_item=False))
+    assert world.run(eating) is True and world.hand["id"] == SHIELD
+
+
+def test_late_threat_restores_shield_without_using(world, monkeypatch):
+    clear = iter((True, False))
+    monkeypatch.setattr(offhand, "_clear", lambda client: next(clear))
+    assert world.run() is False
+    assert not world.uses and world.hand["id"] == SHIELD

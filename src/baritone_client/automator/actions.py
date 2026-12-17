@@ -15,6 +15,7 @@ from enum import Enum, auto
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ..common.combat_action import dispatch_held_item_use
+from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 logger = logging.getLogger(__name__)
 
@@ -263,6 +264,16 @@ class EatAction(Action):
         try:
             self.status = ActionStatus.RUNNING
 
+            from ..common.offhand_food import try_meal
+
+            consumed = try_meal(client, self.item_id)
+            if consumed is not None:
+                if consumed:
+                    self.status = ActionStatus.COMPLETED
+                    return ActionResult.ok(f"Ate {self.item_id} from offhand")
+                self.status = ActionStatus.FAILED
+                return ActionResult.fail(f"Offhand meal unverified: {self.item_id}")
+
             # select_hotbar_item moves the item into an empty hotbar slot
             # (displacing an occupied one only if it must) and selects it --
             # this used to be a hand-rolled PICKUP-click swap here that was
@@ -285,6 +296,9 @@ class EatAction(Action):
             self.status = ActionStatus.COMPLETED
             return ActionResult.ok(f"Ate {self.item_id}")
 
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            self.status = ActionStatus.FAILED
+            raise
         except Exception as e:
             self.status = ActionStatus.FAILED
             return ActionResult.fail(str(e))

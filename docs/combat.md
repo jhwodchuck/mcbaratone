@@ -55,3 +55,40 @@ acceptance requires a disposable, explicitly authorized test world; see the
 verified survival, task resumptions, actual loot or objective progress, and
 encounter outcomes before accepting a tactical change. Offline tests do not
 establish a live combat win rate.
+
+## Offhand tasks and shield measurements
+
+Set `MCBARATONE_CONTEXT_OFFHAND=1` to let the controller borrow the
+offhand for a single routine meal, a torch, or simple block placement
+on a visible solid top face. Other placements use the existing main-hand
+path. The player must be stationary and grounded in the Overworld with
+at least 16 health and 12 hunger, no open menu, and a clear 12-block
+snapshot. An empty offhand or a shield is eligible. Other held items
+stay in place. The controller checks safety again after swapping.
+A new threat during a held action may have to wait for release.
+
+The controller locks input, verifies the exact stacks, checks the action's
+effect and consumption of one item, then checks restoration of the previous
+offhand and preservation of the main hand. A failed or ambiguous swap
+does not trigger a second use. Check `offhand_action` in the event journal
+or compact job history. Investigate `restored=false` before assuming the
+shield is available. Disable borrowing by removing the setting.
+
+For a local server, set `MCBARATONE_STATS_DIR` to the connected world's
+readable `players/stats` directory. Leave it unset for remote servers
+without access to the correct saves. The safety loop reads the current
+player's statistics at most once per 30 seconds. It records a baseline
+then reports changes to `minecraft:damage_blocked_by_shield` in
+`shield_damage` at save granularity. A rollback or identity change
+resets the baseline. Invalid or stale files interrupt continuity.
+
+Run `python -m baritone_client.common.combat_report telemetry/job_history.jsonl`
+from the controller run directory with the package installed. Include
+rotated files for longer periods and the event journal for encounter
+details. `shield_blocked_damage_points` sums measured changes in raw
+damage points (two points per heart). It is null without a complete
+measurement and zero for measured intervals with no increase.
+Intervals crossing the start of a requested window are excluded.
+A save can span several encounters. These values cannot identify
+individual hits or determine how much health armor would have saved.
+Shield holds and damage measurements are counted separately.

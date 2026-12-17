@@ -145,6 +145,12 @@ def place_block(client, x, y, z, block_type) -> bool:
 def place_block_exact(client, x, y, z, block_type, allow_break=True) -> bool:
     """Survival-safe placement AT exactly (x,y,z): moves in range, clears
     obstructions, retries, and verifies the block appeared."""
+    if not allow_break:
+        from .offhand_place import try_place
+
+        result = try_place(client, (x, y, z), block_type)
+        if result is not None:
+            return result
     h = _load()
     return bool(h["place_block_at"](make_ctx(client), x, y, z, block_type,
                                     allow_break=allow_break, allow_move=True))
