@@ -23,6 +23,7 @@ from .coordination_hub import CoordinationHub, SystemEvent, EventType
 from .pacing import wait_with_bridge_keepalive
 import logging
 
+from ..common import nether_activity
 from ..observability import begin_operation, end_operation
 
 if TYPE_CHECKING:
@@ -331,6 +332,7 @@ class PhaseExecutor:
                     reason=str(exc),
                     interruption="player_death",
                 )
+                nether_activity.emit_death_context(self.client, self.state)
                 self.interruption_reason = "player_death"
                 print(f"Phase {phase.name} interrupted for death recovery: {exc}")
                 handler.on_exit(self.client, self.resources, self.state)

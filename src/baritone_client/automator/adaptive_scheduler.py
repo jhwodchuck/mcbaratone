@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
+from ..common import nether_activity
 from ..common.combat import get_nearby_entities
 from ..common.standoff import reaching_threats
 from ..common.husbandry import BREEDING_FOOD, breed_nearby
@@ -749,11 +750,9 @@ class AdaptiveScheduler:
                 )
                 result = OpportunityResult(opportunity, success, detail, before_total, after_total)
         except Exception as exc:
-            result = OpportunityResult(
-                opportunity,
-                False,
-                f"{type(exc).__name__}: {exc}",
-            )
+            # A death swallowed here never reaches the phase executor's handler.
+            nether_activity.emit_if_death(exc, self.client, self.state)
+            result = OpportunityResult(opportunity, False, f"{type(exc).__name__}: {exc}")
         self._record_opportunity_result(result)
         if opportunity.kind is OpportunityKind.PREVENTIVE_SLEEP:
             # Rest neither produces resources nor advances the stalled-work relocation counter.

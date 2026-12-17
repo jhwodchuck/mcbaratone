@@ -5,6 +5,7 @@ import time
 from typing import Callable, Optional
 
 from . import nether as api
+from . import nether_activity
 from .combat_action import exclusive_combat_action
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
@@ -50,6 +51,7 @@ def fortress_search_center(client, state, deadline):
     # The scan radius is 20. A centroid inside solid brick is not a waypoint
     # we need to stand on when already within range.
     if math.dist(here, center) > 20:
+        nether_activity.mark("fortress_walk", target=center)
         if not blaze_travel(client, center, radius=12, timeout=120, deadline=deadline):
             return None
     return center
