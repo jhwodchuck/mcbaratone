@@ -156,7 +156,7 @@ class WorldUnlockHandler(PhaseHandler):
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
-            hunt_endermen(client, target_count=pearl_target, timeout=1200)
+            hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
             if plan.rods_missing:
                 return self._blaze_shortfall(state, plan, queue_resupply)

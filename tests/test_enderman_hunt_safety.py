@@ -7,6 +7,7 @@ noticed it had died -- it kept logging pearl progress for twelve minutes
 against a corpse. These tests lock in the repair.
 """
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -35,7 +36,10 @@ class HuntTransport:
                 "block_position": dict(self.position),
                 "difficulty": self.difficulty,
                 "health": self.health,
-                "food": self.food,
+                "food_level": self.food,
+                "is_raining": False,
+                "is_on_ground": True,
+                "world_time": 16000,
             }
         if route == "find_blocks":
             return {
@@ -98,6 +102,22 @@ def quiet_recovery(monkeypatch):
     )
 
 
+    monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda c: {"minecraft:stone": 32})
+    monkeypatch.setattr(enderman_hunt.pearl_sites, "sites", lambda *_a, **_k: [(5, 40, 5)])
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "movement_guard", lambda c: nullcontext())
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", lambda c, state, goal: goal)
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "covered", lambda *_: True)
+    monkeypatch.setattr(enderman_hunt.pearl_combat, "targets", lambda c: [
+        dict(e, uuid="example", distance=4.0, type="minecraft:enderman") for e in c.transport.endermen
+    ])
+
+    def move(client, x, y, z, **kwargs):
+        client.transport.position = dict(x=x, y=y, z=z)
+        return True
+
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", move)
+
+
 def test_hunt_runs_hostile_defense_every_poll(
     monkeypatch, frozen_clock, quiet_recovery
 ):
@@ -129,7 +149,7 @@ def test_a_dead_bot_stops_hunting(monkeypatch, frozen_clock, quiet_recovery):
 
     fallback = []
     monkeypatch.setattr(
-        enderman_hunt, "hunt_mobs", lambda *_a, **_k: fallback.append(True) or {}
+        enderman_hunt.pearl_combat, "engage", lambda *_a, **_k: fallback.append(True) or {}
     )
 
     with pytest.raises(PlayerDeathDetected):
@@ -149,15 +169,14 @@ def test_provoked_endermen_are_actually_fought(
 
     fought = []
     monkeypatch.setattr(
-        enderman_hunt,
-        "safe_combat",
-        lambda _c, target_id, **_k: fought.append(target_id) or True,
+        enderman_hunt.pearl_combat,
+        "engage",
+        lambda _c, target, center, **_k: fought.append((target["id"], center)) or "confirmed_kill",
     )
 
     enderman_hunt.hunt_endermen(client, target_count=12, timeout=30)
 
-    assert 42 in fought, "hunt provoked an Enderman without ever fighting it"
-    assert "look_at" in transport.routes()
+    assert fought == [(42, (5, 40, 5))]  # actual gaze and attack tested in test_pearl_combat
 
 
 def test_hunt_stops_below_the_regeneration_floor(
@@ -173,7 +192,7 @@ def test_hunt_stops_below_the_regeneration_floor(
 
     engaged = []
     monkeypatch.setattr(
-        enderman_hunt, "_engage_enderman", lambda *_a, **_k: engaged.append(True) or False
+        enderman_hunt.pearl_combat, "engage", lambda *_a, **_k: engaged.append(True) or False
     )
 
     enderman_hunt.hunt_endermen(client, target_count=12, timeout=30)
@@ -257,8 +276,8 @@ def test_naked_bot_never_provokes_an_enderman(
 
     engaged = []
     monkeypatch.setattr(
-        enderman_hunt,
-        "_engage_enderman",
+        enderman_hunt.pearl_combat,
+        "engage",
         lambda *_a, **_k: engaged.append(True) or False,
     )
 
@@ -273,15 +292,115 @@ def test_armored_bot_may_hunt(monkeypatch, frozen_clock, quiet_recovery):
     transport = HuntTransport(endermen=[enderman])
     client = SimpleNamespace(transport=transport)
     monkeypatch.setattr(enderman_hunt, "count_item", lambda *_a: 0)
-    monkeypatch.setattr(enderman_hunt, "_supervised_goto", lambda *_a, **_k: True)
 
     engaged = []
     monkeypatch.setattr(
-        enderman_hunt,
-        "_engage_enderman",
+        enderman_hunt.pearl_combat,
+        "engage",
         lambda *_a, **_k: engaged.append(True) or True,
     )
 
     enderman_hunt.hunt_endermen(client, target_count=12, timeout=30)
 
     assert engaged, "a fully armored bot was blocked from hunting"
+
+
+def test_hunt_records_only_observed_pearl_gain(monkeypatch, frozen_clock, quiet_recovery):
+    transport = HuntTransport(endermen=[{"id": 12, "position": dict(x=3, y=40, z=3)}])
+    client = SimpleNamespace(transport=transport)
+    stock = [2]
+    events = []
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: stock[0])
+    monkeypatch.setattr("baritone_client.common.pearl_telemetry.emit_diagnostic",
+                        lambda name, **kw: events.append((name, kw)))
+
+    def gain(*args, **kwargs):
+        stock[0] += 1
+        return "gained"
+
+    monkeypatch.setattr(enderman_hunt.pearl_combat, "engage", gain)
+    assert enderman_hunt.hunt_endermen(client, target_count=3, timeout=60) == 3
+    assert events[-1][1]["gained"] == events[-1][1]["confirmed_kills"] == 1
+    assert events[-1][1]["reason"] == "target_met"
+
+
+def test_stalls_recover_once_and_yield(monkeypatch, frozen_clock, quiet_recovery):
+    from baritone_client.common import pearl_recovery
+
+    client = SimpleNamespace(transport=HuntTransport())
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    recoveries = []
+    monkeypatch.setattr(pearl_recovery, "recover", lambda c, **kw: recoveries.append(kw) or True)
+    goals = []
+
+    def fail(c, *goal, **kwargs):
+        goals.append(goal)
+        c._last_navigation_outcome = "stalled"
+        return False
+
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", fail)
+    assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
+    assert recoveries == [{"stalled": True}]
+    assert len(goals) == 3
+
+
+def test_barren_site_rotates_and_partial_build_is_retried(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3]}})
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    visits = []
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", lambda c, s, goal: visits.append(goal))
+    for _ in range(4):
+        enderman_hunt.hunt_endermen(client, state=state, timeout=60)
+    assert visits == [(3, 40, 3)] * 3 + [(5, 40, 5)]
+
+
+def test_daylight_never_provokes(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport(endermen=[{"id": 42, "position": dict(x=5,y=40,z=5)}]))
+    read = enderman_hunt._live
+    monkeypatch.setattr(enderman_hunt, "_live", lambda c: dict(read(c), world_time=6000))
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    monkeypatch.setattr(enderman_hunt.pearl_combat, "engage", lambda *_a, **_k: pytest.fail("daytime attack"))
+    assert enderman_hunt.hunt_endermen(client, timeout=60) == 0
+
+
+def test_unverified_recovery_does_not_issue_second_goal(monkeypatch, frozen_clock, quiet_recovery):
+    from baritone_client.common import pearl_recovery
+
+    client = SimpleNamespace(transport=HuntTransport())
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    goals = []
+    monkeypatch.setattr(pearl_recovery, "recover", lambda c, **kw: None)
+
+    def fail(c, *goal, **kwargs):
+        goals.append(goal)
+        c._last_navigation_outcome = "stalled"
+        return False
+
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", fail)
+    assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
+    assert len(goals) == 1
+
+
+def test_shortage_before_departure(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda c: {"minecraft:stone": 28})
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", lambda *_a, **_k: pytest.fail("no materials"))
+    assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
+
+
+def test_defense_intervention_cancels_travel(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    monkeypatch.setattr(enderman_hunt, "defend_or_flee", lambda c: True)
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", lambda *_a, **_k: pytest.fail("unsafe navigation"))
+    assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
+
+
+def test_pending_dig_does_not_start_another_trip(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    client.transport._pearl_recovery_pending = True
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    monkeypatch.setattr(enderman_hunt, "_enderman_safety_tick", lambda *_: pytest.fail("pending dig"))
+    assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
