@@ -155,6 +155,9 @@ class SafetySystem(BackgroundSystem):
             self.try_defend()
             # Reuse the live player identity after urgent safety work.
             self._shield_stats.sample(state)
+            from ..common.offhand import recover_shield
+
+            recover_shield(self.client, state)
 
         except Exception as e:
             logger.error(f"Safety Check Failed: {e}")
