@@ -192,7 +192,6 @@ def test_craft_with_table_repairs_locally_without_following_saved_waypoint(monke
     from baritone_client.common import base
 
     client = SimpleNamespace(transport=RecordingTransport())
-    opens = iter((False, True))
     counts = {
         "minecraft:crafting_table": 1,
         # A stone axe cannot be crafted from thin air; carry its recipe stone
@@ -212,17 +211,13 @@ def test_craft_with_table_repairs_locally_without_following_saved_waypoint(monke
     monkeypatch.setattr(resources, "ensure_tool_sticks", lambda *_args: True)
     monkeypatch.setattr(resources, "_wait_for_path_completion", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(resources, "craft", fake_craft)
-    monkeypatch.setattr(base, "open_crafting_table", lambda *_args, **_kwargs: next(opens))
-    placements = []
-    monkeypatch.setattr(
-        base,
-        "place_crafting_table",
-        lambda _client, x, y, z: placements.append((x, y, z)) or True,
-    )
+    monkeypatch.setattr(base, "open_crafting_table", lambda *_args, **_kwargs: False)
+    repairs = []
+    monkeypatch.setattr(inventory, "_open_manual_crafting_table", lambda c: repairs.append(c) or True)
     monkeypatch.setattr(resources.time, "sleep", lambda _seconds: None)
 
     assert resources._craft_with_table(client, "minecraft:stone_axe", 1)
-    assert placements == [(2, 0, 0)]
+    assert repairs == [client]
     assert (
         "chat",
         {"message": "#goto crafting_table"},
@@ -292,25 +287,19 @@ def test_craft_with_table_uses_raw_plank_helper_for_table_planks(monkeypatch):
         counts[item_id] = counts.get(item_id, 0) + qty
         return True
 
-    placements = []
     monkeypatch.setattr(resources, "count_item", fake_count)
+    monkeypatch.setattr(inventory, "count_item", fake_count)
     monkeypatch.setattr(resources, "ensure_tool_sticks", lambda *_a, **_k: True)
     monkeypatch.setattr(resources, "ensure_stone_material", lambda *_a, **_k: True)
     monkeypatch.setattr(base, "open_crafting_table", lambda *_a, **_k: False)
     monkeypatch.setattr(resources, "craft", fake_craft)
-    monkeypatch.setattr(
-        inventory,
-        "_ensure_raw_planks",
-        fake_ensure_raw_planks,
-    )
+    monkeypatch.setattr(inventory, "_ensure_raw_planks", fake_ensure_raw_planks)
     monkeypatch.setattr(resources.time, "sleep", lambda _s: None)
-    monkeypatch.setattr(resources, "get_player_pos", lambda _c: (2, 0, 0))
-    monkeypatch.setattr(resources, "_wait_for_path_completion", lambda *_a, **_k: True)
-    monkeypatch.setattr(
-        base,
-        "place_crafting_table",
-        lambda _client, x, y, z: placements.append((x, y, z)) or True,
-    )
+    from baritone_client.common import crafting_workstation, harness_ops
+    monkeypatch.setattr(crafting_workstation, "reuse_table", lambda *_a, **_k: None)
+    monkeypatch.setattr(harness_ops, "craft_crafting_table_manual",
+                        lambda c: fake_craft(c, "minecraft:crafting_table", 1))
+    monkeypatch.setattr(harness_ops, "ensure_crafting_table_open", lambda c: True)
 
     assert resources._craft_with_table(client, "minecraft:flint_and_steel", 1)
     assert ensure_calls == [4]
