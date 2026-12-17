@@ -39,24 +39,8 @@ def _label(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def report(
-    records: Iterable[dict[str, Any]],
-    *,
-    since: float | None = None,
-    until: float | None = None,
-) -> dict[str, Any]:
-    """Aggregate records in a Unix timestamp window, with an exclusive end.
-
-    Action counts count telemetry records. A single route can emit an
-    attempted record and a subsequent verified or failed record.
-    Death association is inferred from one recently observed open encounter
-    in the same session, since death records carry no encounter ID.
-    """
-    if any(bound is not None and not math.isfinite(bound) for bound in (since, until)):
-        raise ValueError("window bounds must be finite")
-    if since is not None and until is not None and since >= until:
-        raise ValueError("since must precede until")
-    encounters: dict[tuple[str | None, str], dict[str, Any]] = {}
+def _window_records(records, since, until):
+    """Filter and deduplicate full and compact journals before aggregation."""
     ordered: list[tuple[float, dict[str, Any]]] = []
     seen: set[str] = set()
     duplicate_records = 0
@@ -83,7 +67,28 @@ def report(
                 continue
             seen.add(fingerprint)
         ordered.append((timestamp if timestamp is not None else math.inf, record))
+    return ordered, duplicate_records
 
+
+def report(
+    records: Iterable[dict[str, Any]],
+    *,
+    since: float | None = None,
+    until: float | None = None,
+) -> dict[str, Any]:
+    """Aggregate records in a Unix timestamp window, with an exclusive end.
+
+    Action counts count telemetry records. A single route can emit an
+    attempted record and a subsequent verified or failed record.
+    Death association is inferred from one recently observed open encounter
+    in the same session, since death records carry no encounter ID.
+    """
+    if any(bound is not None and not math.isfinite(bound) for bound in (since, until)):
+        raise ValueError("window bounds must be finite")
+    if since is not None and until is not None and since >= until:
+        raise ValueError("since must precede until")
+    encounters: dict[tuple[str | None, str], dict[str, Any]] = {}
+    ordered, duplicate_records = _window_records(records, since, until)
     shield_status = Counter()
     blocked = []
     offhand = {}
