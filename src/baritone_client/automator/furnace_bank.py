@@ -19,6 +19,7 @@ brings it forward.
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -41,6 +42,8 @@ SMELTS: Tuple[Tuple[str, str], ...] = (
     ("minecraft:potato", "minecraft:baked_potato"),
     ("minecraft:raw_copper", "minecraft:copper_ingot"),
 )
+FOODS = tuple((raw, product) for raw, product in SMELTS if product.startswith(("minecraft:cooked_", "minecraft:baked_")))
+PLANK_RESERVE = 32
 FUELS = ("minecraft:coal", "minecraft:charcoal")
 #: Carrying this many raw items is worth a visit before the booked one.
 MIN_LOAD = 1
@@ -66,6 +69,7 @@ def _count(client: Any, item: str) -> int:
 def _withdraw(client: Any, state: Any, item: str, wanted: int) -> None:
     from ..common.food_supply import _base_anchor
     from ..common.home_respawn import withdraw_from_home_containers
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from .spent_gear import HOME_RADIUS, HOME_VERTICAL
 
     anchor = _base_anchor(state)
@@ -74,6 +78,8 @@ def _withdraw(client: Any, state: Any, item: str, wanted: int) -> None:
     try:
         withdraw_from_home_containers(client, state, item, wanted, origin=anchor, radius=HOME_RADIUS,
                                       max_vertical=HOME_VERTICAL, recovery=True)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"FURNACE BANK: could not fetch {item.split(':')[-1]} ({exc})")
 
@@ -103,6 +109,8 @@ def supply_furnaces(client: Any, state: Any, block: str, wanted: int) -> int:
     cobble = _count(client, COBBLESTONE)
     if cobble < short * COBBLE_PER_FURNACE:
         _withdraw(client, state, COBBLESTONE, short * COBBLE_PER_FURNACE)
+        if getattr(client, "_storage_survival_abort", False):
+            return carried
     anchor = _base_anchor(state)
     if anchor is not None:
         goto(client, *anchor, timeout=60, tolerance=2.0)  # the house crafting table is beside it
@@ -143,6 +151,8 @@ def _fuel(client: Any, state: Any) -> Optional[str]:
         if _count(client, item):
             return item
     for item in FUELS:
+        if getattr(client, "_storage_survival_abort", False):
+            break
         if _stored(state, item):
             _withdraw(client, state, item, FETCH_FUEL)
             if _count(client, item):
@@ -150,9 +160,101 @@ def _fuel(client: Any, state: Any) -> Optional[str]:
     return None
 
 
+def _take_spare_stack(client, state, item, wanted):
+    """Verify a local general-storage chest, including the full shift-click cost."""
+    from ..common import container_reads, storage_catalog
+    from ..common.chest_pairs import complete_screen
+    from ..common.food_supply import _base_anchor
+    from ..common.storage_diagnostics import _counts, report_transfer
+    from ..common.storage_machines import reserved_output
+    from ..common.storage_safety import storage_retry_ready
+    from ..common.warehouse_planner import _player_sites
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    anchor = _base_anchor(state)
+    if not anchor or getattr(client, "_storage_survival_abort", False):
+        return False
+    catalog = storage_catalog.catalog_for(client, state)
+    protected = _player_sites(catalog.list_containers())
+    dim = "minecraft:overworld"
+    candidates = []
+    for row in catalog.find_item(item):
+        pos = tuple(row[k] for k in "xyz")
+        if (row["dimension"] == dim and (dim, pos) not in protected
+                and row["count"] >= wanted + PLANK_RESERVE
+                and abs(pos[1] - anchor[1]) <= HOME_VERTICAL
+                and math.hypot(pos[0] - anchor[0], pos[2] - anchor[2]) <= HOME_RADIUS
+                and not reserved_output(client, state, pos) and storage_retry_ready(client, pos)):
+            candidates.append((row["count"], pos))
+    if not candidates:
+        return False
+    pos = max(candidates)[1]
+    before = _count(client, item)
+    screen = container_reads.open_verified_container(client, pos, attempts=1, allow_recovery_access=False)
+    if screen is None:
+        return False
+    try:
+        if getattr(client, "_storage_survival_abort", False):
+            return False
+        live = client.transport.dispatch("get_state", {})
+        if live.get("dimension") != dim or live.get("is_dead") is not False:
+            return False
+        data = complete_screen(screen)
+        identity, stored, carried, _ = _counts(screen)
+        sync, capacity = identity
+        if before != carried[item] or sync <= 0:
+            return False
+        choices = [(s["count"], s["slot"]) for s in data["slots"]
+                   if s["slot"] < capacity and s["id"] == item
+                   and wanted <= s["count"] <= min(64, stored[item] - PLANK_RESERVE)]
+        if not choices:
+            return False
+        expected, source = min(choices)
+        client.transport.dispatch("inventory_click", dict(slot=source, type="QUICK_MOVE", button=0, sync_id=sync))
+        after = client.transport.dispatch("get_screen", {})
+        report_transfer("withdraw", pos, screen, after, 1)
+        final, remaining, held, _ = _counts(after)
+        if (identity != final or stored[item] - remaining[item] != expected
+                or held[item] - carried[item] != expected or remaining[item] < PLANK_RESERVE):
+            return False
+        storage_catalog.observe_open_container(client, pos, after, state=state)
+    finally:
+        client.transport.dispatch("close_screen", {})
+    return not getattr(client, "_storage_survival_abort", False) and _count(client, item) == before + expected
+
+
+def _food_fuel(client, state, record):
+    """Use spare burnable planks only for food when both ordinary fuels ran out."""
+    from ..common.resources import FURNACE_FUEL_SMELTS, PLANK_ITEMS
+
+    slots = record.get("furnaces")
+    pending = slots.values() if isinstance(slots, dict) else ()
+    food = {raw for raw, _ in FOODS}
+    batches = [_count(client, raw) for raw, _ in FOODS]
+    batches.extend(row["count"] for row in pending if isinstance(row, dict)
+                   and row.get("item") in food and type(row.get("count")) is int and row["count"] > 0)
+    if not any(batches):
+        return None
+    # Round each stack separately. Don't take supplies from a player container,
+    # use expedition equipment or convert carried crafting logs into fuel.
+    stored = {item: _stored(state, item) for item in PLANK_ITEMS}
+    for item in sorted(stored, key=stored.get, reverse=True):
+        wanted = sum(math.ceil(min(n, 64) / FURNACE_FUEL_SMELTS[item]) for n in batches)
+        if stored[item] < PLANK_RESERVE + wanted:
+            continue
+        before = _count(client, item)
+        if _take_spare_stack(client, state, item, wanted):
+            return item, before, wanted
+        # One bounded supply trip. A stale catalog must not trigger a long search.
+        break
+    return None
+
+
 def _stock_up(client: Any, state: Any) -> None:
     """Fetch raw stock home storage holds and the pack does not."""
     for raw, product in SMELTS:
+        if getattr(client, "_storage_survival_abort", False):
+            return
         if not product.endswith("_ingot"):
             continue
         if not _count(client, raw) and _stored(state, raw):
@@ -214,10 +316,41 @@ def _replace_missing(client, cell):
         return "" if _stand_block(client, *cell) == FURNACE else "placement unverified"
 
 
+def _approach(client, origin, record):
+    """Prefer the original stand. Retry only a verified ordinary stop."""
+    from ..common.container_reads import _safe_stand
+    from ..common.navigation import goto
+    from ..observability import emit_diagnostic
+
+    x, y, z = stand(origin)
+    primary = (x, y, z)
+    options = [primary, (x - 1, y, z), (x, y, z + 1), (x + 1, y, z + 1)]
+    previous = record.get("failed_stand")
+    if previous == list(primary):
+        options.append(options.pop(0))
+    attempts = 0
+    for target in options:
+        if target != primary and not _safe_stand(client, target):
+            continue
+        client._last_navigation_outcome = None
+        attempts += 1
+        if goto(client, *target, timeout=60 if attempts == 1 else 15, check_interval=0.25, tolerance=0.5):
+            record.pop("failed_stand", None)
+            if target != primary:
+                emit_diagnostic("furnace_station", station=target, status="alternate_arrived")
+            return True
+        reason = getattr(client, "_last_navigation_outcome", None)
+        record["failed_stand"] = list(target)
+        emit_diagnostic("furnace_station", station=target, status="bank_unreachable", detail=reason or "unknown")
+        if attempts >= 2 or reason not in ("stalled", "timeout"):
+            break
+    return False
+
+
 def _repair_bank(client, state, origin, slots):
     from ..common.combat import EntityQueryError
     from ..common.container_reads import _stand_block
-    from ..common.navigation import _UnsafeNavigationTelemetry, goto
+    from ..common.navigation import _UnsafeNavigationTelemetry
     from ..core.exceptions import CommandError, TransportError
     from ..observability import emit_diagnostic
 
@@ -233,8 +366,7 @@ def _repair_bank(client, state, origin, slots):
         return True
     if _count(client, FURNACE) < len(vacant):
         supply_furnaces(client, state, FURNACE, len(vacant))
-        if not goto(client, *stand(origin), timeout=60, check_interval=0.25, tolerance=0.5):
-            emit_diagnostic("furnace_station", station=stand(origin), status="return_failed")
+        if getattr(client, "_storage_survival_abort", False) or not _approach(client, origin, _record(state)):
             return False
     vacant.sort(key=lambda cell: abs(cell[0] - stand(origin)[0]), reverse=True)
     for cell in vacant:
@@ -259,17 +391,23 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     from ..common.crafting_stations import run_station
     from ..common.container_reads import _stand_block
     from ..observability import emit_diagnostic
-    from ..common.navigation import goto
 
     current = time.time() if now is None else float(now)
     origin = blueprint.origin_of(state, KEY)
     if origin is None or not built(state):
         return False, "no furnace bank yet", 0, 0
     record = _record(state)
+    if getattr(client, "_storage_survival_abort", False):
+        return False, "storage survival stop", 0, 0
     fuel = _fuel(client, state)
-    _stock_up(client, state)
-    if not goto(client, *stand(origin), timeout=60, check_interval=0.25, tolerance=0.5):
-        emit_diagnostic("furnace_station", station=stand(origin), status="bank_unreachable")
+    wood = None if fuel or getattr(client, "_storage_survival_abort", False) else _food_fuel(client, state, record)
+    if wood:
+        fuel, floor, budget = wood
+    if getattr(client, "_storage_survival_abort", False):
+        return False, "storage survival stop", 0, 0
+    if not wood:
+        _stock_up(client, state)
+    if getattr(client, "_storage_survival_abort", False) or not _approach(client, origin, record):
         return False, "furnace bank approach failed", 0, 0
     slots = record.get("furnaces") if isinstance(record.get("furnaces"), dict) else {}
     if not _repair_bank(client, state, origin, slots):
@@ -296,10 +434,19 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
             problems.append(f"{status} furnace at {position} ({block or 'unknown'})")
             continue
         held = slots.get(key, {}).get("item", "") if isinstance(slots.get(key), Mapping) else ""
-        choice = _pick(client, held, extra)
+        if wood:
+            if budget <= 0 or _count(client, fuel) < floor + budget:
+                break
+            choice = next(((raw, product) for raw, product in FOODS
+                           if (not held or held == raw) and _count(client, raw)), None)
+        else:
+            choice = _pick(client, held, extra)
         visit = run_station(client, "furnace", action="tend", position=position,
                             load=choice[0] if choice else None,
-                            output=choice[1] if choice else None, fuel=fuel)
+                            output=choice[1] if choice else None, fuel=fuel,
+                            **({"fuel_budget": budget, "fuel_floor": floor} if wood else {}))
+        if wood:
+            budget = budget - visit.fuelled if visit.slots_verified else 0
         status = "opened" if visit.slots_verified else "unverified" if visit.opened else "failed"
         emit_diagnostic("furnace_station", station=position, status=status,
                         detail=visit.problem, loaded=visit.loaded, collected=sum(visit.collected.values()),
@@ -331,6 +478,8 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     made = sum(collected.values())
     gains = ", ".join(f"{count} {_short(item)}" for item, count in sorted(collected.items()))
     parts = [f"collected {gains or 'nothing'}", f"loaded {loaded}", f"fuel {_short(fuel) if fuel else 'none'}"]
+    if not fuel and not loaded and any(_count(client, raw) for raw, _ in FOODS):
+        problems.append("raw food waiting for coal, charcoal or surplus planks")
     if problems:
         parts.append("problems: " + "; ".join(sorted(set(problems))))
     detail = "furnace bank: " + ", ".join(parts)

@@ -105,12 +105,22 @@ def production_due(state, signals, now, ready, trace):
     return max(offers, key=priority, default=None)
 
 
-def rearm_work(state, signals, now, ready, trace):
-    """Always return control to objective recovery after one producer visit."""
+def rearm_work(state, signals, now, ready, trace, *, client):
+    """Always return control to objective recovery after one cleanup or producer visit."""
     runtime = scheduler_runtime(state)
     if runtime.pop("producer_before_rearm", False):
         return None
-    job = production_due(state, signals, now, ready, trace)
+    job = None
+    free = getattr(signals, "free_pack_slots", None)
+    if (type(free) is int and 0 <= free < iron_stockpile.ROOM_WANTED
+            and signals.inventory_observed and signals.safe_for_local_work):
+        pack = pack_upkeep.select_pack_opportunity(client, state, signals, ready(Kind.PACK_UPKEEP, now))
+        if pack is not None and pack.target_item == "pack_space":
+            job = pack
+            if trace is not None:
+                trace.offers.append(pack)
+    if job is None:
+        job = production_due(state, signals, now, ready, trace)
     if job is not None:
         runtime["producer_before_rearm"] = True
     return job

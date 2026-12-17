@@ -250,5 +250,8 @@ def record_attempt_evidence(controller, objective, success, inventory_baselined)
         success = False
         interruption = "player_death" if isinstance(exc, PlayerDeathDetected) else "survival_recovery"
         evidence = objective_evidence_fingerprint(controller, objective, False)
+    if evidence and objective.last_evidence and evidence != objective.last_evidence:
+        from .verification_backoff import clear
+        clear(controller.state, objective.phase, "progress")
     controller.planner.record_evidence(objective, evidence)
     return success, interruption

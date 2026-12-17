@@ -107,7 +107,8 @@ def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -
 
 
 def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[str] = None,
-                 output: Optional[str] = None, fuel: Optional[str] = None) -> FurnaceVisit:
+                 output: Optional[str] = None, fuel: Optional[str] = None,
+                 fuel_budget: int = 0, fuel_floor: int = 0) -> FurnaceVisit:
     """One visit: collect, load, fuel, close. Never waits for smelting."""
     from . import container_reads, harness_ops
     from ..observability import emit_diagnostic
@@ -162,6 +163,16 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
             if _count(slots[2]):
                 visit.problem = "no room in the pack for all the output"
         burn = FUEL_SMELTS.get(fuel or "", 0)
+        wood = bool(fuel and not burn)
+        if wood:
+            from .resources import PLANK_ITEMS, FURNACE_FUEL_SMELTS
+
+            active = slots[0].get("id") if _count(slots[0]) else load
+            if fuel in PLANK_ITEMS and active in {
+                "minecraft:porkchop", "minecraft:beef", "minecraft:chicken", "minecraft:mutton",
+                "minecraft:potato",
+            }:
+                burn = FURNACE_FUEL_SMELTS[fuel]
         fuel_free = not _count(slots[1]) or slots[1].get("id") == fuel
         can_fuel = bool(burn) and fuel_free and _source(slots, fuel) is not None
         current, waiting = slots[0], slots[2]
@@ -169,6 +180,13 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
         same = not _count(current) or current.get("id") == load
         output_free = not _count(waiting) or waiting.get("id") == output
         source = _source(slots, load) if load and same and room > 0 and output_free else None
+        if wood and burn:
+            pack_fuel = sum(_count(s) for k, s in slots.items() if k >= 3 and s.get("id") == fuel)
+            available = min(fuel_budget, pack_fuel - fuel_floor, _count(slots.get(_source(slots, fuel))))
+            need = _count(current) + min(room, _count(slots.get(source)))
+            if available < math.ceil(need / burn) - _count(slots[1]):
+                source = None
+                visit.problem = "food fuel budget insufficient"
         if source is not None and (_count(slots[1]) or can_fuel):
             before = _count(current)
             payload: Dict[str, Any] = {"sync_id": sync_id, "input_slot": source}
@@ -190,6 +208,9 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
         if can_fuel:
             # Fuel for what waits in the input (none for an empty one): a lit furnace's current item is paid for.
             wanted = math.ceil(_count(slots[0]) / burn) - _count(slots[1])
+            if wood:
+                remaining = sum(_count(s) for k, s in slots.items() if k >= 3 and s.get("id") == fuel)
+                wanted = min(wanted, fuel_budget, remaining - fuel_floor)
             visit.fuelled, slots, problem = _add_fuel(client, sync_id, slots, str(fuel), wanted)
             visit.problem = visit.problem or problem
             if not slots:

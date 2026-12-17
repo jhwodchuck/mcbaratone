@@ -20,7 +20,7 @@ from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
 from .expedition_observation import observed_data
-from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs
+from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs, verification_backoff
 from . import animal_pen, bow_kit, gear_recycling, home_works, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
@@ -42,12 +42,7 @@ from .state_manager import Phase
 from .specialty_scheduler import select_profile_specialty_opportunities, select_specialty_opportunity
 from .work_progress import productive_snapshot, record_productive_attempt
 from .work_retry import prioritize_recovery, retry_cooldown
-CROP_BLOCKS = (
-    "minecraft:wheat",
-    "minecraft:carrots",
-    "minecraft:potatoes",
-    "minecraft:beetroots",
-)
+CROP_BLOCKS = ("minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots")
 _ROLE_OPPORTUNITY_KINDS = frozenset({OpportunityKind.END_SUPPLY, OpportunityKind.NETHER_SUPPLY,
     OpportunityKind.ENCHANTING_XP, OpportunityKind.DIMENSION_ENTRY, OpportunityKind.ENCHANTING_MATERIAL,
     OpportunityKind.END_FRONTIER, OpportunityKind.END_CITY_ROUTE})
@@ -481,6 +476,7 @@ class AdaptiveScheduler:
             ward_check=lambda: nether_ward_hold_reason(self.client, self.state, signals.dimension),
         )
         goal_reservations.set_goal(self.state, objective.phase if objective else None)
+        plan = verification_backoff.pace(self.state, objective, signals, plan)
         trace.plan, trace.ward_gate, hold = plan, plan.ward_gate, plan.hold
         if allows_local_work(role):
             opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace, plan=plan)
@@ -575,7 +571,8 @@ class AdaptiveScheduler:
             return primary
         if preparing and not plan.allowed:
             if plan.step == "rearm" and role is FleetRole.BALANCED:
-                return local_upkeep.rearm_work(self.state, signals, current_time, self._cooldown_ready, trace)
+                return local_upkeep.rearm_work(self.state, signals, current_time, self._cooldown_ready,
+                                               trace, client=self.client)
             return None
         if preparing and plan.step in ("make_room", "blaze_supply"):
             return local_upkeep.departure_work(self.client, self.state, signals, current_time,
