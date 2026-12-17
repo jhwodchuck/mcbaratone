@@ -97,3 +97,25 @@ Intervals crossing the start of a requested window are excluded.
 A save can span several encounters. These values cannot identify
 individual hits or determine how much health armor would have saved.
 Shield holds and damage measurements are counted separately.
+
+## Enderman hunting
+
+The End expedition counts pearls in the pack before and after each hunt.
+Scouting uses current surface blocks, clearance and block light. It stays in
+the Overworld. The controller never opens a portal to find a hunting site.
+A new site requires 29 suitable blocks for the step, pillar and 5 by 5 roof.
+The builder can trim short grass on verified natural ground. It saves its
+center and verifies the two blocks of headroom again before each fight.
+The hunter watches from cover and provokes one visible Enderman at a time
+on dry nights. It never follows a living target to collect loot.
+
+A stalled hunter may descend a verified isolated pillar one supported step
+at a time. This does not turn on general downward digging. A failed or
+ambiguous descent must end the attempt before another movement command.
+
+Run `python -m baritone_client.pearl_report telemetry --hours 24` in the
+controller run directory. The report correlates `pearl_hunt_start`,
+`pearl_hunt_action` and `pearl_hunt_end` by hunt ID. Inspect `pearl_shelter`
+and `pearl_recovery` in job history for construction or descent refusals.
+A sighting, an attack and a verified kill are separate from an inventory
+gain. Unfinished attempts and unreadable final counts have no measured yield.

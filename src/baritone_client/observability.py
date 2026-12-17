@@ -63,6 +63,12 @@ _HISTORY_FIELDS = {
     "nether_attempt": "blaze_rods goal",
     "nether_departure_deferred": "reason gold_ingots gold_total retry_at charged",
     "blaze_hunt": "blaze_rods",
+    "pearl_recovery": "success reason steps position",
+    "pearl_shelter": "reason position placed trimmed",
+    "pearl_hunt_start": "hunt_id target initial",
+    "pearl_hunt_action": "hunt_id action elapsed_s reason distance mob_id position pearls health success",
+    "pearl_hunt_end": ("hunt_id target initial final gained elapsed_s encounters confirmed_kills "
+                       "shelter_uses navigation_stalls reason"),
     "blaze_result": "blaze_rods",
     "productive_attempt": "kind progressed kind_streak streak delta detail",
     "storage_access": "chest outcome duration_ms recovery_allowed access_stand",
