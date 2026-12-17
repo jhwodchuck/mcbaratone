@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from math import dist
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Sequence, Tuple
 
+from .portal_evidence import portal_locations, portal_verified
 from .state_manager import Phase, StateManager
 from .resource_manager import ResourceManager
 from .phase_verifier_support import FOOD_ITEMS, IRON_ARMOR, SHULKER_BOXES, STONE_TOOLS
@@ -20,7 +21,7 @@ from .phase_verifier_support import position as _position, unreadable_note
 from ..common.iron_farm import verify_farm_structure_witnesses
 from ..common.storage_catalog import catalog_for
 from ..common.terraform_verify import classify_block
-from ..common.tasks import TaskResult
+from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired, TaskResult
 
 
 @dataclass(frozen=True)
@@ -73,6 +74,8 @@ class _Evidence:
         self.inventory = self._observed_inventory(self.current_inventory)
         try:
             self.stored_inventory = catalog_for(client, state).inventory_totals()
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except (OSError, RuntimeError, ValueError):
             self.stored_inventory = {}
         self._entity_cache: Dict[int, Tuple[Dict[str, Any], ...]] = {}
@@ -336,27 +339,6 @@ def _legacy_food_source_verified(evidence: _Evidence) -> bool:
         for dx in range(-1, 2)
         for dz in range(-1, 2)
         for dy in (0, 1)
-    )
-
-
-def _portal_location(evidence: _Evidence) -> Any:
-    locations = evidence.custom("locations", "nether_portal", default=[])
-    if isinstance(locations, list) and locations:
-        return locations[0]
-    return evidence.custom("nether_portal")
-
-
-def _portal_verified(evidence: _Evidence) -> bool:
-    location = _portal_location(evidence)
-    if not isinstance(location, Mapping):
-        return False
-    try:
-        x, y, z = int(location["x"]), int(location["y"]), int(location["z"])
-    except (KeyError, TypeError, ValueError):
-        return False
-    return any(
-        evidence.block_id(pos) == "minecraft:nether_portal"
-        for pos in ((x, y, z), (x, y + 1, z), (x + 1, y, z), (x - 1, y, z))
     )
 
 
@@ -676,8 +658,8 @@ def _specs() -> Dict[Phase, _Spec]:
             ),
         )),
         Phase.NETHER_AND_BLAZE: _Spec(("T1206", "T1207"), (
-            _check("Nether portal location persisted", lambda e: bool(_portal_location(e))),
-            _check("portal blocks verified in-world", _portal_verified),
+            _check("Nether portal location persisted", lambda e: bool(portal_locations(e))),
+            _check("portal blocks verified in-world", portal_verified),
             _check("at least six blaze rods observed", lambda e: e.count("minecraft:blaze_rod") >= 6),
             _check(
                 "Nether fortress location persisted",
@@ -773,6 +755,8 @@ class PhaseVerifier:
             return VerificationResult(False, f"No postcondition verifier registered for {phase.name}")
         try:
             evidence = _Evidence(self.client, self.resources, self.state, phase, result)
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
         except Exception as exc:
             return VerificationResult(False, f"Could not capture live evidence: {exc}", spec.gate_ids)
 
@@ -780,6 +764,8 @@ class PhaseVerifier:
         for check in spec.checks:
             try:
                 passed = bool(check.predicate(evidence))
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
             except Exception as exc:
                 missing.append(f"{check.description} (error: {exc})")
             else:

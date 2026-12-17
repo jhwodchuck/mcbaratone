@@ -118,15 +118,26 @@ def test_opt_in(world, monkeypatch):
     lambda w: w.player.update(is_using_item=True),
     lambda w: w.player.update(has_gui=True),
     lambda w: w.frame.update(radius=8),
+    lambda w: w.frame.update(snapshot_valid=False),
+    lambda w: w.frame.update(complete=False),
+    lambda w: w.frame.update(status="error"),
     lambda w: w.frame.update(skipped_count=1),
     lambda w: w.frame.update(entities=[dict(type="minecraft:zombie")], count=1),
     lambda w: w.menu.update(cursor_empty=False),
+    lambda w: w.inventory.pop(),
+])
+def test_unsafe_or_incomplete_placement_defers_both_hands(world, change):
+    change(world)
+    assert world.run() is False and not world.clicks and not world.uses
+    assert world.events[-1][1]["outcome"] == "deferred"
+
+
+@pytest.mark.parametrize("change", [
     lambda w: w.inventory[5].update(plain_for_crafting=False),
     lambda w: w.hand.update(id="minecraft:totem_of_undying"),
-    lambda w: w.inventory.pop(),
     lambda w: setattr(w, "selected", 5),
 ])
-def test_unsafe_or_incomplete_preconditions_leave_hands_alone(world, change):
+def test_safe_ineligible_stack_permits_fallback(world, change):
     change(world)
     assert world.run() is None and not world.clicks and not world.uses
     assert world.events[-1][1]["outcome"] == "skipped"
@@ -243,3 +254,143 @@ def test_pending_retires_on_same_item_drift(world):
     world.hand["count"] -= 1
     offhand.recover_shield(world, world.player)
     assert world.transport._offhand_pending is None and world.clicks == [41]
+
+
+@pytest.mark.parametrize("held", ["brief", "persistent", "late_threat"])
+def test_build_contending_with_combat(world, held):
+    from threading import Event, Thread
+
+    ready, release = Event(), Event()
+    world.inventory[5]["id"] = "minecraft:cobblestone"
+
+    def combat():
+        with offhand.exclusive_combat_action(world):
+            ready.set()
+            if held == "persistent":
+                release.wait(3)
+            else:
+                release.wait(0.04)
+                if held == "late_threat":
+                    world.player["is_using_item"] = True
+
+    def use():
+        world.uses += 1
+        world.hand["count"] -= 1
+        return True
+
+    owner = Thread(target=combat)
+    owner.start()
+    try:
+        assert ready.wait(1)
+        result = offhand.try_offhand(world, "minecraft:cobblestone", "build", use)
+        if held == "persistent":
+            assert owner.is_alive()
+            assert result is False and not world.calls
+            assert world.events[-1][1]["outcome"] == "deferred"
+            assert world.events[-1][1]["reason"] == "controls_busy"
+            assert world.events[-1][1]["restored"] is None
+        elif held == "brief":
+            assert result is True and world.clicks == [41, 41] and world.uses == 1
+            assert world.hand["id"] == SHIELD
+        else:
+            assert result is False and not world.clicks and not world.uses
+            assert world.events[-1][1]["outcome"] == "deferred"
+            assert world.events[-1][1]["reason"] == "unsafe_or_unobserved"
+    finally:
+        release.set()
+        owner.join(1)
+
+
+def test_contention_does_not_hide_deferred_shield_recovery(world, tmp_path, monkeypatch):
+    import json
+    import time
+    from baritone_client import observability
+
+    monkeypatch.setattr(observability, "_event_path", lambda: tmp_path / "events.jsonl")
+    failed = dict(event="offhand_action", context="torch", item=TORCH, previous=SHIELD,
+                  outcome="failed", restored=False, reason="restore_unverified", unix_time=time.time())
+    busy = dict(event="offhand_action", outcome="deferred", reason="controls_busy")
+    (tmp_path / "job_history.jsonl").write_text(json.dumps(failed) + "\n" + json.dumps(busy))
+    assert offhand._startup_item() == TORCH
+
+
+@pytest.mark.parametrize("context", ["build", "torch"])
+@pytest.mark.parametrize("change", ["busy", "hostile", "unknown", "inventory", "pending", "dimension"])
+def test_placement_callers_never_take_over_unsafe_controls(world, monkeypatch, context, change):
+    from baritone_client.common import harness_ops, path_lighting
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("main-hand fallback after an unsafe observation")
+
+    monkeypatch.setattr(harness_ops, "_load", forbidden)
+    monkeypatch.setattr(path_lighting.inventory, "select_item", forbidden)
+    monkeypatch.setattr(path_lighting.inventory, "count_item", lambda *_: 4)
+    cell = (1, 64, 1)
+    world.player["position"] = {"x": 0, "y": 64, "z": 0}
+
+    def dispatch(route, params):
+        if route == "get_block":
+            return dict(loaded=True, id=AIR if params["y"] == 64 else "minecraft:stone")
+        if route == "get_combat_snapshot":
+            if change == "busy":
+                world.player["is_using_item"] = True
+            elif change == "dimension":
+                world.player["dimension"] = "minecraft:the_nether"
+            elif change == "hostile":
+                world.frame.update(entities=[{"type": "minecraft:zombie"}], count=1)
+            elif change == "unknown":
+                raise TimeoutError
+            elif change == "inventory":
+                world.fail_read = 1
+        return world.dispatch(route, params)
+
+    world.transport.dispatch = dispatch
+    if change == "pending":
+        world.transport._offhand_pending = object()
+    if context == "build":
+        world.inventory[5]["id"] = "minecraft:cobblestone"
+        assert harness_ops.place_block_exact(world, *cell, "minecraft:cobblestone", allow_break=False) is False
+    else:
+        assert path_lighting._place(world, (0, 64, 0), cell, 0) == "unverified"
+    assert not world.clicks and not world.uses and world.hand["id"] == SHIELD
+    assert world.events[-1][1]["outcome"] == "deferred"
+
+
+@pytest.mark.parametrize("dimension,policy", [
+    ("minecraft:the_nether", "shelter"),
+    ("minecraft:the_end", "shelter"),
+    ("minecraft:overworld", "special_block"),
+    ("minecraft:overworld", "occupied"),
+    ("minecraft:overworld", "selected"),
+])
+def test_ordinary_builds_reach_main_hand_before_or_after_offhand_policy(world, monkeypatch, dimension, policy):
+    from baritone_client.common import harness_ops
+
+    calls = []
+    item = "minecraft:chest" if policy == "special_block" else "minecraft:cobblestone"
+    world.inventory[5]["id"] = item
+    world.player.update(dimension=dimension, position={"x": 0, "y": 64, "z": 0})
+    if policy == "occupied":
+        world.hand = stack(40, "minecraft:totem_of_undying", 1)
+    if policy == "selected":
+        world.selected = 5
+
+    def dispatch(route, params):
+        if route == "get_block":
+            return dict(loaded=True, id=AIR if params["y"] == 64 else "minecraft:stone")
+        return world.dispatch(route, params)
+
+    def place(ctx, x, y, z, block, **kwargs):
+        calls.append((ctx, x, y, z, block, kwargs))
+        return True
+
+    world.transport.dispatch = dispatch
+    monkeypatch.setattr(harness_ops, "_load", lambda: {"place_block_at": place})
+    monkeypatch.setattr(harness_ops, "make_ctx", lambda client: client)
+    assert harness_ops.place_block_exact(world, 1, 64, 1, item, allow_break=False)
+    assert calls == [(world, 1, 64, 1, item, dict(allow_break=False, allow_move=True))]
+    assert not world.clicks and not world.uses
+    if policy in ("shelter", "special_block"):
+        assert "get_combat_snapshot" not in world.calls
+    else:
+        assert world.events[-1][1]["outcome"] == "skipped"

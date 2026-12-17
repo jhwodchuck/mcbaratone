@@ -8,6 +8,7 @@ from pprint import pformat
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 
 from .state_manager import Phase, StateManager
+from . import verification_backoff
 from ..common.tasks import (
     PlayerDeathDetected,
     IncrementalProgressRequired,
@@ -281,14 +282,14 @@ class PhaseExecutor:
                 max_attempts=retry_limit + 1,
             )
             try:
-                # Refresh inventory before phase
                 self.resources.refresh_inventory()
                 
-                # Execute phase
                 self._report_progress(phase, 0.0, f"Starting {handler.get_name()}")
                 result = self._coerce_result(handler.execute(self.client, self.resources, self.state))
                 if result.success and self.verifier is not None:
                     verification = self.verifier.verify(phase, result)
+                    if verification_backoff.record(self.state, phase, verification):
+                        retry_limit = retries
                     if not verification.success:
                         result = TaskResult.fail(
                             f"Phase postcondition verification failed: {verification.reason}",

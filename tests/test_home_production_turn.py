@@ -110,3 +110,35 @@ def test_stalled_cleanup_yields_one_turn_only_with_space_and_no_armor_need(home,
     assert choose_departure(2).kind is Kind.ANIMAL_PEN
     monkeypatch.setattr(local_upkeep.armor_upkeep, "select_armor_opportunity", lambda *_: armor)
     assert choose_departure(2) == armor
+
+
+def test_crowded_rearm_offers_one_cleanup_then_returns_control(home):
+    state, signals = home
+    scheduler = adaptive.AdaptiveScheduler(SimpleNamespace(), None, state)
+    turn = plan.TurnPlan(step="rearm", allowed=frozenset())
+
+    def pick(s):
+        return scheduler.select_local_opportunity(s, [Phase.SPAWN_BOOTSTRAP], plan=turn)
+
+    assert pick(signals).target_item == "pack_space"
+    assert pick(signals) is None
+    assert pick(replace(signals, inventory_observed=False)) is None
+    assert pick(replace(signals, position=(110, 60, 120))) is None
+    assert pick(replace(signals, free_pack_slots=10)).kind is Kind.ANIMAL_PEN
+
+
+def test_prove_return_before_cleanup_then_take_only_one_turn(home):
+    state, signals = home
+    signals = replace(signals, inventory={"minecraft:blaze_rod": 6, "minecraft:bread": 48})
+
+    def turn(phase, spent=False):
+        return plan.plan_turn(phase, signals, focused=True, optional_spent=spent, resupply=False,
+                              food_check=lambda _: "", ward_check=lambda: "")
+
+    assert turn(Phase.NETHER_AND_BLAZE).step == "verify_return"
+    tidy = turn(Phase.WORLD_UNLOCK)
+    assert tidy.step == "make_room"
+    job = adaptive.AdaptiveScheduler(SimpleNamespace(), None, state).select_local_opportunity(
+        signals, [Phase.SPAWN_BOOTSTRAP], plan=tidy)
+    assert job.target_item == "pack_space"
+    assert turn(Phase.WORLD_UNLOCK, True).step == "acquire_pearls"

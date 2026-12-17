@@ -12,6 +12,8 @@ from ..observability import emit_diagnostic
 from .combat_action import exclusive_combat_action
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
+# Allow a brief holder to finish. Never interrupt combat or loop on the lock.
+_PLACEMENT_WAIT_SECONDS = 0.35
 _AIR = "minecraft:air"
 _SHIELD = "minecraft:shield"
 _INTERRUPTS = (PlayerDeathDetected, SurvivalRecoveryRequired)
@@ -25,7 +27,9 @@ def enabled() -> bool:
 def _clear(client):
     frame = client.transport.dispatch("get_combat_snapshot", {"radius": 12})
     entities = frame.get("entities")
-    if (frame.get("error") or frame.get("success") is False or frame.get("skipped_count") != 0
+    if (frame.get("error") or frame.get("success", True) is not True
+            or frame.get("snapshot_valid", True) is not True or frame.get("complete", True) is not True
+            or frame.get("status") in ("error", "failed", "failure") or frame.get("skipped_count") != 0
             or frame.get("radius", 0) < 12 or not isinstance(entities, list)
             or frame.get("count") != len(entities) or frame.get("serialization_errors")):
         return False
@@ -143,7 +147,7 @@ def _startup_item():
             if b'"offhand_action"' not in line:
                 continue
             event = json.loads(line)
-            if event.get("outcome") == "skipped":
+            if event.get("outcome") in ("skipped", "deferred"):
                 continue
             if (event.get("event") == "offhand_action" and event.get("previous") == _SHIELD
                     and event.get("restored") is False and event.get("reason") == "restore_unverified"
@@ -240,9 +244,12 @@ def try_offhand(client, item: str, context: str, use: Callable[[], bool]) -> Opt
     asynchronous key release. Both hands are guarded until restoration.
     """
     previous = None
+    placement = context in ("torch", "build")
 
-    def report(result, reason, restored=None):
+    def report(result, reason, restored=None, *, deferred=False):
         outcome = {None: "skipped", True: "verified", False: "failed"}[result]
+        if deferred:
+            outcome = "deferred"
         emit_diagnostic("offhand_action", context=context, item=item, previous=previous,
                         outcome=outcome, restored=restored, reason=reason)
         return result
@@ -250,14 +257,24 @@ def try_offhand(client, item: str, context: str, use: Callable[[], bool]) -> Opt
     if not enabled():
         return report(None, "disabled")
     attempted = restored = False
+
+    def unsafe(reason):
+        # A skipped placement permits the caller to select a main-hand item.
+        # During combat, menu transitions or incomplete reads, defer both hands.
+        return report(False if placement else None, reason, deferred=placement)
+
+    wait = _PLACEMENT_WAIT_SECONDS if placement else 0.0
     try:
-        with exclusive_combat_action(client, blocking=False) as acquired:
+        # try_place already routes non-Overworld and unsupported sites to
+        # conventional placement. A dimension change here invalidates that
+        # earlier target, just as a new threat invalidates the safe stop.
+        with exclusive_combat_action(client, blocking=False, wait_seconds=wait) as acquired:
             if not acquired:
-                return report(False, "controls_busy")
+                return report(False, "controls_busy", deferred=True)
             if getattr(client.transport, "_offhand_pending", None) is not None:
-                return report(None, "awaiting_restore")
+                return unsafe("awaiting_restore")
             if context not in {"torch", "food", "build"} or not _clear(client):
-                return report(None, "unsafe_or_unobserved")
+                return unsafe("unsafe_or_unobserved")
             selected, inventory, off = _read(client)
             previous = off["id"]
             if previous != _AIR and not (
@@ -304,4 +321,6 @@ def try_offhand(client, item: str, context: str, use: Callable[[], bool]) -> Opt
         report(False, "interrupted", restored if attempted else None)
         raise
     except Exception as exc:
-        return report(False if attempted else None, type(exc).__name__, restored if attempted else None)
+        if not attempted:
+            return unsafe(type(exc).__name__)
+        return report(False, type(exc).__name__, restored)
