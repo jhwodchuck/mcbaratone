@@ -1309,28 +1309,28 @@ class FoodAndIronHandler(PhaseHandler):
         """Create a nearby survival crafting table without leaving the mine."""
         if not self._reserve_inventory_space(client, minimum_free_slots=2):
             return False
-        nearby, local = iron_age_provisioning.mining_workstation_targets(
-            self, client
-        )
+        from ...common import automation_utils, inventory, workstation_ledger
 
+        if workstation_ledger.near_home(client):
+            if not inventory._open_manual_crafting_table(client):
+                return False
+            _safe_close_screen(client, "home crafting table")
+            return True
+
+        nearby, local = iron_age_provisioning.mining_workstation_targets(self, client)
         if nearby is not None:
             if harness_ops.ensure_crafting_table_open(client, table_pos=nearby):
                 _safe_close_screen(client, "nearby crafting table")
                 return True
             print(f"  Nearby crafting table at {nearby} could not be opened.")
-
         if local is None:
             print("  No supported local position is available for a mining workstation.")
             return False
-
         if count_item(client, "minecraft:crafting_table") < 1:
             print("  Crafting a local deep-mining workstation...")
             if not craft(client, "minecraft:crafting_table", 1):
                 return False
-
-        from ...common.automation_utils import place_block
-
-        if not place_block(client, *local, "minecraft:crafting_table"):
+        if not automation_utils.place_block(client, *local, "minecraft:crafting_table"):
             return False
         if not harness_ops.ensure_crafting_table_open(client, table_pos=local):
             return False

@@ -47,8 +47,12 @@ class World:
                          "open": "false", "facing": "north"}
             return {"id": block, "state": props}
         if route == "get_state":
-            return {"world_time": self.clock, "health": 20, "food_level": 20,
-                    "dimension": "minecraft:overworld", "is_dead": False}
+            from tests.test_path_lighting import live
+            return live((0, GROUND_Y + 1, 0), world_time=self.clock, food_level=20,
+                        is_thundering=False, path_calculating=False, screen="none", has_gui=False, is_using_item=False)
+        if route == "get_combat_snapshot":
+            return dict(snapshot_version=1, tick=2, radius=12, player=self.dispatch("get_state", {}),
+                        entities=[], count=0, skipped_count=0)
         if route == "close_screen":
             return {}
         if route == "chat":
@@ -403,6 +407,7 @@ def test_wall_is_independent_of_lighting_and_house_repairs():
 
 
 def test_house_upkeep_runs_the_wall_by_day_and_skips_it_at_night(world, monkeypatch):
+    monkeypatch.setattr("baritone_client.automator.wall_yard.maintain", lambda *_: (0, "clear"))
     monkeypatch.setattr("baritone_client.automator.storehouse.storehouse_wanted", lambda *_a: False)
     monkeypatch.setattr("baritone_client.automator.stone_house.reclad_wanted", lambda *_a: False)
     monkeypatch.setattr("baritone_client.automator.base_lighting.light_base", lambda *_a: (0, 0, "lit"))

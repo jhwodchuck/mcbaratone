@@ -62,6 +62,8 @@ _HISTORY_FIELDS = {
     "scheduler_decision": "selected decision goal goal_step seconds_since_progress hold_reason ward_hold_age_s held_phase reserve_before reserve_target gates blaze_rods",
     "nether_attempt": "blaze_rods goal",
     "nether_departure_deferred": "reason gold_ingots gold_total retry_at charged",
+    "base_wall_yard": "changed total detail cursor scanned filled skipped",
+    "wall_debris": "outcome position block removed candidates protected observed",
     "blaze_hunt": "blaze_rods",
     "pearl_recovery": "success reason steps position",
     "pearl_shelter": "reason position placed trimmed",
