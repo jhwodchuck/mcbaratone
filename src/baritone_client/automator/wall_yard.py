@@ -13,7 +13,7 @@ from .wall_debris import _block
 FILL = ("minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:dirt",
         "minecraft:stone", "minecraft:andesite", "minecraft:granite", "minecraft:diorite")
 GROUND = set(FILL) | {"minecraft:grass_block", "minecraft:coarse_dirt", "minecraft:deepslate",
-                      "minecraft:gravel", "minecraft:tuff", "minecraft:podzol"}
+                      "minecraft:polished_andesite", "minecraft:gravel", "minecraft:tuff", "minecraft:podzol"}
 SIDES = ((1, 0), (-1, 0), (0, 1), (0, -1))
 TILE = 9
 BATCH = 4

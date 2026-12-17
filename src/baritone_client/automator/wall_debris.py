@@ -18,7 +18,7 @@ TABLE = "minecraft:crafting_table"
 REMOVABLE = (TABLE, "minecraft:dirt")
 AIR = {"minecraft:air", "minecraft:cave_air"}
 GROUND = {"minecraft:" + name for name in ("stone", "grass_block", "dirt", "cobblestone",
-          "andesite", "granite", "diorite", "cobbled_deepslate")}
+          "andesite", "polished_andesite", "granite", "diorite", "cobbled_deepslate")}
 SIDES = ((1, 0), (-1, 0), (0, 1), (0, -1))
 LEDGERS = ("temporary_workstations", "wall_debris_allowlist")
 STOP = "unsafe or unverified"
