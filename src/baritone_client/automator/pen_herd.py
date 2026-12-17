@@ -40,6 +40,10 @@ FAMILIES: Tuple[Tuple[str, str], ...] = (
 LURE_RADIUS = 112.0
 #: Wild animals this far above or below the pen floor are on a cliff or in a cave.
 LURE_RISE = 24.0
+#: Only extend the search to complete a breeding pair.
+MATE_RADIUS = 160.0
+MATE_RISE = 48.0
+MATE_SCAN = 180  # horizontal range, climb and gate-to-center offset
 #: Tempted animals follow from about ten blocks; past this one is lost.
 TEMPT_RANGE = 9.0
 #: Walk on only while the animal is this close behind.
@@ -101,7 +105,8 @@ def _gap(a: Sequence[float], b: Sequence[float]) -> float:
     return math.dist((a[0], a[1], a[2]), (b[0], b[1], b[2]))
 
 
-def census(client: Any, origin: Position, size: int) -> Tuple[Dict[str, List[dict]], Dict[str, List[dict]]]:
+def census(client: Any, origin: Position, size: int, *, mate_family: Optional[str] = None
+           ) -> Tuple[Dict[str, List[dict]], Dict[str, List[dict]]]:
     """``(penned, wild)`` animals by kind; wild ones are adults near the pen, nearest first."""
     from ..common.combat import get_nearby_entities
     from ..common.pen_guard import inside
@@ -110,17 +115,25 @@ def census(client: Any, origin: Position, size: int) -> Tuple[Dict[str, List[dic
     middle = (origin[0] + size / 2, origin[1] + 1, origin[2] + size / 2)
     penned: Dict[str, List[dict]] = {}
     wild: Dict[str, List[Tuple[float, dict]]] = {}
-    for entity in get_nearby_entities(client, int(LURE_RADIUS) + 16, raise_on_error=True):
+    candidates = []
+    for entity in get_nearby_entities(client, MATE_SCAN, raise_on_error=True):
         family = normalize_mob_type(entity.get("type"))
         position = _pos(entity) if family in kinds else None
         if position is None:
             continue
         if inside(origin, size, entity, ring=True):
             penned.setdefault(family, []).append(entity)
-        elif not entity.get("is_baby", False) and -16 <= position[1] - middle[1] <= LURE_RISE:
-            far = math.hypot(position[0] - middle[0], position[2] - middle[2])
-            if far <= LURE_RADIUS:
-                wild.setdefault(family, []).append((far, entity))
+        elif entity.get("is_baby") is False:
+            candidates.append((family, entity, position))
+    # A scouting pass can lose sight of the penned adult. Its family is
+    # supplied from the census beside the closed gate in that case.
+    for family, entity, position in candidates:
+        adults = len(_adults(penned.get(family, [])))
+        mate = adults == 1 or (family == mate_family and adults == 0)
+        far = math.hypot(position[0] - middle[0], position[2] - middle[2])
+        if far <= (MATE_RADIUS if mate else LURE_RADIUS) and -16 <= position[1] - middle[1] <= (
+                MATE_RISE if mate else LURE_RISE):
+            wild.setdefault(family, []).append((far, entity))
     return penned, {family: [e for _far, e in sorted(found, key=lambda pair: pair[0])]
                     for family, found in wild.items()}
 
@@ -129,10 +142,10 @@ def _adults(animals: Sequence[dict]) -> List[dict]:
     return [animal for animal in animals if not animal.get("is_baby", False)]
 
 
-def _find(client: Any, entity_id: Any) -> Optional[dict]:
+def _find(client: Any, entity_id: Any, radius: int = 24) -> Optional[dict]:
     from ..common.combat import get_nearby_entities
 
-    return next((e for e in get_nearby_entities(client, 24) if e.get("id") == entity_id), None)
+    return next((e for e in get_nearby_entities(client, radius) if e.get("id") == entity_id), None)
 
 
 # --- choosing ---------------------------------------------------------------------
@@ -330,13 +343,31 @@ def lure(client: Any, origin: Position, size: int, gate: Position, food: str, an
     start = _pos(animal)
     if start is None or not _hold(client, food):
         return False, f"could not hold {food.split(':')[-1]} up to the {kind}"
+
+    from .pen_scout import _clear, _safe
+
+    distant = (_gap(start, outside) > LURE_RADIUS or start[1] - outside[1] > LURE_RISE)
+    if distant and not _clear(client):
+        return False, f"waiting for safe daylight to approach a distant {kind}"
+
+    def approach(target, timeout, outbound=False):
+        from .storehouse import _unsafe_stop
+
+        client._last_navigation_outcome = None
+        reached = goto(client, *map(math.floor, target), timeout=timeout, tolerance=2.0, radius=1,
+                       route_guard=_safe if distant and outbound else lambda live: live.get("health", 0) >= MIN_HEALTH)
+        return reached or not _unsafe_stop(client)
+
     spot = start
     for _try in range(APPROACH_TRIES):
-        goto(client, *map(math.floor, spot), timeout=45, tolerance=2.0, radius=1)
-        me, current = _me(client), _find(client, animal.get("id"))
+        if not approach(spot, 45, outbound=True):
+            return False, f"unsafe or unverified approach to the {kind}"
+        me, current = _me(client), _find(client, animal.get("id"), MATE_SCAN)
         spot = None if current is None else _pos(current)
         if me is None or spot is None:
             return False, f"lost sight of the {kind}"
+        if me[3] < MIN_HEALTH:
+            return False, f"health fell to {me[3]:.0f} while approaching the {kind}"
         if _gap(me, spot) <= CATCH_UP:
             break
     else:
@@ -370,8 +401,9 @@ def lure(client: Any, origin: Position, size: int, gate: Position, food: str, an
 
     waypoints = list(_waypoints(spot, origin, size, outside))
     recoveries = stalls = 0
-    deadline = time.monotonic() + 240
-    for _step in range(MAX_LEAD_STEPS):
+    scale = max(1.0, min(_gap(outside, spot), MATE_SCAN) / LURE_RADIUS)
+    deadline = time.monotonic() + 240 * scale
+    for _step in range(math.ceil(MAX_LEAD_STEPS * scale)):
         if time.monotonic() >= deadline:
             return False, f"timed out leading the {kind}"
         current, why = following(FOLLOW_GAP)
@@ -379,13 +411,14 @@ def lure(client: Any, origin: Position, size: int, gate: Position, food: str, an
             me = _me(client)
             spot = _pos(_find(client, animal.get("id")) or {})
             gap = _gap(me, spot) if me and spot else None
-            retry = (gap is not None and me[3] >= MIN_HEALTH and recoveries < MAX_RECOVERIES
+            retry = (gap is not None and me[3] >= MIN_HEALTH and recoveries < math.ceil(MAX_RECOVERIES * scale)
                      and gap > FOLLOW_GAP and "stopped following" in why)
             emit_diagnostic("pen_lead", family=kind, step=_step, gap_m=gap, reason=why, recovery=retry)
             if not retry:
                 return False, f"{why} after {_step} step(s)"
             recoveries += 1
-            goto(client, *map(math.floor, spot), timeout=15, tolerance=2.0, radius=1)
+            if not approach(spot, 15):
+                return False, f"unsafe or unverified reapproach to the {kind}"
             continue
         me = _me(client)
         if me is None:
@@ -401,12 +434,14 @@ def lure(client: Any, origin: Position, size: int, gate: Position, food: str, an
             return False, "animal lead reached the gate column at the wrong height"
         stride = min(STEP if not recoveries else 1.8, left) / left
         _hold(client, food)  # Baritone may have swapped the held slot
+        client._last_navigation_outcome = None
         goto_xz(client, int(math.floor(me[0] + (target[0] + 0.5 - me[0]) * stride)),
                 int(math.floor(me[2] + (target[2] + 0.5 - me[2]) * stride)), timeout=10, tolerance=0.7,
                 check_interval=0.25, route_guard=within_range)
         end = _me(client)
         stalls = stalls + 1 if not end or _gap(me, end) < 0.5 else 0
-        if stalls >= 3 or getattr(client, "_last_navigation_survival_abort", False):
+        if (stalls >= 3 or getattr(client, "_last_navigation_survival_abort", False)
+                or client._last_navigation_outcome == "defense_abort"):
             return False, f"unsafe or blocked while leading the {kind} after {_step + 1} step(s)"
     else:
         return False, f"the {kind} was too far from the pen to lead in"
@@ -535,6 +570,11 @@ def tend_pen(client: Any, state: Any, origin: Position, size: int, gate: Positio
     # adult of its kind is available. Keep a lone candidate eligible.
     for candidates in wild.values():
         candidates.sort(key=lambda a: a.get("id") == herd.get("failed_lead_id"))
+    from .pen_scout import scout_mate
+
+    scout_stop = scout_mate(client, origin, size, gate, herd, penned, wild)
+    if scout_stop:
+        return False, scout_stop, before, before
     plan, why = choose(penned, wild, bred_at, now, _food_ready(client, state))
     if plan is None:
         emit_diagnostic("pen_yield", action="inspect", before=before, after=before, gate_closed=True,

@@ -107,6 +107,9 @@ class Paddock:
 
     def dispatch(self, route, payload=None):
         payload = payload or {}
+        if route == "get_combat_snapshot":
+            return dict(player=dict(dimension="minecraft:overworld", health=self.health, food_level=20,
+                                    world_time=2000), radius=16, skipped_count=0, entities=[])
         if route == "get_state":
             return {"health": self.health, "position": dict(zip("xyz", self.me))}
         if route == "get_entities":
@@ -572,3 +575,77 @@ def test_try_next_adult_when_last_lead_failed(monkeypatch):
     assert not ok and record["herd"]["failed_lead_id"] == nearest
     assert _tend(yard, **record)[0][0]
     assert yard.penned()[0]["id"] == mate
+
+
+@pytest.mark.parametrize("scouting", [True, False])
+def test_only_mate_gets_extended_search_with_or_without_gate_in_view(monkeypatch, scouting):
+    yard = Paddock(monkeypatch)
+    mate = yard.add("pig", 103.5, -56.5)
+    yard.animals[mate]["pos"][1] += 48
+    yard.add("cow", 103.5, -52.5)
+    yard.add("pig", 103.5, -56.6)
+    yard.add("pig", 103.5, -52.5, baby=True)
+    for dy in (-17, 49):
+        other = yard.add("pig", 103.5, -52.5)
+        yard.animals[other]["pos"][1] += dy
+    assert not pen_herd.census(yard.client, ORIGIN, SIZE)[1]
+    if not scouting:
+        yard.add("pig", 102.5, 102.5)
+    _, wild = pen_herd.census(yard.client, ORIGIN, SIZE, mate_family="pig" if scouting else None)
+    assert list(wild) == ["pig"] and [a["id"] for a in wild["pig"]] == [mate]
+    yard.add("pig", 103.5, 102.5)
+    yard.add("pig", 104.5, 102.5)
+    assert not pen_herd.census(yard.client, ORIGIN, SIZE, mate_family="pig")[1]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "defense_abort"])
+def test_partial_approach_refreshes_distant_mate_only_after_safe_stop(monkeypatch, outcome):
+    yard = Paddock(monkeypatch)
+    yard.add("pig", 103.5, -52.5)
+    target = yard.dispatch("get_entities", {"radius": 180})["entities"][0]
+    calls = []
+    goto = navigation.goto
+
+    def partial(client, x, y, z, **kwargs):
+        calls.append((x, y, z))
+        if len(calls) == 1:
+            assert not kwargs["route_guard"]({"health": 8})
+            yard.me[2] -= 60
+            client._last_navigation_outcome = outcome
+            return False
+        return goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr(navigation, "goto", partial)
+    ok, _ = pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, target)
+    assert ok == (outcome == "timeout")
+    if not ok:
+        assert len(calls) == 1
+
+
+def test_distant_mate_gets_extra_leading_steps_from_pen_even_after_scouting(monkeypatch):
+    yard = Paddock(monkeypatch)
+    yard.me[2] = -52.5
+    yard.add("pig", 103.5, -52.5)
+    target = yard.dispatch("get_entities", {"radius": 180})["entities"][0]
+    calls = []
+    walk = navigation.goto_xz
+
+    def slow(client, x, z, **kwargs):
+        calls.append(z)
+        # The first 60 legs advance only one block across rough ground.
+        return walk(client, x, int(yard.me[2] // 1) + 1 if len(calls) <= 60 else z, **kwargs)
+
+    monkeypatch.setattr(navigation, "goto_xz", slow)
+    assert pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, target)[0]
+    assert len(calls) > pen_herd.MAX_LEAD_STEPS
+
+def test_distant_mate_requires_safe_daylight(monkeypatch):
+    from baritone_client.automator import pen_scout
+
+    yard = Paddock(monkeypatch)
+    yard.add("pig", 103.5, -52.5)
+    target = yard.dispatch("get_entities", {"radius": 180})["entities"][0]
+    monkeypatch.setattr(pen_scout, "_clear", lambda client: False)
+    before = list(yard.me)
+    assert not pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, target)[0]
+    assert before == yard.me
