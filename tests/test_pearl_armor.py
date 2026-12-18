@@ -109,10 +109,36 @@ def test_worn_armor_returns_before_new_iron_search(monkeypatch, returned):
     client = SimpleNamespace()
     state = SimpleNamespace(custom_data={"base_location": HOME})
     visits = []
-    positions = iter([(0, 24, 0), HOME])
+    positions = iter([(28, 70, 0), HOME])
     monkeypatch.setattr(armor_upkeep, "worn_out_pieces", lambda c: [(LEGS, 7)])
     monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **k: next(positions))
     monkeypatch.setattr(navigation, "recovery_goto", lambda *a, **k: returned)
     monkeypatch.setattr(armor, "equip_home_spares", lambda *a: visits.append(1))
     assert armor.prepare_home_armor(client, state) is returned
     assert len(visits) == int(returned)
+
+
+@pytest.mark.parametrize("result,after,expected", [
+    (False, HOME, False), (True, None, False), (True, (0, 54, 0), False),
+    (True, (20, 68, 0), True),
+])
+def test_deep_mine_recovery_before_scouting_even_in_good_armor(monkeypatch, result, after, expected):
+    from baritone_client.automator import armor_upkeep, base_wall
+    from baritone_client.common import food_workstation, pearl_egress
+
+    client = SimpleNamespace()
+    state = SimpleNamespace(custom_data={"base_location": HOME})
+    bounds = (-12, -12, 12, 12, 70)
+    positions = iter([(0, 17, -12), after])
+    calls = []
+    monkeypatch.setattr(base_wall, "wall_bounds", lambda s: bounds)
+    monkeypatch.setattr(armor_upkeep, "worn_out_pieces", lambda c: [])
+    monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **kw: next(positions))
+    monkeypatch.setattr(pearl_egress, "recover_to_surface", lambda *args: calls.append(args) or result)
+    assert armor.prepare_home_armor(client, state) is expected
+    assert calls == [(client, HOME, bounds)]
+    assert bool(state.custom_data.get("pearl_ascent_pending")) is not expected
+    if not expected:
+        positions = iter([(0, 59, -12), after])
+        assert not armor.prepare_home_armor(client, state)
+        assert len(calls) == 2

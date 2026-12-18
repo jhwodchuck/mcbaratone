@@ -183,14 +183,29 @@ def prepare_home_armor(client, state):
     if pearl_recovery._pending(client):
         return False
     anchor = _base_anchor(state)
-    if not anchor or not worn_out_pieces(client):
+    if not anchor:
         return True
     here = _fresh_safe_position(client, require_grounded=True)
     if here is None:
         return False
+    if dist(here, anchor) > 128:
+        return True
+    # Shelter travel disallows excavation. Leave deep mines before scouting,
+    # even when the last mining operation already restored the whole kit.
+    if anchor[1] - here[1] >= 16 or state.custom_data.get("pearl_ascent_pending"):
+        from ..common.pearl_egress import recover_to_surface
+        from .base_wall import wall_bounds
+
+        state.custom_data["pearl_ascent_pending"] = True
+        if not recover_to_surface(client, anchor, wall_bounds(state)):
+            return False
+        here = _fresh_safe_position(client, require_grounded=True)
+        if here is None or anchor[1] - here[1] >= 16:
+            return False
+        state.custom_data.pop("pearl_ascent_pending", None)
+    if not worn_out_pieces(client):
+        return True
     if not _at_home(here, anchor):
-        if dist(here, anchor) > 128:
-            return True
         emit_diagnostic("pearl_armor", reason="return_for_repairs")
         if not recovery_goto(client, *anchor, radius=3, tolerance=3, timeout=90,
                              route_guard=lambda s: s.get("dimension") == gear.OVERWORLD):
