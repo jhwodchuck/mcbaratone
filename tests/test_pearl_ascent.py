@@ -159,3 +159,70 @@ def test_edge_stance_never_places_through_a_wall(world):
     world.blocks[(-1, 30, -50)] = world.blocks[(-1, 31, -50)] = "minecraft:air"
     assert a._table(world, START, 1) is None
     assert not world.placed
+
+
+class Stocked(World):
+    """Live A1 2026-12-18: full hotbar, cobblestone behind it in slot 9."""
+
+    def __init__(self, hotbar):
+        super().__init__()
+        self.pack[0].update(id=a.STONE, count=1, damage=49)
+        for i, item in enumerate(hotbar, start=1):
+            self.pack[i].update(id=item, count=1)
+            self.pack[i].pop("damage", None)
+        self.pack[9].update(id=a.COBBLE, count=37)
+        self.clicks = []
+
+    def dispatch(self, cmd, params):
+        if cmd == "get_inventory":
+            return dict(snapshot_valid=True, inventory=self.pack, selected_slot=0)
+        if cmd == "inventory_click":
+            self.clicks.append(params)
+            src, dst = params["slot"], params["button"]
+            moved = {k: v for k, v in self.pack[src].items() if k != "slot"}
+            self.pack[src] = dict(self.pack[dst], slot=src)
+            self.pack[dst] = dict(moved, slot=dst)
+            return {}
+        return super().dispatch(cmd, params)
+
+
+A1_HOTBAR = ("minecraft:bow", "minecraft:iron_boots", "minecraft:polished_andesite_stairs",
+             "minecraft:iron_boots", "minecraft:iron_chestplate", "minecraft:bucket",
+             "minecraft:stone_bricks", "minecraft:stone_sword")
+
+
+def test_throwaway_moves_into_hotbar_over_spare_armor(world):
+    w = Stocked(A1_HOTBAR)
+    assert a._stock_hotbar(w)
+    assert w.clicks == [dict(slot=9, type="SWAP", button=2)]
+    assert w.pack[2]["id"] == a.COBBLE and w.pack[9]["id"] == "minecraft:iron_boots"
+    assert w.pack[0]["id"] == a.STONE  # the selected pick never moves
+    assert a._stock_hotbar(w) and len(w.clicks) == 1
+
+
+def test_empty_hotbar_slot_preferred_and_weapons_kept(world):
+    w = Stocked(("minecraft:bow", "minecraft:iron_sword", "minecraft:shield", "minecraft:air"))
+    w.pack[4].update(count=0)
+    assert a._stock_hotbar(w)
+    assert w.clicks[0]["button"] == 4
+
+
+def test_hotbar_of_keepers_is_left_alone(world):
+    w = Stocked(("minecraft:bow", "minecraft:iron_sword", "minecraft:shield", "minecraft:iron_pickaxe",
+                 "minecraft:water_bucket", "minecraft:ender_pearl", "minecraft:crossbow",
+                 "minecraft:diamond_axe"))
+    assert a._stock_hotbar(w) and not w.clicks
+
+
+def test_unverified_swap_blocks_the_leg(world, monkeypatch):
+    w = Stocked(A1_HOTBAR)
+    w.dispatch = lambda cmd, params: ({} if cmd == "inventory_click"
+                                      else Stocked.dispatch(w, cmd, params))
+    w.transport = w
+    assert not a._stock_hotbar(w)
+
+
+def test_leg_after_stocking_the_hotbar(world, monkeypatch):
+    w = Stocked(A1_HOTBAR)
+    assert w.leg() == GOAL
+    assert w.clicks and w.pack[2]["id"] == a.COBBLE
