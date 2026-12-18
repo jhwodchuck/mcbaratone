@@ -109,7 +109,7 @@ def test_worn_armor_returns_before_new_iron_search(monkeypatch, returned):
     client = SimpleNamespace()
     state = SimpleNamespace(custom_data={"base_location": HOME})
     visits = []
-    positions = iter([(28, 70, 0), HOME])
+    positions = iter([(48, 70, 0), HOME])
     monkeypatch.setattr(armor_upkeep, "worn_out_pieces", lambda c: [(LEGS, 7)])
     monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **k: next(positions))
     monkeypatch.setattr(navigation, "recovery_goto", lambda *a, **k: returned)
@@ -142,3 +142,14 @@ def test_deep_mine_recovery_before_scouting_even_in_good_armor(monkeypatch, resu
         positions = iter([(0, 59, -12), after])
         assert not armor.prepare_home_armor(client, state)
         assert len(calls) == 2
+
+
+def test_home_respawn_clears_interrupted_ascent(monkeypatch):
+    from baritone_client.automator import armor_upkeep
+    from baritone_client.common import food_workstation
+
+    state = SimpleNamespace(custom_data={"base_location": HOME, "pearl_ascent_pending": True})
+    monkeypatch.setattr(armor_upkeep, "worn_out_pieces", lambda c: [])
+    monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **kw: HOME)
+    assert armor.prepare_home_armor(SimpleNamespace(), state)
+    assert "pearl_ascent_pending" not in state.custom_data

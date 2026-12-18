@@ -190,6 +190,8 @@ def prepare_home_armor(client, state):
         return False
     if dist(here, anchor) > 128:
         return True
+    if _at_home(here, anchor) and here[1] >= anchor[1] - 1:
+        state.custom_data.pop("pearl_ascent_pending", None)
     # Shelter travel disallows excavation. Leave deep mines before scouting,
     # even when the last mining operation already restored the whole kit.
     if anchor[1] - here[1] >= 16 or state.custom_data.get("pearl_ascent_pending"):
