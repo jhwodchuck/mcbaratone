@@ -55,15 +55,30 @@ def _table(client, start, carried):
         return min(existing, key=lambda p: math.dist(start, p))
     if not carried or workstation_ledger.near_home(client):
         return None
-    for dx, dz in pearl_recovery.SIDES:
-        target = x + dx, y, z + dz
-        if (pearl_recovery._block(client, target) in pearl_recovery.AIR
-                and pearl_recovery._block(client, (x + dx, y - 1, z + dz)) in ROCK
-                and pearl_recovery._block(client, (x + dx, y + 1, z + dz)) in pearl_recovery.AIR
-                and pearl_shelter._safe(client, start)):
-            if not workstation_ledger.place_temporary(client, target):
-                raise ValueError("unverified_ascent_table")
-            return target
+    live = _read(client, "get_state")
+    pos = live["position"]
+    px, py, pz = (pos[k] for k in "xyz")
+    if (any(type(n) not in (int, float) or not math.isfinite(n) for n in (px, py, pz))
+            or tuple(map(math.floor, (px, py, pz))) != start):
+        raise ValueError("invalid_table_stance")
+    for radius in (1, 2):
+        for i, j in pearl_recovery.SIDES:
+            dx, dz = radius * i, radius * j
+            target = x + dx, y, z + dz
+            # The player's bounding box can cross the next block boundary.
+            if abs(px - target[0] - .5) < .82 and abs(pz - target[2] - .5) < .82:
+                continue
+            if radius == 2 and any(pearl_recovery._block(client, (x + i, h, z + j))
+                                   not in pearl_recovery.AIR for h in (y, y + 1)):
+                continue
+            if (pearl_recovery._block(client, target) in pearl_recovery.AIR
+                    and pearl_recovery._block(client, (x + dx, y - 1, z + dz)) in ROCK
+                    and pearl_recovery._block(client, (x + dx, y + 1, z + dz)) in pearl_recovery.AIR
+                    and pearl_shelter._safe(client, start)):
+                if not workstation_ledger.place_temporary(client, target):
+                    _record("placement_unverified", table=target)
+                    raise ValueError("unverified_ascent_table")
+                return target
     return None
 
 
@@ -71,8 +86,9 @@ def prepare_pick(client) -> bool:
     """Prefer an intact pick by slot. Make at most one with carried inputs."""
     from .pearl_egress import _cell, _fit, _stopped
 
-    with exclusive_combat_action(client, blocking=False) as owned:
+    with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as owned:
         if not owned or pearl_recovery._pending(client):
+            _record("controls_busy")
             return False
         live = _read(client, "get_state")
         if not _fit(live) or not _stopped(live) or live.get("is_on_ground") is not True:

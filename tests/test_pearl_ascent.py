@@ -16,6 +16,7 @@ class World:
     def __init__(self):
         self.transport = self
         self.pos = START
+        self.precise = (1.5, 30., -49.5)
         self.blocks = {START: "minecraft:cave_air", TABLE: "minecraft:air",
                        (1, 31, -50): "minecraft:air", (2, 31, -50): "minecraft:air"}
         self.pack = [dict(slot=i, id="minecraft:air", count=0) for i in range(36)]
@@ -32,7 +33,7 @@ class World:
         if cmd == "get_inventory":
             return dict(snapshot_valid=True, inventory=self.pack)
         if cmd == "get_state":
-            return dict(block_position=dict(zip("xyz", self.pos)), dimension="minecraft:overworld",
+            return dict(position=dict(zip("xyz", self.precise)), block_position=dict(zip("xyz", self.pos)), dimension="minecraft:overworld",
                         is_on_ground=True, game_mode="survival", is_dead=False, is_pathing=False,
                         path_calculating=False, on_fire=False, eyes_in_water=False, health=20,
                         food_level=19, has_gui=False, is_using_item=False)
@@ -140,3 +141,21 @@ def test_survival_interrupt_propagates(world, monkeypatch):
     monkeypatch.setattr(a.crafting_grid, "craft_catalog_recipe", death)
     with pytest.raises(PlayerDeathDetected):
         world.leg()
+
+
+def test_edge_stance_uses_supported_table_across_open_gap(world, monkeypatch):
+    world.precise = (1.965, 30., -49.5)
+    for h in (29, 30, 31):
+        world.blocks[(0, h, -50)] = "minecraft:air"
+    target = (-1, 30, -50)
+    world.blocks[target] = world.blocks[(-1, 31, -50)] = "minecraft:air"
+    monkeypatch.setattr(a.crafting_workstation, "_interact_with_table", lambda c, p: p == target)
+    assert world.leg() == GOAL
+    assert world.placed == [target] and world.crafted == 1
+
+
+def test_edge_stance_never_places_through_a_wall(world):
+    world.precise = (1.965, 30., -49.5)
+    world.blocks[(-1, 30, -50)] = world.blocks[(-1, 31, -50)] = "minecraft:air"
+    assert a._table(world, START, 1) is None
+    assert not world.placed
