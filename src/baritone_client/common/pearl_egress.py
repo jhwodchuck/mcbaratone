@@ -1,0 +1,207 @@
+"""One supervised ascent from below a pearl hunter's home, away from the wall."""
+
+import math
+import time
+
+from ..observability import emit_diagnostic
+from . import home_surface, navigation, pearl_recovery
+from .path_lighting import INTERRUPTS, _read
+from .water_hazards import fenced_hazard
+
+SETTINGS = {"allowDownward": "false", "allowParkour": "false", "maxFallHeightNoWater": "1",
+            "assumeWalkOnWater": "false", "allowPlace": "true", "allowBreak": "true"}
+SURFACE = ("minecraft:grass_block", "minecraft:podzol", "minecraft:coarse_dirt")
+OVERWORLD = "minecraft:overworld"
+
+
+def _cell(state):
+    p = tuple(state["block_position"][k] for k in "xyz")
+    if not all(type(n) in (int, float) and math.isfinite(n) and int(n) == n for n in p):
+        raise ValueError("invalid_cell")
+    return tuple(map(int, p))
+
+
+def _fit(state):
+    return (state.get("dimension") == OVERWORLD and state.get("game_mode") == "survival"
+            and state.get("is_dead") is False and state.get("on_fire") is False
+            and state.get("has_gui") is False and state.get("is_using_item") is False
+            and state.get("eyes_in_water") is False and 14 <= state["health"] <= 20
+            and 10 <= state["food_level"] <= 20)
+
+
+def _stopped(state):
+    return state.get("is_pathing") is False and state.get("path_calculating") is False
+
+
+def _outside(p, home, bounds):
+    x, _, z = p
+    x0, z0, x1, z1, _ = bounds
+    return (math.hypot(x - home[0], z - home[2]) > home_surface.HOME_RADIUS + 6
+            and max(x0 - x, x - x1, z0 - z, z - z1) > 6)
+
+
+def _stand(client, goal):
+    x, y, z = goal
+    return (pearl_recovery._block(client, (x, y - 1, z)) in SURFACE
+            and pearl_recovery._block(client, goal) in ("minecraft:air", "minecraft:leaf_litter")
+            and all(pearl_recovery._block(client, (x, y + h, z)) == "minecraft:air"
+                    for h in range(1, 13)))
+
+
+def _landing(client, here, home, bounds):
+    x, _, z = here
+    x0, z0, x1, z1, _ = bounds
+    # Aim away from the nearest wall. Rotate equal-cost approaches after a stall.
+    offsets = [(x0 - 14, z), (x1 + 14, z), (x, z0 - 14), (x, z1 + 14)]
+    if _outside(here, home, bounds) and min(math.dist(o, (x, z)) for o in offsets) > 12:
+        offsets.append((x, z))
+    cx, cz = min(offsets, key=lambda p: math.dist(p, (x, z)))
+    origin = dict(x=cx, y=home[1] - 1, z=cz)
+    scan = _read(client, "find_blocks", blocks=list(SURFACE), center=origin, radius=12, limit=1024)
+    if scan.get("complete") is not True or scan.get("center") != origin or scan.get("dimension") != OVERWORLD:
+        return None
+    floors = set()
+    for row in scan["found"]:
+        cell = tuple(row[k] for k in "xyz")
+        if row["block"] not in SURFACE or any(type(n) is not int or abs(n - c) > 12
+                                               for n, c in zip(cell, origin.values())):
+            return None
+        floors.add(cell)
+    options = []
+    for a, b, c in floors:
+        goal = (a, b + 1, c)
+        if (_outside(goal, home, bounds) and abs(b + 1 - home[1]) <= 8
+                and math.hypot(a - x, c - z) <= 56 and not fenced_hazard(client, a, c)
+                and all((a + i, b, c + j) in floors for i, j in pearl_recovery.SIDES)):
+            options.append(goal)
+    previous = getattr(client, "_pearl_egress_last", None)
+    options.sort(key=lambda p: (previous is not None and math.dist(p, previous) < 6,
+                                math.hypot(p[0] - cx, p[2] - cz), p))
+    return next((p for p in options[:8] if _stand(client, p)), None)
+
+
+def _exit_guard(client, start):
+    # A remembered horizontal fence can surround a mine far below the water.
+    # Leave it only from depth. Never approach the water or re-enter the fence.
+    from .water_hazards import FENCE_RADIUS
+
+    hazards = tuple(getattr(client, "_drowning_hazards", ()) or ())
+    distances = {h: math.dist(start[::2], h[::2]) for h in hazards}
+
+    def permitted(p):
+        for h in hazards:
+            distance = math.dist(p[::2], h[::2])
+            if distance <= FENCE_RADIUS and (distances[h] > FENCE_RADIUS
+                    or p[1] >= h[1] - 8 or distance < distances[h] - 1):
+                return False
+            distances[h] = max(distance, distances[h])
+        return True
+
+    return permitted
+
+
+def _ascent(client, goal, guard):
+    if not home_surface.restore_owed_home_route_settings(client):
+        raise ValueError("pending_route_settings")
+    before = {k: home_surface._read_route_setting(client, k) for k in SETTINGS}
+    if any(v not in ("true", "false") for k, v in before.items() if k != "maxFallHeightNoWater"):
+        raise ValueError("invalid_settings")
+    restore = {}
+    try:
+        for key, value in SETTINGS.items():
+            if before[key] != value:
+                restore[key] = before[key]
+                home_surface._write_route_setting(client, key, value)
+        client._pearl_egress_last = goal
+        return navigation.recovery_goto(client, *goal, timeout=150, tolerance=.1,
+                                        check_interval=.25, route_guard=guard)
+    finally:
+        if restore:
+            home_surface._owe(client, dict(reversed(restore.items())))
+            try:
+                if _stopped(_read(client, "get_state")):
+                    home_surface.restore_owed_home_route_settings(client)
+            except INTERRUPTS:
+                raise
+            except (ValueError, RuntimeError, OSError):
+                emit_diagnostic("pearl_egress", reason="settings_restore_deferred")
+
+
+def recover_to_surface(client, anchor, bounds) -> bool:
+    """Require a known exclusion zone, dry surface stand and confirmed stop."""
+    here = goal = None
+
+    def finish(reason, success=False):
+        emit_diagnostic("pearl_egress", reason=reason, position=here, target=goal, success=success)
+        return success
+
+    try:
+        if pearl_recovery._pending(client) or getattr(client, "_home_route_active", 0):
+            return finish("pending_controls")
+        if not bounds or len(bounds) != 5 or len(anchor) != 3:
+            return finish("unknown_wall")
+        if any(type(v) is not int for v in (*anchor, *bounds)):
+            return finish("invalid_bounds")
+        x0, z0, x1, z1, y_hint = bounds
+        if not (x0 < anchor[0] < x1 and z0 < anchor[2] < z1):
+            return finish("inconsistent_wall")
+        state = _read(client, "get_state")
+        here = _cell(state)
+        if (not _fit(state) or not _stopped(state) or state.get("is_on_ground") is not True
+                or not -8 <= anchor[1] - here[1] <= 96 or math.dist(here, anchor) > 128):
+            return finish("unsafe_start")
+        ceiling = min(anchor[1], y_hint) - 14
+        if here[1] >= ceiling:
+            if (abs(here[1] - anchor[1]) <= 8 and _stand(client, here)
+                    and home_surface.restore_owed_home_route_settings(client)):
+                return finish("already_on_surface", True)
+            if here[1] >= ceiling + 3 and not _outside(here, anchor, bounds):
+                return finish("protected_surface")
+        goal = _landing(client, here, anchor, bounds)
+        if not goal or goal[1] <= here[1]:
+            return finish("no_loaded_landing")
+
+        start = here
+        leaving = not _outside(start, anchor, bounds) or fenced_hazard(client, start[0], start[2])
+        if leaving:
+            # Request an outward leg well below the protected floor first.
+            goal = (goal[0], min(max(start[1], ceiling - 4), start[1] + 8), goal[2])
+            for dy in (-1, 0, 1, 2):
+                block = pearl_recovery._block(client, (goal[0], goal[1] + dy, goal[2]))
+                if block not in ("minecraft:stone", "minecraft:andesite", "minecraft:diorite",
+                                 "minecraft:granite", "minecraft:dirt", "minecraft:deepslate",
+                                 "minecraft:tuff", "minecraft:air", "minecraft:cave_air"):
+                    return finish("unsafe_waypoint")
+        permitted = _exit_guard(client, start)
+
+        def guard(live):
+            p = _cell(live)
+            return (_fit(live) and start[1] - 1 <= p[1] <= goal[1] + 2
+                    and math.hypot(p[0] - goal[0], p[2] - goal[2]) <= math.dist(start[::2], goal[::2]) + 8
+                    and permitted(p)
+                    and (p[1] < ceiling or (leaving and p[1] <= start[1] + 1) or _outside(p, anchor, bounds)))
+
+        fresh = _read(client, "get_state")
+        if (_cell(fresh) != start or not _stopped(fresh) or not guard(fresh)
+                or fresh.get("is_on_ground") is not True):
+            return finish("start_changed")
+        if not _ascent(client, goal, guard):
+            return finish(getattr(client, "_last_navigation_outcome", None) or "route_failed")
+        for _ in range(5):
+            live = _read(client, "get_state")
+            here = _cell(live)
+            if not _fit(live) or here != goal or not _stopped(live):
+                return finish("arrival_unverified")
+            if live.get("is_on_ground") is True:
+                if leaving:
+                    return finish("outside_waypoint")
+                if getattr(client, "_home_route_owed", None) or not _stand(client, here):
+                    return finish("landing_changed")
+                return finish("surface_verified", True)
+            time.sleep(.1)
+        return finish("not_grounded")
+    except INTERRUPTS:
+        finish("survival_interrupted")
+        raise
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError, OverflowError) as exc:
+        return finish(type(exc).__name__)
