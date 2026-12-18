@@ -10,7 +10,8 @@ from .water_hazards import fenced_hazard
 OVERWORLD = "minecraft:overworld"
 NETHER = "minecraft:the_nether"
 FLOORS = {
-    OVERWORLD: ("minecraft:grass_block", "minecraft:podzol", "minecraft:sand", "minecraft:red_sand"),
+    OVERWORLD: ("minecraft:grass_block", "minecraft:podzol", "minecraft:sand", "minecraft:red_sand",
+                "minecraft:polished_andesite"),
     NETHER: ("minecraft:warped_nylium",),
 }
 # Spread the first probes across the compass, then fill in the diagonals.
@@ -18,7 +19,7 @@ BEARINGS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1), (1, -1), (-1, 1)
 MAX_SCANS = 6
 MAX_PROBES = 6
 MAX_SITES = 3
-LIMIT = 1600
+LIMIT = 4096  # Bridge maximum. Smaller limits can silently truncate a complete scan.
 RADIUS = 15
 OBSTRUCTIONS = ("minecraft:short_grass", "minecraft:tall_grass", "minecraft:water", "minecraft:lava",
                 "minecraft:fire", "minecraft:cactus", "minecraft:sweet_berry_bush", "minecraft:powder_snow")
@@ -32,24 +33,37 @@ def _near(a, b, distance):
 def _targets(anchor, home, nether):
     # Progress outwards from the original start, never from the last waypoint.
     x, y, z = anchor
-    rings = (8, 21) if nether else (10, 34, 52)
+    rings = (8, 21) if nether else (10, 34, 52, 66)
     for distance in rings:
         for dx, dz in BEARINGS:
             step = round(distance / hypot(dx, dz))
             target = (x + dx * step, y - 1, z + dz * step)
-            if home and _near(target, home, HOME_RADIUS + 3):
+            if home and _near(target, home, HOME_RADIUS + 4):
                 continue
             yield target
 
 
+def _base_area(client):
+    # The lit yard and its wall can extend beyond the circular home guard.
+    # Allow for the builder shifting three cells and extending a scaffold.
+    from ..automator.base_lighting import MARGIN, base_points
+
+    points = base_points(getattr(client, "_automation_state", None))
+    if not points:
+        return None
+    margin = MARGIN + 1 + 3 + 3
+    xs, _, zs = zip(*points)
+    return min(xs) - margin, min(zs) - margin, max(xs) + margin, max(zs) + margin
+
+
 def _flats(client, center, dim):
-    """Find natural surface patches in loaded chunks, never treating omissions as air."""
+    """Find supported surface patches in loaded chunks, never treating omissions as air."""
     origin = dict(zip("xyz", center))
     scan = _read(client, "find_blocks", blocks=list(FLOORS[dim] + OBSTRUCTIONS), radius=RADIUS, center=origin, limit=LIMIT)
     if scan.get("center") != origin or scan.get("dimension") != dim or scan.get("complete") is not True:
         return []
     found = scan["found"]
-    if not isinstance(found, list) or len(found) > LIMIT:
+    if not isinstance(found, list) or len(found) >= LIMIT:
         raise ValueError("invalid surface scan")
     cells = {}
     obstacles = {}
@@ -69,10 +83,11 @@ def _flats(client, center, dim):
         # footprint on arrival. Prioritize a pad over an ordinary waypoint.
         count = 0
         for i, j in PAD:
-            if cells.get((x + i, y, z + j)) != "minecraft:grass_block":
+            ground = cells.get((x + i, y, z + j))
+            if ground not in FLOORS[OVERWORLD]:
                 return None
             plant = obstacles.get((x + i, y + 1, z + j))
-            if plant and plant != "minecraft:short_grass":
+            if plant and (plant != "minecraft:short_grass" or ground != "minecraft:grass_block"):
                 return None
             count += bool(plant)
         return count
@@ -118,6 +133,18 @@ def _rank(point, player, target):
     return (not 8 <= gap <= 25, _distance(point, player))
 
 
+def _spread(options):
+    """Sample separate patches first, then reconsider adjacent alternatives."""
+    priority, deferred = [], []
+    for feet in sorted(options, key=options.get):
+        if any(_near(feet, old, 6) for old in priority):
+            deferred.append(feet)
+        else:
+            priority.append(feet)
+            yield feet
+    yield from deferred
+
+
 def _coords(values):
     if len(values) != 3 or any(type(v) not in (int, float) or not isfinite(v) for v in values):
         raise ValueError("invalid position")
@@ -138,10 +165,14 @@ def sites(client, anchor, visited, *, target=None):
         if target is not None:
             target = _coords(target)
         home = None if nether else getattr(client, "_protected_home_anchor", None)
+        area = None if nether else _base_area(client)
+        if home and _near(anchor, home, 64):
+            # A pillar or mine can put the player outside the surface scan's Y range.
+            anchor = (anchor[0], floor(home[1]), anchor[2])
         selected = []
         centers = sorted(_targets(anchor, home, nether), key=lambda p: _rank(p, player, target))
         # Empty regions (ocean, dense forest, lit roads) must not monopolize
-        # every subsequent scouting pass. Advance only after a barren scan.
+        # every subsequent pass, even when a plausible waypoint fails on arrival.
         key = (dim, anchor, target)
         previous, cursor = getattr(client, "_pearl_scout_cursor", (None, 0))
         if previous == key and centers:
@@ -151,8 +182,15 @@ def sites(client, anchor, visited, *, target=None):
             cursor = 0
         options = {}
         for center in centers[:MAX_SCANS]:
-            for feet, cost in _flats(client, center, dim):
-                if home and _near(feet, home, HOME_RADIUS + 3):
+            try:
+                flats = _flats(client, center, dim)
+            except ValueError:
+                # _read rejects incomplete snapshots, including unloaded edge chunks.
+                continue
+            for feet, cost in flats:
+                if area and area[0] <= feet[0] <= area[2] and area[1] <= feet[2] <= area[3]:
+                    continue
+                if home and _near(feet, home, HOME_RADIUS + 4):
                     continue
                 if not nether and fenced_hazard(client, feet[0], feet[2]):
                     continue
@@ -163,7 +201,7 @@ def sites(client, anchor, visited, *, target=None):
                 if feet not in options or rank < options[feet]:
                     options[feet] = rank
         probes = 0
-        for feet in sorted(options, key=options.get):
+        for feet in _spread(options):
             if probes >= MAX_PROBES or len(selected) >= MAX_SITES:
                 break
             if any(_near(feet, old, 9) for old in selected):
@@ -171,7 +209,7 @@ def sites(client, anchor, visited, *, target=None):
             probes += 1
             if _clear(client, feet, dim, not options[feet][0]):
                 selected.append(feet)
-        client._pearl_scout_cursor = (key, 0 if selected else cursor + MAX_SCANS)
+        client._pearl_scout_cursor = (key, cursor + MAX_SCANS)
         return selected
     except (CommandError, TransportError, OSError, ValueError, TypeError, KeyError, OverflowError):
         return []

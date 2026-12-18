@@ -1,0 +1,201 @@
+"""Recover plain iron armor for a pearl hunt before asking for fresh iron."""
+
+from math import dist
+import sqlite3
+
+from ..common import inventory, pearl_recovery
+from ..common.armor_swap import swap_armor_in
+from ..common.food_supply import _base_anchor
+from ..common.path_lighting import INTERRUPTS
+from ..common.storage_access import unavailable
+from ..common.storage_organizer import _fleet_managed, _metadata
+from ..common.tasks import PacingHoldRequired
+from ..observability import emit_diagnostic
+from . import gear_recycling as gear
+from .station_supplies import _Stock
+
+MINIMUM = inventory.MIN_COMBAT_ARMOR_DURABILITY
+
+
+def _candidates(state, anchor, item):
+    catalog = _Stock(state)
+    excluded = gear.reserved_home_cells(catalog, [item]) | unavailable(state)
+    allowed = set()
+    for pos, row, _ in gear._home_rows(catalog, anchor):
+        if (pos in excluded or row.get("container_type") != "minecraft:chest"
+                or row.get("capacity_slots") not in (27, 54)):
+            continue
+        metadata = _metadata(row)
+        if metadata.get("player_owned") or (metadata.get("canonical_coordinate")
+                and tuple(metadata["canonical_coordinate"]) != pos):
+            continue
+        if _fleet_managed(row) or row.get("purpose") == "mining_overflow":
+            allowed.add(pos)
+
+    def sources(**kwargs):
+        return {tuple(row[a] for a in "xyz"): row["count"] for row in catalog.find_item(item, **kwargs)
+                if row.get("dimension") == gear.OVERWORLD}
+
+    fresh = sources(max_damage_taken=gear.DURABILITY[item] - MINIMUM)
+    stock = sources()
+    return sorted(allowed.intersection(stock), key=lambda pos: (
+        pos not in fresh, -stock[pos], dist(pos, anchor)))[:2]
+
+
+def _uses(stack):
+    return stack["max_damage"] - stack["damage"]
+
+
+def _choose(stacks, item):
+    """A single durable piece wins. Otherwise require a useful vanilla repair."""
+    plain = sorted((s for s in stacks if s["id"] == item and gear._plain(s)), key=_uses, reverse=True)
+    if plain and _uses(plain[0]) >= MINIMUM:
+        return plain[:1]
+    if len(plain) >= 2 and sum(map(_uses, plain[:2])) + gear.DURABILITY[item] // 20 >= MINIMUM:
+        return plain[:2]
+    return []
+
+
+def _fetch(client, state, anchor, pos, item):
+    raw = gear.open_verified_container(client, pos, attempts=1, allow_recovery_access=False)
+    if raw is None:
+        if getattr(client, "_storage_survival_abort", False):
+            raise PacingHoldRequired("pearl armor storage approach unsafe")
+        emit_diagnostic("pearl_armor", item=item, reason="chest_unavailable", chest=pos)
+        return False
+    try:
+        data = gear.complete_screen(raw)
+        sync = data.get("sync_id")
+        size = len(data["slots"]) - 36
+        gear._require(type(sync) is int and sync > 0 and data.get("cursor_empty") is True, "invalid_chest")
+        stored = [s for s in data["slots"] if s["slot"] < size]
+        carried = [s for s in data["slots"] if s["slot"] >= size]
+        chosen = _choose(stored, item)
+        if not chosen or sum(not s["count"] for s in carried) <= len(chosen):
+            emit_diagnostic("pearl_armor", item=item, chest=pos,
+                            reason="no_plain_durable_spare_or_pair" if not chosen else "pack_full")
+            gear.observe_open_container(client, pos, data, state=state)
+            return False
+        for source in chosen:
+            gear._safe(client, anchor)
+            gear._require(gear.verified_quick_move(
+                client, slot=source["slot"], item_id=item, before_count=1, sync_id=sync,
+                expected_damage=source["damage"],
+                source_guard=lambda current, pack, expected=source: current == expected,
+            ) == 1, "withdrawal_unverified")
+        final = gear.complete_screen(client.transport.dispatch("get_screen", {}), size)
+        gear._require(final.get("sync_id") == sync and final.get("cursor_empty") is True, "menu_changed")
+        pack = [s for s in final["slots"] if s["slot"] >= size]
+        left = [s for s in final["slots"] if s["slot"] < size]
+        gear._require(gear._contents(pack) == gear._contents(carried) + gear._contents(chosen)
+                      and gear._contents(left) + gear._contents(chosen) == gear._contents(stored),
+                      "transfer_delta")
+        gear.observe_open_container(client, pos, final, state=state)
+        return True
+    finally:
+        client.transport.dispatch("close_screen", {})
+
+
+def _replace(client, state, anchor, piece, item, prior):
+    slots, selected = gear._read_pack(client)
+    candidates = _choose([s for s in slots[9:45] if s["slot"] != selected], item)
+    if not candidates:
+        for pos in _candidates(state, anchor, item):
+            gear._safe(client, anchor)
+            if _fetch(client, state, anchor, pos, item):
+                break
+        else:
+            emit_diagnostic("pearl_armor", item=item, reason="no_eligible_source")
+            return False
+    with gear.exclusive_combat_action(client, blocking=False) as acquired:
+        gear._require(acquired, "busy")
+        gear._safe(client, anchor)
+        slots, selected = gear._read_pack(client)
+        index = inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]
+        gear._require(slots[index] == prior, "worn_piece_changed")
+        inputs = _choose([s for s in slots[9:45] if s["slot"] != selected], item)
+        gear._require(inputs, "spare_changed")
+        if len(inputs) == 2:
+            gear._combine(client, slots, selected, inputs)
+            slots, _ = gear._read_pack(client)
+        ready = _choose(slots[9:45], item)
+        gear._require(len(ready) == 1, "repair_below_reserve")
+        chosen = ready[0]
+        gear._require(slots[index] == prior, "worn_piece_changed")
+        gear._safe(client, anchor)
+        source = chosen["slot"]
+        swap_armor_in(client, piece, dict(chosen, slot=source - 36 if source >= 36 else source))
+        worn = gear._inventory(client)[inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]]
+        gear._require(gear._without_slot(worn) == gear._without_slot(chosen)
+                      and inventory.armor_piece_is_durable(client, item), "equip_unverified")
+        emit_diagnostic("pearl_armor", item=item, repaired=len(inputs) == 2, remaining=_uses(worn),
+                        reason="equipped")
+        return True
+
+
+def _reason(exc):
+    code = str(exc)
+    return code if isinstance(exc, ValueError) and code.isidentifier() and len(code) < 64 else type(exc).__name__
+
+
+def equip_home_spares(client, state):
+    """Stop after two verified swaps. Never continue through an uncertain click."""
+    anchor = _base_anchor(state)
+    if not anchor or pearl_recovery._pending(client):
+        emit_diagnostic("pearl_armor", reason="no_home" if not anchor else "recovery_pending")
+        return 0
+    try:
+        gear._safe(client, anchor)
+        slots, _ = gear._read_pack(client)
+    except INTERRUPTS:
+        raise
+    except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
+        emit_diagnostic("pearl_armor", reason=_reason(exc))
+        return 0
+    replaced = 0
+    for piece in ("leggings", "chestplate", "boots", "helmet"):
+        worn = slots[inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]]
+        item = "minecraft:iron_" + piece
+        if worn["count"] and (worn["id"] != item or not gear._plain(worn) or _uses(worn) >= MINIMUM):
+            continue
+        try:
+            replaced += int(_replace(client, state, anchor, piece, item, worn))
+        except INTERRUPTS:
+            raise
+        except sqlite3.Error:
+            emit_diagnostic("pearl_armor", item=item, reason="catalog_unavailable")
+            return replaced
+        except Exception as exc:
+            emit_diagnostic("pearl_armor", item=item, reason=_reason(exc))
+            raise PacingHoldRequired("recheck pearl armor after uncertain home action") from exc
+        if replaced == 2:
+            break
+    return replaced
+
+
+def prepare_home_armor(client, state):
+    """Recover from a stranded iron search before starting another one."""
+    from ..common.food_workstation import _fresh_safe_position
+    from ..common.navigation import recovery_goto
+    from .armor_upkeep import worn_out_pieces
+    from .pack_upkeep import _at_home
+
+    if pearl_recovery._pending(client):
+        return False
+    anchor = _base_anchor(state)
+    if not anchor or not worn_out_pieces(client):
+        return True
+    here = _fresh_safe_position(client, require_grounded=True)
+    if here is None:
+        return False
+    if not _at_home(here, anchor):
+        if dist(here, anchor) > 128:
+            return True
+        emit_diagnostic("pearl_armor", reason="return_for_repairs")
+        if not recovery_goto(client, *anchor, radius=3, tolerance=3, timeout=90,
+                             route_guard=lambda s: s.get("dimension") == gear.OVERWORLD):
+            return False
+        if not _at_home(_fresh_safe_position(client, require_grounded=True), anchor):
+            return False
+    equip_home_spares(client, state)
+    return True

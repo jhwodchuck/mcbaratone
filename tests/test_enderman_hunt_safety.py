@@ -341,7 +341,8 @@ def test_stalls_recover_once_and_yield(monkeypatch, frozen_clock, quiet_recovery
     monkeypatch.setattr(enderman_hunt, "_supervised_goto", fail)
     assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
     assert recoveries == [{"stalled": True}]
-    assert len(goals) == 3
+    # The only available goal is retried once after recovery, then excluded.
+    assert goals == [(5, 40, 5), (5, 40, 5)]
 
 
 def test_barren_site_rotates_and_partial_build_is_retried(monkeypatch, frozen_clock, quiet_recovery):
@@ -404,3 +405,57 @@ def test_pending_dig_does_not_start_another_trip(monkeypatch, frozen_clock, quie
     monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
     monkeypatch.setattr(enderman_hunt, "_enderman_safety_tick", lambda *_: pytest.fail("pending dig"))
     assert enderman_hunt.hunt_endermen(client, timeout=300) == 0
+
+
+def test_duplicate_partial_alternate_resurveys_without_returning(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    stale = [31, 40, 2]
+    data = {"pearl_shelter": {"center": stale, "complete": False},
+            "pearl_scout": {"alternate": stale, "dry": 0, "deferred": 2}}
+    state = SimpleNamespace(custom_data=data)
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    visits = []
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", lambda c, s, goal: visits.append(goal))
+    monkeypatch.setattr(enderman_hunt.pearl_sites, "sites", lambda *a, **k: [tuple(stale), (6, 40, 8)])
+    enderman_hunt.hunt_endermen(client, state=state, timeout=60)
+    assert visits == [(6, 40, 8)]
+    assert "alternate" not in data["pearl_scout"]
+    assert "pearl_shelter" not in data
+    assert stale in data["pearl_scout"]["misses"]
+
+
+def test_partial_build_progress_resets_failures_then_invalid_ground_retires(monkeypatch, frozen_clock, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3], "complete": False},
+                                         "pearl_scout": {"deferred": 2}})
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 0)
+    def build(c, s, goal):
+        c._pearl_build_progress = 4
+        c._pearl_build_stop = "placement_unverified"
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", build)
+    enderman_hunt.hunt_endermen(client, state=state, timeout=60)
+    assert state.custom_data["pearl_scout"]["deferred"] == 0
+    assert state.custom_data["pearl_shelter"]["center"] == [3, 40, 3]
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare",
+                        lambda c, s, goal: setattr(c, "_pearl_build_stop", "no_clear_site"))
+    enderman_hunt.hunt_endermen(client, state=state, timeout=60)
+    assert "pearl_shelter" not in state.custom_data
+
+
+def test_only_distinct_completed_alternate_reused():
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3], "complete": True}})
+    record = {"dry": 2, "alternate": [20, 40, 5], "alternate_complete": True}
+    hunt = SimpleNamespace(record=lambda *a, **k: None)
+    assert enderman_hunt._resume(state, record, (0, 40, 0), hunt) == (20, 40, 5)
+    assert record["alternate"] == [3, 40, 3]
+    assert record["dry"] == 0
+
+
+def test_failed_rotation_recovers_previous_verified_roof():
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3], "complete": True}})
+    record = {"dry": 2}
+    hunt = SimpleNamespace(record=lambda *a, **k: None)
+    assert enderman_hunt._resume(state, record, (0, 40, 0), hunt) is None
+    assert enderman_hunt._resume(state, record, (0, 40, 0), hunt) == (3, 40, 3)
+    assert "alternate" not in record
+    assert state.custom_data["pearl_shelter"]["complete"]

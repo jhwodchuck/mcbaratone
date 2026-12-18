@@ -213,3 +213,69 @@ def test_trim_refuses_unverified_site_or_change(world, hazard, monkeypatch):
     monkeypatch.setattr(world, "dispatch", observe)
     assert shelter.prepare(world, world.state, CENTER) is None
     assert not world.trimmed and not world.placed
+
+
+def test_mixed_polished_ground_and_short_grass_form_usable_shelter(world):
+    world.blocks[(-1, 63, 0)] = "minecraft:polished_andesite"
+    world.blocks[(1, 63, 0)] = "minecraft:dirt"
+    world.blocks[(2, 64, 2)] = "minecraft:short_grass"
+    assert shelter.prepare(world, world.state, CENTER) == CENTER
+    assert shelter.covered(world, CENTER)
+    assert world.trimmed == [(2, 64, 2)]
+    assert world._pearl_build_progress == 30
+    assert world._pearl_build_stop == "built"
+    assert world.blocks[(-1, 63, 0)] == "minecraft:polished_andesite"
+
+
+def test_candidate_choice_avoids_obstacle_without_destroying_it(world):
+    # Extend the surveyed pad to leave an alternate complete footprint.
+    world.blocks.update({(x, 63, z): "minecraft:grass_block"
+                         for x in range(-6, 6) for z in range(-5, 6)})
+    obstacle = (2, 64, 2)
+    world.blocks[obstacle] = "minecraft:chest"
+    chosen = shelter.prepare(world, world.state, CENTER)
+    assert chosen is not None and chosen != CENTER
+    assert shelter.covered(world, chosen)
+    assert world.blocks[obstacle] == "minecraft:chest"
+    assert not world.trimmed
+
+
+@pytest.mark.parametrize("cell,reason", [
+    ((0, 63, 0), "unsupported_floor"),
+    ((0, 64, 0), "feet_obstructed"),
+    ((0, 65, 0), "head_obstructed"),
+    ((-3, 66, -1), "scaffold_head_obstructed"),
+    ((0, 66, 0), "build_cell_occupied"),
+])
+def test_physical_rejection_reports_exact_obstruction(world, cell, reason):
+    world.blocks[cell] = "minecraft:chest"
+    problem = shelter._layout_problem(world.blocks, CENTER, False)
+    assert problem == dict(reason=reason, cell=cell, block="minecraft:chest")
+    assert not world.placed
+
+
+def test_no_clear_site_and_partial_build_expose_actionable_progress(world, monkeypatch):
+    events = []
+    monkeypatch.setattr(shelter, "emit_diagnostic", lambda event, **fields: events.append((event, fields)))
+    world.blocks[(0, 65, 0)] = "minecraft:stone"
+    assert shelter.prepare(world, world.state, CENTER) is None
+    event, evidence = events[-1]
+    assert event == "pearl_shelter" and evidence["reason"] == "no_clear_site"
+    assert evidence["rejections"]["head_obstructed"] > 0
+    assert evidence["first_rejection"]["cell"] == (0, 65, 0)
+    assert world._pearl_build_progress == 0 and world._pearl_build_stop == "no_clear_site"
+    del world.blocks[(0, 65, 0)]
+    world.reject = 10
+    assert shelter.prepare(world, world.state, CENTER) is None
+    assert world._pearl_build_progress == 10 and world._pearl_build_stop == "placement_unverified"
+    assert any(row.get("reason") == "placement_postcondition_missing" for _, row in events)
+    assert events[-1][1]["stage"] == "place" and "target" in events[-1][1]
+
+
+def test_resume_checks_actual_scaffold_headroom(world):
+    world.reject = 3
+    assert shelter.prepare(world, world.state, CENTER) is None
+    world.blocks[(-3, 66, -1)] = "minecraft:stone"
+    previous = list(world.placed)
+    assert shelter.prepare(world, world.state, CENTER) is None
+    assert world.placed == previous

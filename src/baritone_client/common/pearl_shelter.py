@@ -1,6 +1,7 @@
 """Verify or extend a low Enderman canopy. Only short grass may be cleared."""
 
 from contextlib import contextmanager
+from collections import Counter
 from math import hypot
 import time
 
@@ -17,7 +18,7 @@ MATERIALS = ("minecraft:cobblestone", "minecraft:cobbled_deepslate", "minecraft:
 ROOF = set(MATERIALS) | {"minecraft:deepslate", "minecraft:dirt", "minecraft:grass_block",
                           "minecraft:sandstone", "minecraft:stone_bricks", "minecraft:oak_planks"}
 GROUND = (ROOF - {"minecraft:stone_bricks", "minecraft:oak_planks"}) | {
-    "minecraft:podzol", "minecraft:sand", "minecraft:red_sand"}
+    "minecraft:podzol", "minecraft:sand", "minecraft:red_sand", "minecraft:polished_andesite"}
 SOLID = GROUND | ROOF
 AIR = {"minecraft:air", "minecraft:cave_air"}
 
@@ -102,9 +103,10 @@ def _build_plan(center):
 def _grass(blocks, center):
     x, y, z = center
     footprint = [*_square(center), (x - 3, y, z - 1), (x - 3, y, z - 2)]
-    if not all(blocks.get((i, y - 1, j)) == "minecraft:grass_block" for i, _, j in footprint):
+    if not all(blocks.get((i, y - 1, j)) in GROUND for i, _, j in footprint):
         return []
-    return [p for p in footprint if blocks.get(p) == "minecraft:short_grass"]
+    return [p for p in footprint if blocks.get(p) == "minecraft:short_grass"
+            and blocks.get((p[0], p[1] - 1, p[2])) == "minecraft:grass_block"]
 
 
 def _trim(client, center, target):
@@ -133,16 +135,32 @@ def _trim(client, center, target):
         return False
 
 
-def _available(blocks, center, resume):
+def _layout_problem(blocks, center, resume):
+    """Report the first physical obstruction without inferring unknown floors."""
     x, y, z = center
-    if not _clear(blocks, center, GROUND):
-        return False
-    if any(blocks.get((x - 3, y - 1, zz)) not in GROUND for zz in (z - 1, z - 2)):
-        return False
-    if any((x - 3, y + h, z - 1) in blocks for h in (1, 2)):
-        return False
-    return all(p not in blocks or (resume and blocks[p] in MATERIALS)
-               for p, _, _ in _build_plan(center))
+    footprint = [*_square(center), (x - 3, y, z - 1), (x - 3, y, z - 2)]
+    for feet in footprint:
+        floor = feet[0], feet[1] - 1, feet[2]
+        if blocks.get(floor) not in GROUND:
+            return dict(reason="floor_unverified" if floor not in blocks else "unsupported_floor",
+                        cell=floor, block=blocks.get(floor))
+        for h, reason in ((0, "feet_obstructed"), (1, "head_obstructed")):
+            cell = feet[0], feet[1] + h, feet[2]
+            # A saved scaffold is usable support, never a walk-through space.
+            scaffold = cell in {(x - 3, y, z - 1), (x - 3, y, z - 2), (x - 3, y + 1, z - 2)}
+            if cell in blocks and not (resume and scaffold and blocks[cell] in MATERIALS):
+                return dict(reason=reason, cell=cell, block=blocks[cell])
+    raised_head = x - 3, y + 2, z - 1
+    if raised_head in blocks:
+        return dict(reason="scaffold_head_obstructed", cell=raised_head, block=blocks[raised_head])
+    for cell, _, _ in _build_plan(center):
+        if cell in blocks and not (resume and blocks[cell] in MATERIALS):
+            return dict(reason="build_cell_occupied", cell=cell, block=blocks[cell])
+    return None
+
+
+def _available(blocks, center, resume):
+    return _layout_problem(blocks, center, resume) is None
 
 
 def _safe(client, stand):
@@ -171,17 +189,26 @@ def _block(client, cell):
 def _place(client, target, face, stand, item):
     x, y, z = target
     support = x - int(face == "east"), y - int(face == "up"), z - int(face == "south")
+
+    def refuse(reason, **evidence):
+        emit_diagnostic("pearl_shelter", reason=reason, target=target, face=face,
+                        stand=stand, support=support, **evidence)
+        return False
+
     with exclusive_combat_action(client, blocking=False) as owned:
         # Recheck on arrival before changing equipment, then again after selection.
         if not owned or _here(client) != stand or not _safe(client, stand):
-            return False
+            return refuse("placement_controls_or_safety")
         if not inventory.select_item(client, item, allow_swap=True):
-            return False
-        if (_here(client) != stand or not _safe(client, stand)
-                or _block(client, support) not in GROUND or _block(client, target) not in AIR):
-            return False
+            return refuse("material_selection_unverified", item=item)
+        if _here(client) != stand or not _safe(client, stand):
+            return refuse("placement_safety_changed")
+        support_block, target_block = _block(client, support), _block(client, target)
+        if support_block not in GROUND or target_block not in AIR:
+            return refuse("placement_geometry_changed", support_block=support_block, target_block=target_block)
         _read(client, "place_block", x=x, y=y, z=z, block=item, expected_item=item, support_face=face)
-        return _block(client, target) == item
+        actual = _block(client, target)
+        return actual == item or refuse("placement_postcondition_missing", expected=item, actual=actual)
 
 
 @contextmanager
@@ -221,7 +248,7 @@ def _stand(client, target):
     return False
 
 
-def _choose(blocks, center, saved, home):
+def _choose(blocks, center, saved, home, diagnostics=None):
     x, y, z = center
     options = sorted(((x + i, y, z + j) for i in range(-3, 4) for j in range(-3, 4)),
                      key=lambda p: (p != saved, abs(p[0] - x) + abs(p[2] - z)))
@@ -229,27 +256,44 @@ def _choose(blocks, center, saved, home):
         if _complete(blocks, p):
             return p, [], []
     best = None
+    rejected = Counter()
+    sample = None
     for p in options:
         if home and hypot(p[0] - home[0], p[2] - home[2]) <= home_surface.HOME_RADIUS + 4:
+            rejected["home_exclusion"] += 1
             continue
         grass = _grass(blocks, p)
         clear = blocks.copy() if grass else blocks
         for cell in grass:
             del clear[cell]
-        if _available(clear, p, p == saved):
+        problem = _layout_problem(clear, p, p == saved)
+        if problem is None:
             if best is None or len(grass) < len(best[2]):
                 best = p, [step for step in _build_plan(p) if step[0] not in clear], grass
             if p == saved or not grass:
                 break
+        else:
+            rejected[problem["reason"]] += 1
+            if sample is None:
+                sample = dict(candidate=p, **problem)
+    if diagnostics is not None:
+        diagnostics.update(rejections=dict(rejected), first_rejection=sample)
     return best or (None, [], [])
 
 
 def prepare(client, state, center):
     """Return only a physically occupied, freshly verified refuge."""
     placed = trimmed = 0
+    diagnostics = {}
+    step = {}
+    client._pearl_build_progress = 0
+    client._pearl_build_stop = None
 
     def stop(reason):
-        emit_diagnostic("pearl_shelter", reason=reason, position=center, placed=placed, trimmed=trimmed)
+        client._pearl_build_progress = placed + trimmed
+        client._pearl_build_stop = reason
+        emit_diagnostic("pearl_shelter", reason=reason, position=center, placed=placed, trimmed=trimmed,
+                        **diagnostics, **step)
         return None
 
     try:
@@ -258,7 +302,7 @@ def prepare(client, state, center):
         if not center or not here or max(abs(a - b) for a, b in zip(center, here)) > 3:
             return stop("outside_site")
         home = getattr(client, "_protected_home_anchor", None) or state.custom_data.get("base_location")
-        center, plan, grass = _choose(_view(client, 9), center, saved_center(state), home)
+        center, plan, grass = _choose(_view(client, 9), center, saved_center(state), home, diagnostics)
         if not center:
             return stop("no_clear_site")
         if plan or grass:
@@ -271,10 +315,13 @@ def prepare(client, state, center):
         if plan or grass or here != center:
             with movement_guard(client):
                 for cell in grass:
+                    step = dict(target=cell, stage="trim")
                     if not _trim(client, center, cell):
                         return stop("grass_unverified")
                     trimmed += 1
+                    client._pearl_build_progress = placed + trimmed
                 for target, face, stand in plan:
+                    step = dict(target=target, face=face, stand=stand, stage="place")
                     item = next(i for i in MATERIALS if counts.get(i, 0) > 0)
                     if not _stand(client, stand):
                         return stop("stand_unreachable")
@@ -282,14 +329,18 @@ def prepare(client, state, center):
                         return stop("placement_unverified")
                     counts[item] -= 1
                     placed += 1
+                    client._pearl_build_progress = placed + trimmed
                 if not _stand(client, center):
                     return stop("center_unreachable")
         if not covered(client, center):
             return stop("cover_unverified")
         state.custom_data["pearl_shelter"] = {"center": list(center), "complete": True}
+        client._pearl_build_stop = "built" if placed else "reused"
         emit_diagnostic("pearl_shelter", reason="built" if placed else "reused", position=center, placed=placed, trimmed=trimmed)
         return center
     except INTERRUPTS:
+        stop("survival_interrupted")
         raise
-    except (KeyError, IndexError, TypeError, ValueError, RuntimeError, OSError):
+    except (KeyError, IndexError, TypeError, ValueError, RuntimeError, OSError) as exc:
+        diagnostics["error"] = f"{type(exc).__name__}: {exc}"[:160]
         return stop("observation_failed")

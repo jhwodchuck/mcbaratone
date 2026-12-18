@@ -1,4 +1,4 @@
-"""Bridge-schema combat fixtures. Only post-kill pickups may move."""
+"""Bridge-schema combat fixtures. A dropped item is never proof of death."""
 
 from contextlib import nullcontext
 from copy import deepcopy
@@ -20,7 +20,7 @@ class World:
     def __init__(self):
         self.transport = self
         self.player = dict(position=dict(x=.5, y=64, z=.5), dimension="minecraft:overworld",
-                           health=20, food_level=18, screen="none", eyes_in_water=False,
+                           health=20, food_level=18, screen="none", has_gui=False, eyes_in_water=False,
                            on_fire=False, is_dead=False, is_on_ground=True, is_pathing=False,
                            path_calculating=False, is_using_item=False, attack_cooldown=1,
                            main_hand="minecraft:iron_sword")
@@ -50,7 +50,7 @@ class World:
             self.looks.append(params)
             if params["y"] == 64:
                 self.entities[0] = mob()
-            return {}
+            return dict(yaw=0, pitch=0)
         if route == "attack_entity":
             self.hits.append(params)
             self.entities = [] if self.vanish else [mob(health=0)]
@@ -62,7 +62,7 @@ class World:
         raise AssertionError(route)
 
     def walk(self, client, *cell, **opts):
-        assert self.hits and self.entities[0]["health"] == 0
+        assert self.hits and not any(e["type"] == END and e["health"] for e in self.entities)
         assert opts["route_guard"](self.player)
         self.moves.append(cell)
         self.player["position"]["x"] = cell[0] + .5
@@ -133,6 +133,7 @@ def test_stop_without_strike(world, monkeypatch, reason):
 
 def test_no_kill_or_loot_credit_for_disappearance(world):
     world.vanish = True
+    world.drop = False
     assert combat.engage(world, mob(), CENTER) == "lost"
     assert not world.moves
 
@@ -159,7 +160,7 @@ def test_never_pursue_distant_target(world):
 
     def stationary(route, params):
         if route == "look_at":
-            return {}
+            return dict(yaw=0, pitch=0)
         return original(route, params)
 
     world.dispatch = stationary
@@ -179,3 +180,87 @@ def test_new_threat_during_pickup_prevents_walk(world, monkeypatch):
     world.dispatch = guarded
     assert combat.engage(world, mob(), CENTER) == "unsafe"
     assert not world.moves
+
+
+def test_lure_and_track_at_60_without_ranged_attack(world):
+    world.entities = [mob(x=59)]
+    original = world.dispatch
+    scans = []
+
+    def track(route, params):
+        if route == "get_combat_snapshot":
+            scans.append(params["radius"])
+        if route == "attack_entity":
+            assert world.entities[0]["distance"] < 3
+        return original(route, params)
+
+    world.dispatch = track
+    assert combat.engage(world, combat.targets(world)[0], CENTER) == "gained"
+    assert scans[:5] == [60] * 5 and world.looks[0]["x"] == 59
+    assert len(world.hits) == 1
+
+
+def test_occluded_or_out_of_reach_target_is_never_struck(world):
+    world.entities = [dict(mob(x=3.81), can_see_player=False)]
+    assert combat.targets(world) == []
+    assert combat.engage(world, world.entities[0], CENTER) == "lost"
+    assert not world.looks and not world.hits
+
+
+@pytest.mark.parametrize("loot", [True, False])
+def test_missing_death_can_collect_but_never_earns_kill_credit(world, loot):
+    world.vanish = True
+    world.loot = loot
+    events = []
+
+    class Hunt:
+        def record(self, action, **fields):
+            events.append((action, fields))
+
+    result = combat.engage(world, mob(), CENTER, hunt=Hunt())
+    assert result == ("pickup_unconfirmed_kill" if loot else "lost")
+    assert world.moves == [(3, 64, 0), CENTER]
+    assert [event for event, _ in events] == ["swing", "loot_check"]
+    assert events[-1][1]["success"] is loot
+
+
+@pytest.mark.parametrize("reason", ["old", "vanished", "returned", "far", "player", "lava"])
+def test_missing_death_pickup_requires_persistent_safe_new_drop(world, reason):
+    world.vanish = True
+    if reason == "old":
+        world.entities.append(mob("minecraft:item", eid=99))
+    if reason == "lava":
+        world.floor = "minecraft:lava"
+    original = world.dispatch
+
+    def change(route, params):
+        if route == "get_block" and reason == "vanished":
+            world.entities = []
+        if route == "get_block" and reason == "returned":
+            world.entities = [mob(x=15), mob("minecraft:item", eid=99)]
+        result = original(route, params)
+        if route == "attack_entity":
+            if reason == "far":
+                world.entities = [mob("minecraft:item", x=10, eid=99)]
+            if reason == "player":
+                world.entities.append(mob("minecraft:player", eid=27))
+        return result
+
+    world.dispatch = change
+    assert combat.engage(world, mob(), CENTER) in ("unsafe", "lost")
+    assert world.hits and not world.moves
+
+
+def test_missing_look_receipt_ends_lure(world):
+    world.entities = [mob(x=26)]
+    original = world.dispatch
+    world.dispatch = lambda route, params: {} if route == "look_at" else original(route, params)
+    assert combat.engage(world, world.entities[0], CENTER) == "unverified"
+    assert not world.hits and not world.moves
+
+
+@pytest.mark.parametrize("fields", [{"has_gui": True}, {"is_pathing": None}, {"attack_cooldown": True}])
+def test_unverified_player_never_strikes(world, fields):
+    world.player.update(fields)
+    assert combat.engage(world, mob(), CENTER) in ("unsafe", "unverified")
+    assert not world.hits

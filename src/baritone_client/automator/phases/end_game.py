@@ -144,6 +144,9 @@ class WorldUnlockHandler(PhaseHandler):
             # actually wearing after a death, and the hunt itself now refuses
             # to provoke an Enderman while naked. Without this the refusal
             # would simply stall the phase at 0 pearls forever.
+            from ..pearl_armor import prepare_home_armor
+            if not prepare_home_armor(client, state):
+                return False
             if not self._ensure_combat_readiness(client, state):
                 print(
                     "  Pearl hunting deferred until armor, food, and health "
@@ -155,6 +158,8 @@ class WorldUnlockHandler(PhaseHandler):
             return self._blaze_shortfall(state, plan, queue_resupply)
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
+            from ..pearl_supplies import top_up
+            top_up(client, state)
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
             hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
