@@ -1,0 +1,90 @@
+"""Top up one canopy and a small travel margin from managed home stock."""
+
+from math import dist, floor
+import sqlite3
+
+from ..common import inventory, pearl_recovery, pearl_shelter
+from ..common.container_transfer import withdraw_bounded_items
+from ..common.food_supply import _base_anchor
+from ..common.food_workstation import _fresh_safe_position
+from ..common.path_lighting import INTERRUPTS
+from ..common.storage_access import unavailable
+from ..common.storage_organizer import _fleet_managed
+from ..observability import emit_diagnostic
+from .pack_upkeep import _at_home
+from .spent_gear import _home_rows, reserved_home_cells
+from .station_supplies import _Stock
+
+BUILD = len(tuple(pearl_shelter._build_plan((0, 0, 0))))
+TARGET = BUILD + 8  # best effort, never require extra blocks for an existing roof
+
+
+def _sources(state, anchor, here, counts):
+    catalog = _Stock(state)
+    eligible = {p for p, row, _ in _home_rows(catalog, anchor)
+                if _fleet_managed(row) and row.get("capacity_slots") in (27, 54)}
+    eligible -= unavailable(state)
+    choices = []
+    for item in pearl_shelter.MATERIALS:
+        allowed = eligible - reserved_home_cells(catalog, [item])
+        for row in catalog.find_item(item):
+            pos = tuple(row[k] for k in "xyz")
+            if pos in allowed and row["dimension"] == "minecraft:overworld" and row["count"] > 0:
+                choices.append((not counts.get(item), dist(pos, here), pos, item))
+    return [(pos, item) for _, _, pos, item in sorted(choices)]
+
+
+def _total(counts):
+    return sum(counts.get(item, 0) for item in pearl_shelter.MATERIALS)
+
+
+def top_up(client, state):
+    """Skip remote storage trips. Leave the actual building decision to the live site survey."""
+    if pearl_recovery._pending(client):
+        return
+    anchor = _base_anchor(state)
+    if not anchor:
+        return
+    try:
+        here = _fresh_safe_position(client, require_grounded=True)
+        if not _at_home(here, anchor):
+            return
+        saved = pearl_shelter.saved_center(state)
+        scout = state.custom_data.get("pearl_scout", {})
+        alternate = pearl_shelter._point(scout.get("alternate"))
+        if (saved and dist(here, saved) <= 96 and state.custom_data["pearl_shelter"].get("complete") is True
+                and (scout.get("dry", 0) < 2 or (alternate and alternate != saved
+                     and scout.get("alternate_complete") is True and dist(here, alternate) <= 96))):
+            return  # the hunt re-verifies the roof in person before provoking anything
+        counts = inventory.get_inventory(client)
+        before = _total(counts)
+        if before >= TARGET:
+            return
+        visits = 0
+        for pos, item in _sources(state, anchor, here, counts):
+            needed = TARGET - _total(counts)
+            if needed <= 0 or visits >= 2:
+                break
+            held = counts.get(item, 0)
+            if held == 0 and inventory.free_inventory_slots(client) <= 1:
+                continue  # leave room for a pearl
+            here = _fresh_safe_position(client, require_grounded=True)
+            if not _at_home(here, anchor) or not pearl_shelter._safe(client, tuple(map(floor, here))):
+                return
+            visits += 1
+            moved = withdraw_bounded_items(client, pos, [item], target_total=held + needed,
+                                            open_attempts=1, allow_recovery_access=False)
+            counts = inventory.get_inventory(client)
+            after = counts.get(item, 0)
+            if getattr(client, "_storage_survival_abort", False):
+                from ..common.tasks import SurvivalRecoveryRequired
+                raise SurvivalRecoveryRequired("pearl shelter restock interrupted by danger")
+            if after - held != moved or moved < 0:
+                emit_diagnostic("pearl_resupply", reason="unverified", item=item, before=held, after=after)
+                return
+        emit_diagnostic("pearl_resupply", reason="ready" if _total(counts) >= BUILD else "short",
+                        before=before, after=_total(counts), target=TARGET, visits=visits)
+    except INTERRUPTS:
+        raise
+    except (TypeError, ValueError, KeyError, RuntimeError, OSError, sqlite3.Error) as exc:
+        emit_diagnostic("pearl_resupply", reason=type(exc).__name__)

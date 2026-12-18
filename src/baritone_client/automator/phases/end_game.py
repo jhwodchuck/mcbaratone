@@ -155,6 +155,8 @@ class WorldUnlockHandler(PhaseHandler):
             return self._blaze_shortfall(state, plan, queue_resupply)
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
+            from ..pearl_supplies import top_up
+            top_up(client, state)
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
             hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)

@@ -97,30 +97,56 @@ def _travel(client, goal, hunt):
     return "stalled" if stalled else "unsafe"
 
 
+def _miss(record, point):
+    misses = [p for p in record.get("misses", []) if p != list(point)]
+    record["misses"] = (misses + [list(point)])[-16:]
+
+
+def _resume(state, record, anchor, hunt):
+    """A failed site must never become its own fallback, including old checkpoints."""
+    saved = pearl_shelter.saved_center(state)
+    alternate = pearl_shelter._point(record.get("alternate"))
+    if (saved and alternate == saved and record.get("deferred", 0) >= 2
+            and state.custom_data["pearl_shelter"].get("complete") is not True):
+        record["dry"] = 2
+    if alternate == saved or not record.get("alternate_complete"):
+        alternate = None
+        record.pop("alternate", None)
+        record.pop("alternate_complete", None)
+    if not saved or math.dist(anchor, saved) > 96:
+        if alternate and math.dist(anchor, alternate) <= 96:
+            # A previous rotation could not build a replacement. Recheck the
+            # last completed roof instead of stranding it in the fallback slot.
+            state.custom_data["pearl_shelter"] = {"center": list(alternate), "complete": True}
+            record.pop("alternate", None)
+            record.pop("alternate_complete", None)
+            record.update(dry=0, deferred=0)
+            hunt.record("fallback", position=alternate, reason="resurvey yielded no replacement")
+            return alternate
+        return None
+    if record.get("dry", 0) < 2:
+        return saved
+
+    current = state.custom_data.pop("pearl_shelter")
+    _miss(record, saved)
+    record.update(dry=0, deferred=0)
+    record.pop("alternate", None)
+    record.pop("alternate_complete", None)
+    if current.get("complete") is True:
+        record.update(alternate=list(saved), alternate_complete=True)
+    hunt.record("rotate", position=saved, reason="next distinct shelter" if alternate else "resurvey")
+    if alternate and math.dist(anchor, alternate) <= 96:
+        state.custom_data["pearl_shelter"] = {"center": list(alternate), "complete": True}
+        return alternate
+    return None
+
+
 def _refuge(client, state, hunt, deadline):
     anchor = _position(_live(client))
     record = state.custom_data.setdefault("pearl_scout", {})
+    saved = _resume(state, record, anchor, hunt)
     visited = {tuple(p) for p in record.get("misses", []) if isinstance(p, list)
                and len(p) == 3 and all(type(n) is int for n in p)}
-    saved = pearl_shelter.saved_center(state)
-    # Prefer resuming a build. Rotate after two unsuccessful watches, keeping
-    # the previous known roof as a fallback instead of building indefinitely.
-    saved = saved if saved and math.dist(anchor, saved) <= 96 else None
-    if saved and record.get("dry", 0) >= 2:
-        alternate = record.get("alternate")
-        if not alternate or math.dist(anchor, alternate) <= 96:
-            record["alternate"] = list(saved)
-            record["dry"] = 0
-            visited.add(saved)
-            hunt.record("rotate", position=saved)
-            saved = tuple(alternate) if alternate else None
-    if not saved:
-        from .inventory import get_inventory
-
-        blocks = get_inventory(client)
-        if sum(blocks.get(item, 0) for item in pearl_shelter.MATERIALS) < 29:
-            hunt.record("shortage", reason="need 29 shelter blocks")
-            return None, "shelter_materials"
     queue = [saved] if saved else []
     recovery_checked = False
     stalls = 0
@@ -128,20 +154,33 @@ def _refuge(client, state, hunt, deadline):
         if time.time() >= deadline:
             return None, "timeout"
         if not queue:
+            from .inventory import get_inventory
+
+            blocks = get_inventory(client)
+            available = sum(blocks.get(item, 0) for item in pearl_shelter.MATERIALS)
+            if available < 29:
+                hunt.record("shortage", reason=f"need 29 shelter blocks, have {available}")
+                return None, "shelter_materials"
             seen = pearl_combat.targets(client)
             if seen is None:
                 return None, "scan_unavailable"
             target = tuple(seen[0]["position"][k] for k in "xyz") if seen else None
-            queue = pearl_sites.sites(client, anchor, visited, target=target)
+            queue = [p for p in pearl_sites.sites(client, anchor, visited, target=target)
+                     if p not in visited]
             hunt.record("survey", position=anchor, reason=f"{len(queue)} candidates, {len(seen)} visible")
             if not queue:
-                record["misses"] = []
+                record["misses"] = record.get("misses", [])[-4:]
                 return None, "no_safe_site"
         goal = queue.pop(0)
         if not _enderman_safety_tick(client):
             return None, "safety_stop"
         result = _travel(client, goal, hunt)
         if result == "unsafe":
+            _miss(record, goal)
+            if goal == saved:
+                record["interruptions"] = record.get("interruptions", 0) + 1
+                if record["interruptions"] >= 2:
+                    record.update(dry=2, interruptions=0)
             return None, "travel_interrupted"
         if result == "stalled":
             stalls += 1
@@ -150,6 +189,8 @@ def _refuge(client, state, hunt, deadline):
                 recovery_checked = True
                 recovery = pearl_recovery.recover(client, stalled=True)
             if recovery is None:
+                if saved == goal:
+                    record["dry"] = 2
                 return None, "recovery_unverified"
             if recovery:
                 anchor = _position(_live(client))
@@ -161,23 +202,39 @@ def _refuge(client, state, hunt, deadline):
         else:
             if not _enderman_safety_tick(client):
                 return None, "safety_stop"
+            record["interruptions"] = 0
+            client._pearl_build_progress = 0
+            client._pearl_build_stop = None
             center = pearl_shelter.prepare(client, state, goal)
             if center:
-                record["misses"] = []
+                record["misses"] = [p for p in record.get("misses", []) if p != list(center)]
+                if saved != center:
+                    record["dry"] = 0
                 record["deferred"] = 0
                 hunt.record("shelter_use", position=center, reason="reused" if saved == center else "ready")
                 return center, "ready"
             partial = pearl_shelter.saved_center(state)
+            reason = client._pearl_build_stop
             if partial and math.dist(partial, goal) <= 5:
-                record["deferred"] = record.get("deferred", 0) + 1
-                if record["deferred"] < 3:
+                if client._pearl_build_progress:
+                    record.update(deferred=0, dry=0)
+                    hunt.record("construction_progress", position=partial,
+                                reason=f"{client._pearl_build_progress} changes before {reason}")
                     return None, "shelter_deferred"
-                record["deferred"] = 0
-                record["dry"] = 2
-                hunt.record("site_deferred", position=partial)
+                record["deferred"] = record.get("deferred", 0) + 1
+                if reason != "no_clear_site" and record["deferred"] < 3:
+                    return None, "shelter_deferred"
+                _miss(record, partial)
+                state.custom_data.pop("pearl_shelter", None)
+                record.update(deferred=0, dry=0)
+                hunt.record("site_deferred", position=partial, reason=reason or "no progress")
                 return None, "site_deferred"
+            if reason and reason != "no_clear_site":
+                return None, reason
+        if goal == saved:
+            record["dry"] = 2
         visited.add(goal)
-        record["misses"] = (record.get("misses", []) + [list(goal)])[-16:]
+        _miss(record, goal)
     return None, "survey_exhausted"
 
 
@@ -196,7 +253,8 @@ def _watch(client, center, hunt, target, deadline):
             return "target_met"
         now = time.time()
         if now >= last_report:
-            hunt.record("watch", position=center, pearls=pearls, health=live["health"])
+            hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                        reason=f"day tick {live['world_time'] % 24000}")
             last_report = now + 60
         if live.get("is_raining") is not False:
             return "weather"
@@ -215,6 +273,8 @@ def _watch(client, center, hunt, target, deadline):
             last_seen[entity["uuid"]] = now + 30
             hunt.record("encounter", mob_id=entity["id"], distance=entity["distance"])
             result = pearl_combat.engage(client, entity, center, hunt=hunt)
+            if result == "busy":
+                last_seen[entity["uuid"]] = now + 1
             after = count_item(client, PEARL)
             hunt.record("engagement", reason=result, pearls=after)
             if result in ("gained", "confirmed_kill"):

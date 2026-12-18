@@ -173,3 +173,96 @@ def test_outer_pad_near_previous_visit_and_only_short_grass_is_trimmable(plant):
     options = survey.sites(client, ANCHOR, visited)
     assert (options[0] == pad) == (plant == "minecraft:short_grass")
     assert pad not in survey.sites(client, ANCHOR, visited | {pad})
+
+
+def test_surface_y_from_home_and_avoid_polished_base_wall():
+    from types import SimpleNamespace
+
+    client = World()
+    client._protected_home_anchor = ANCHOR
+    east = (ANCHOR[0] + 34, ANCHOR[1], ANCHOR[2])
+    client._automation_state = SimpleNamespace(custom_data={
+        "base_location": ANCHOR, "iron_stockpile": {"entrance": east},
+    })
+    below = (ANCHOR[0], ANCHOR[1] - 42, ANCHOR[2])
+    client.state["position"] = dict(zip("xyz", below))
+
+    def terrain(route, data, params):
+        if route == "find_blocks":
+            assert "minecraft:polished_andesite" in params["blocks"]
+            x, y, z = (params["center"][k] for k in "xyz")
+            assert y == ANCHOR[1] - 1
+            data["found"] = [dict(x=x+i, y=y, z=z+j, block="minecraft:polished_andesite")
+                             for i, j in survey.PAD]
+        elif params["y"] == ANCHOR[1] - 1:
+            data["id"] = "minecraft:polished_andesite"
+
+    client.change = terrain
+    goals = survey.sites(client, below, set())
+    assert goals and east not in goals
+    assert all(dist(ANCHOR, p) > 28 and p[1] == ANCHOR[1] for p in goals)
+
+
+def test_incomplete_edge_does_not_discard_other_loaded_sites():
+    client = World()
+    skipped = []
+
+    def terrain(route, data, params):
+        if route == "find_blocks" and not skipped:
+            data["complete"] = False
+            skipped.append((data["center"]["x"], ANCHOR[1], data["center"]["z"]))
+
+    client.change = terrain
+    goals = survey.sites(client, ANCHOR, set())
+    assert goals and skipped[0] not in goals
+    assert client.calls.count("find_blocks") == survey.MAX_SCANS
+
+
+def test_rotate_after_returned_goals_fail_builder_checks():
+    client = World()
+    first = survey.sites(client, ANCHOR, set())
+    second = survey.sites(client, ANCHOR, set(first))
+    assert first and second
+    assert all(dist(p, ANCHOR) > 25 for p in second)
+
+
+def test_torchlit_patch_does_not_monopolize_probe_budget():
+    client = World()
+
+    def terrain(route, data, params):
+        if route == "find_blocks":
+            x, y, z = (params["center"][k] for k in "xyz")
+            if client.calls.count("find_blocks") == 1:
+                data["found"] = [dict(x=x+i, y=y, z=z+j, block="minecraft:grass_block")
+                                 for i in range(-4, 5) for j in range(-4, 5)]
+            else:
+                data["found"] = [dict(x=x+i, y=y, z=z+j, block="minecraft:grass_block")
+                                 for i, j in survey.PAD]
+        elif dist(tuple(params[k] for k in "xyz"), ANCHOR) < 10:
+            data["block_light"] = 4
+
+    client.change = terrain
+    goals = survey.sites(client, ANCHOR, set())
+    assert goals and all(dist(p, ANCHOR) >= 10 for p in goals)
+    assert len(client.calls) <= 55
+
+
+def test_compact_dark_alternative_uses_remaining_probe():
+    client = World()
+    chosen = []
+
+    def terrain(route, data, params):
+        if route == "find_blocks":
+            if chosen:
+                data["found"] = []
+                return
+            x, y, z = (params["center"][k] for k in "xyz")
+            chosen.append((x, y + 1, z))
+            data["found"].extend(dict(x=x-2, y=y, z=z+j, block="minecraft:grass_block")
+                                 for j in range(-1, 2))
+        elif tuple(params[k] for k in "xyz") != chosen[0]:
+            data["block_light"] = 1
+
+    client.change = terrain
+    assert survey.sites(client, ANCHOR, set()) == chosen
+    assert chosen and client.calls.count("get_block") == 9
