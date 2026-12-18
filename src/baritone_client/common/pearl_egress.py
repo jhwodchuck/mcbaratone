@@ -172,7 +172,7 @@ def recover_to_surface(client, anchor, bounds) -> bool:
 
             landing = goal
             goal = next_leg(client, start, anchor, bounds, landing)
-            if (not goal or not start[1] < goal[1] < landing[1]
+            if (not goal or not start[1] <= goal[1] < landing[1]
                     or not _outside(goal, anchor, bounds) or fenced_hazard(client, goal[0], goal[2])):
                 return finish("no_safe_climb")
         if leaving:

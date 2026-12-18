@@ -19,6 +19,7 @@ ROCK = pearl_recovery.GROUND | {COBBLE, "minecraft:cobbled_deepslate",
                                "minecraft:coal_ore", "minecraft:iron_ore", "minecraft:copper_ore"}
 DRY = ROCK | pearl_recovery.AIR
 LEG = 5
+SIDE = (2, 3, 4)
 REPLACE = 32
 MINIMUM = 10
 # Baritone's default acceptableThrowawayItems. With allowInventory false it
@@ -212,5 +213,49 @@ def next_leg(client, start, anchor, bounds, landing=None):
         if _dry_column(client, start, goal, view) and _cell(_read(client, "get_state")) == start:
             _record("dry_leg", position=start, target=goal)
             return goal
+    goal = _side_leg(client, start, anchor, bounds, landing)
+    if goal and _cell(_read(client, "get_state")) == start:
+        client._pearl_side_from = start
+        _record("side_leg", position=start, target=goal)
+        return goal
     _record("no_dry_leg", position=start)
+    return None
+
+
+def _dry(client, cells):
+    try:
+        return all(pearl_recovery._block(client, cell) in DRY for cell in cells)
+    except ValueError as exc:
+        if str(exc) in ("wet block", "unloaded block"):
+            return False
+        raise
+
+
+def _side_leg(client, start, anchor, bounds, landing):
+    """Tunnel a few blocks sideways in dry rock to a column with a dry shaft.
+
+    Live A1 2026-12-18: a lake sat four blocks above the climb, in every
+    adjacent column too, so no vertical leg was dry and the hunter waited.
+    """
+    from .pearl_egress import _outside
+
+    x, y, z = start
+    back = getattr(client, "_pearl_side_from", None)
+    sides = sorted(pearl_recovery.SIDES, key=lambda d: math.dist(
+        (x + d[0] * SIDE[-1], z + d[1] * SIDE[-1]), landing[::2]) if landing else 0)
+    for i, j in sides:
+        for k in range(1, SIDE[-1] + 1):
+            cx, cz = x + i * k, z + j * k
+            # Tunnel cell, its cap, and the walls on both sides of the bore.
+            walls = [(cx + j * s, h, cz + i * s) for s in (-1, 1) for h in (y, y + 1)]
+            if not _dry(client, [(cx, h, cz) for h in (y - 1, y, y + 1, y + 2)] + walls):
+                break
+            goal = (cx, y, cz)
+            if (k not in SIDE or not _outside(goal, anchor, bounds) or fenced_hazard(client, cx, cz)
+                    or (back and math.dist(goal, back) < math.dist(start, back))):
+                continue
+            shaft = [(cx + a, h, cz + b) for h in range(y + 2, y + LEG + 3)
+                     for a, b in ((0, 0), *pearl_recovery.SIDES)]
+            if _dry(client, shaft):
+                return goal
     return None
