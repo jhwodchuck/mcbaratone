@@ -17,6 +17,23 @@ _NO_MOVEMENT_TIMEOUT_SECONDS = 30.0
 _POSITION_PROGRESS_EPSILON = 0.05
 
 
+def _idle_pathing(state) -> object:
+    """Return ``is_pathing``, except that a goal Baritone is still planning is busy.
+
+    Baritone reports ``is_pathing`` false until its first path segment is
+    computed. A hard vertical goal (dig and pillar up) can take seconds to
+    plan, so fast polling cancelled it as stalled before it ever started.
+    Live 2026-12-18: A1 sat at one cell for ten hours, every climb cancelled
+    1-4 s after dispatch with navigation status still "calculating". The
+    30-second no-movement watchdog still bounds a plan that never finishes.
+    """
+    lifecycle = state.get("navigation")
+    if (isinstance(lifecycle, dict) and lifecycle.get("status") == "calculating"
+            and lifecycle.get("ever_active") is not True):
+        return True
+    return state.get("is_pathing")
+
+
 def _finish_navigation(client, outcome: str, evidence: dict) -> None:
     """Publish one terminal navigation outcome when telemetry supports it."""
     try:
@@ -216,7 +233,7 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
                     last_state=state,
                 )
             current_position = (float(px), float(py), float(pz))
-            is_pathing = state.get("is_pathing")
+            is_pathing = _idle_pathing(state)
             if is_pathing is False and current_position == last_position:
                 idle_unpathing_checks += 1
             elif is_pathing is False:
@@ -322,7 +339,7 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
                     last_state=state,
                 )
             current_position = (px, pz)
-            is_pathing = state.get("is_pathing")
+            is_pathing = _idle_pathing(state)
             if is_pathing is False and current_position == last_position:
                 idle_unpathing_checks += 1
             elif is_pathing is False:
