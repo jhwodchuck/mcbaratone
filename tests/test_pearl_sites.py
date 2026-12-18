@@ -155,8 +155,8 @@ def test_barren_sector_rotates_without_claiming_a_visit():
     assert scans and all(center not in first for center in scans) and not visited
 
 
-@pytest.mark.parametrize("plant", ["minecraft:short_grass", "minecraft:tall_grass"])
-def test_outer_pad_near_previous_visit_and_only_short_grass_is_trimmable(plant):
+@pytest.mark.parametrize("plant", ["minecraft:short_grass", "minecraft:leaf_litter", "minecraft:tall_grass"])
+def test_outer_pad_near_previous_visit_and_ground_cover_is_trimmable(plant):
     client = World()
     pad = (ANCHOR[0] + 19, ANCHOR[1], ANCHOR[2] + 7)
 
@@ -171,7 +171,7 @@ def test_outer_pad_near_previous_visit_and_only_short_grass_is_trimmable(plant):
     client.change = terrain
     visited = {(pad[0] - 1, pad[1], pad[2])}
     options = survey.sites(client, ANCHOR, visited)
-    assert (options[0] == pad) == (plant == "minecraft:short_grass")
+    assert (options[0] == pad) == (plant != "minecraft:tall_grass")
     assert pad not in survey.sites(client, ANCHOR, visited | {pad})
 
 

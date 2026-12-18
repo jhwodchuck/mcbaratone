@@ -49,7 +49,7 @@ class World:
         if route == "get_block":
             return {"loaded": self.loaded, "id": self.blocks.get(p, "minecraft:air")}
         if route == "attack_block":
-            assert self.blocks[p] == "minecraft:short_grass"
+            assert self.blocks[p] in ("minecraft:short_grass", "minecraft:leaf_litter")
             self.trimmed.append(p)
             del self.blocks[p]
             return {}
@@ -182,10 +182,11 @@ def test_natural_cover_and_observation_failure(world, monkeypatch):
         shelter.prepare(world, world.state, CENTER)
 
 
-def test_short_grass_on_flat_natural_site_only(world):
+@pytest.mark.parametrize("cover", ["minecraft:short_grass", "minecraft:leaf_litter"])
+def test_ground_cover_on_flat_natural_site_only(world, cover):
     targets = [(2, 64, 2), (-3, 64, -2), (-3, 64, -1)]
     for p in targets:
-        world.blocks[p] = "minecraft:short_grass"
+        world.blocks[p] = cover
     assert shelter.prepare(world, world.state, CENTER) == CENTER
     assert set(world.trimmed) == set(targets)
     assert len(world.placed) == 29
