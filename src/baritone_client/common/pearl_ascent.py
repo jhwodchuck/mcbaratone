@@ -21,6 +21,12 @@ DRY = ROCK | pearl_recovery.AIR
 LEG = 5
 REPLACE = 32
 MINIMUM = 10
+# Baritone's default acceptableThrowawayItems. With allowInventory false it
+# pillars only with a stack already in the hotbar.
+THROWAWAY = ("minecraft:cobblestone", "minecraft:dirt", "minecraft:stone", "minecraft:netherrack")
+KEEP = ("_pickaxe", "_sword", "_axe", "minecraft:bow", "minecraft:crossbow", "minecraft:shield",
+        "minecraft:water_bucket", "minecraft:ender_pearl")
+ARMOR = ("_helmet", "_chestplate", "_leggings", "_boots")
 
 
 def _record(reason, **fields):
@@ -82,6 +88,50 @@ def _table(client, start, carried):
     return None
 
 
+def _stock_hotbar(client):
+    """Swap a throwaway stack into a spare hotbar slot. Keep the selected slot.
+
+    Live A1 2026-12-18: 37 cobblestone sat in slot 9 behind a full hotbar,
+    so every pillar route was impossible and Baritone searched 13 million
+    moves for each 5-block leg before failing, for ten hours.
+    """
+    raw = _read(client, "get_inventory")
+    rows = {row["slot"]: row for row in raw["inventory"] if type(row.get("slot")) is int}
+    held = raw.get("selected_slot")
+    filled = lambda row: row and row.get("count") and row.get("id") not in pearl_recovery.AIR
+    hotbar = [rows.get(i) for i in range(9)]
+    if any(filled(row) and row["id"] in THROWAWAY for row in hotbar):
+        return True
+    stock = [row for slot, row in rows.items() if 9 <= slot <= 35
+             and filled(row) and row["id"] in THROWAWAY]
+    if not stock:
+        _record("no_throwaway")
+        return True  # A staircase through rock may still work.
+    source = max(stock, key=lambda row: row["count"])
+
+    def rank(slot):
+        row = hotbar[slot]
+        if not filled(row):
+            return 0
+        return 1 if row["id"].endswith(ARMOR) else 2
+
+    spare = [slot for slot in range(9) if slot != held
+             and not (filled(hotbar[slot]) and hotbar[slot]["id"].endswith(KEEP))]
+    if not spare:
+        _record("no_spare_hotbar")
+        return True
+    target = min(spare, key=lambda slot: (rank(slot), slot))
+    client.transport.dispatch("close_screen", {})
+    client.transport.dispatch("inventory_click", {"slot": source["slot"], "type": "SWAP", "button": target})
+    after = {row["slot"]: row for row in _read(client, "get_inventory")["inventory"]}
+    moved = after.get(target, {})
+    if moved.get("id") != source["id"] or moved.get("count") != source["count"]:
+        _record("throwaway_swap_unverified", source=source["slot"], target=target)
+        return False
+    _record("throwaway_stocked", item=source["id"], target=target)
+    return True
+
+
 def prepare_pick(client) -> bool:
     """Prefer an intact pick by slot. Make at most one with carried inputs."""
     from .pearl_egress import _cell, _fit, _stopped
@@ -118,7 +168,8 @@ def prepare_pick(client) -> bool:
         if uses < MINIMUM:
             _record("insufficient_pick", uses=uses)
             return False
-        return inventory.select_item(client, item, slot=slot, allow_swap=True)
+        return (inventory.select_item(client, item, slot=slot, allow_swap=True)
+                and _stock_hotbar(client))
 
 
 def _dry_column(client, start, goal, view):
