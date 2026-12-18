@@ -66,6 +66,7 @@ _HISTORY_FIELDS = {
     "wall_debris": "outcome position block removed candidates protected observed",
     "blaze_hunt": "blaze_rods",
     "pearl_recovery": "success reason steps position",
+    "pearl_armor": "reason item repaired remaining chest",
     "pearl_resupply": "reason before after target visits item",
     "pearl_shelter": ("reason position placed trimmed rejections first_rejection stage target face stand "
                       "support support_block target_block expected actual error"),

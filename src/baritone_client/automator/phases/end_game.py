@@ -144,6 +144,9 @@ class WorldUnlockHandler(PhaseHandler):
             # actually wearing after a death, and the hunt itself now refuses
             # to provoke an Enderman while naked. Without this the refusal
             # would simply stall the phase at 0 pearls forever.
+            from ..pearl_armor import prepare_home_armor
+            if not prepare_home_armor(client, state):
+                return False
             if not self._ensure_combat_readiness(client, state):
                 print(
                     "  Pearl hunting deferred until armor, food, and health "
