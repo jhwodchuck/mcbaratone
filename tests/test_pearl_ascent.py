@@ -105,7 +105,46 @@ def test_prior_stall_rotates_to_neighbor_without_losing_height(world):
                                    "minecraft:chest", "minecraft:gravel", "minecraft:oak_planks"])
 def test_refuse_unsafe_cap(world, block):
     world.blocks[1, 37, -50] = block
+    leg = world.leg()
+    # No vertical leg under the cap; a dry sideways bore leads away from it.
+    assert leg[1] == START[1] and 2 <= abs(leg[0] - 1) + abs(leg[2] + 50) <= 4
+    for h in range(32, 38):
+        assert world.blocks.get((leg[0], h, leg[2]), "minecraft:stone") != block
+
+
+def _lake(world, radius, floor=34):
+    for dx in range(-radius, radius + 1):
+        for dz in range(-radius, radius + 1):
+            for h in range(floor, floor + 4):
+                world.blocks[1 + dx, h, -50 + dz] = "minecraft:water"
+
+
+def test_lake_over_every_nearby_column_waits(world):
+    _lake(world, 6)
     assert world.leg() is None
+
+
+def test_lake_above_tunnels_sideways_to_a_dry_shaft(world):
+    """Live A1 2026-12-18: water four blocks above the climb and its neighbours."""
+    _lake(world, 2)
+    world.blocks[2, 34, -50] = "minecraft:stone"  # a single dry pillar is not enough
+    leg = world.leg()
+    assert leg[1] == START[1] and abs(leg[0] - 1) + abs(leg[2] + 50) == 4
+    assert world._pearl_side_from == START
+
+
+def test_wet_bore_is_never_tunnelled(world):
+    _lake(world, 2)
+    for i, j in a.pearl_recovery.SIDES:
+        world.blocks[1 + i, 30, -50 + j] = "minecraft:water"
+    assert world.leg() is None
+
+
+def test_side_leg_does_not_walk_back(world):
+    _lake(world, 2)
+    world._pearl_side_from = (5, 30, -50)
+    leg = world.leg()
+    assert leg and leg[0] <= 1
 
 
 def test_no_mutation_inside_wall_or_close_to_landing(world):

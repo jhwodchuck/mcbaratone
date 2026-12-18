@@ -198,3 +198,23 @@ def test_climbing_rejects_descent_and_sideways_detour(world, monkeypatch):
 
     monkeypatch.setattr(egress.navigation, "recovery_goto", navigate)
     assert not egress.recover_to_surface(world, HOME, WALL)
+
+
+def test_level_side_leg_is_walked_under_the_climb_guard(world, monkeypatch):
+    from baritone_client.common import pearl_ascent
+    world.cell = (-8, 44, -48)
+    side = (-8, 44, -51)
+    monkeypatch.setattr(pearl_ascent, "next_leg", lambda *a: side)
+    seen = []
+
+    def navigate(client, *goal, route_guard, **kwargs):
+        seen.append(goal)
+        assert route_guard(world.live(world.cell)) and route_guard(world.live(side))
+        assert not route_guard(world.live((-8, 43, -50)))
+        assert not route_guard(world.live((-8, 44, -55)))
+        world.cell = goal
+        return True
+
+    monkeypatch.setattr(egress.navigation, "recovery_goto", navigate)
+    assert not egress.recover_to_surface(world, HOME, WALL)
+    assert seen == [side] and world.cell == side
