@@ -45,7 +45,10 @@ def _stand(client, goal):
     return (pearl_recovery._block(client, (x, y - 1, z)) in SURFACE
             and pearl_recovery._block(client, goal) in ("minecraft:air", "minecraft:leaf_litter")
             and all(pearl_recovery._block(client, (x, y + h, z)) == "minecraft:air"
-                    for h in range(1, 13)))
+                    for h in range(1, 4))
+            and all(block == "minecraft:air" or block.endswith("_leaves")
+                    for block in (pearl_recovery._block(client, (x, y + h, z))
+                                  for h in range(4, 13))))
 
 
 def _landing(client, here, home, bounds):
@@ -77,7 +80,7 @@ def _landing(client, here, home, bounds):
     previous = getattr(client, "_pearl_egress_last", None)
     options.sort(key=lambda p: (previous is not None and math.dist(p, previous) < 6,
                                 math.hypot(p[0] - cx, p[2] - cz), p))
-    return next((p for p in options[:8] if _stand(client, p)), None)
+    return next((p for p in options[:16] if _stand(client, p)), None)
 
 
 def _exit_guard(client, start):
@@ -163,6 +166,15 @@ def recover_to_surface(client, anchor, bounds) -> bool:
 
         start = here
         leaving = not _outside(start, anchor, bounds) or fenced_hazard(client, start[0], start[2])
+        climbing = not leaving and start[1] + 6 < goal[1]
+        if climbing:
+            from .pearl_ascent import next_leg
+
+            landing = goal
+            goal = next_leg(client, start, anchor, bounds, landing)
+            if (not goal or not start[1] < goal[1] < landing[1]
+                    or not _outside(goal, anchor, bounds) or fenced_hazard(client, goal[0], goal[2])):
+                return finish("no_safe_climb")
         if leaving:
             # Request an outward leg well below the protected floor first.
             goal = (goal[0], min(max(start[1], ceiling - 4), start[1] + 8), goal[2])
@@ -176,6 +188,10 @@ def recover_to_surface(client, anchor, bounds) -> bool:
 
         def guard(live):
             p = _cell(live)
+            if climbing and (p[1] < start[1] or not _outside(p, anchor, bounds)
+                             or any(not min(a, b) - 2 <= v <= max(a, b) + 2
+                                    for a, b, v in zip(start[::2], goal[::2], p[::2]))):
+                return False
             return (_fit(live) and start[1] - 1 <= p[1] <= goal[1] + 2
                     and math.hypot(p[0] - goal[0], p[2] - goal[2]) <= math.dist(start[::2], goal[::2]) + 8
                     and permitted(p)
@@ -193,8 +209,8 @@ def recover_to_surface(client, anchor, bounds) -> bool:
             if not _fit(live) or here != goal or not _stopped(live):
                 return finish("arrival_unverified")
             if live.get("is_on_ground") is True:
-                if leaving:
-                    return finish("outside_waypoint")
+                if leaving or climbing:
+                    return finish("outside_waypoint" if leaving else "climb_waypoint")
                 if getattr(client, "_home_route_owed", None) or not _stand(client, here):
                     return finish("landing_changed")
                 return finish("surface_verified", True)

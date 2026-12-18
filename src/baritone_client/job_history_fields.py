@@ -8,6 +8,7 @@ HISTORY_FIELDS = {
     "base_wall_yard": "changed total detail cursor scanned filled skipped",
     "wall_debris": "outcome position block removed candidates protected observed",
     "blaze_hunt": "blaze_rods",
+    "pearl_ascent": "reason position target success remaining",
     "pearl_egress": "reason position target success",
     "pearl_recovery": "success reason steps position",
     "pearl_armor": "reason item repaired remaining chest",

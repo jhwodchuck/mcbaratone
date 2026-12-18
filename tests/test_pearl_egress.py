@@ -50,7 +50,7 @@ class Pocket:
     def navigate(self, client, *goal, route_guard, timeout, **kwargs):
         self.moves.append(goal)
         assert self.settings == egress.SETTINGS
-        assert goal[2] < WALL[1] - 6 and goal[1] in (29, 58, 75) and timeout <= 150
+        assert goal[2] < WALL[1] - 6 and goal[1] in (29, 58, 69, 75) and timeout <= 150
         assert route_guard(self.live(self.cell))
         assert route_guard(self.live(goal))
         assert not route_guard(self.live((-8, 65, -35)))
@@ -63,6 +63,8 @@ class Pocket:
 
 @pytest.fixture
 def world(monkeypatch):
+    from baritone_client.common import pearl_ascent
+    monkeypatch.setattr(pearl_ascent, "next_leg", lambda c, start, anchor, bounds, goal: (goal[0], 69, goal[2]))
     w = Pocket()
     monkeypatch.setattr(egress.navigation, "recovery_goto", w.navigate)
     monkeypatch.setattr(egress, "emit_diagnostic", lambda *a, **kw: None)
@@ -73,14 +75,18 @@ def world(monkeypatch):
 def test_ascent_and_reentry_after_observed_landing(world):
     assert not egress.recover_to_surface(world, HOME, WALL)
     assert world.cell[1] == 29
+    assert not egress.recover_to_surface(world, HOME, WALL)
+    assert world.cell[1] == 69
     assert egress.recover_to_surface(world, HOME, WALL)
     assert world.settings == world.original
     assert egress.recover_to_surface(world, HOME, WALL)
-    assert len(world.moves) == 2
+    assert len(world.moves) == 3
 
 
 def test_can_resume_partway_outside_wall(world):
     world.cell = (-8, 65, -45)
+    assert not egress.recover_to_surface(world, HOME, WALL)
+    assert world.cell[1] == 69
     assert egress.recover_to_surface(world, HOME, WALL)
 
 
@@ -144,6 +150,8 @@ def test_depart_fence_only_from_depth_and_never_reenter(world):
     assert not allowed((-8, 28, -43))
     assert not egress.recover_to_surface(world, HOME, WALL)
     assert world.cell[2] < -44
+    assert not egress.recover_to_surface(world, HOME, WALL)
+    assert world.cell[1] == 69
     assert egress.recover_to_surface(world, HOME, WALL)
 
 
@@ -151,6 +159,8 @@ def test_interrupted_at_inner_ceiling_can_exit_horizontally(world):
     world.cell = (-8, 58, -34)
     assert not egress.recover_to_surface(world, HOME, WALL)
     assert world.cell[1] == 58 and world.cell[2] < -40
+    assert not egress.recover_to_surface(world, HOME, WALL)
+    assert world.cell[1] == 69
     assert egress.recover_to_surface(world, HOME, WALL)
 
 
@@ -159,3 +169,32 @@ def test_no_excavation_during_interaction(world, key):
     world.state[key] = True
     assert not egress.recover_to_surface(world, HOME, WALL)
     assert not world.moves
+
+
+@pytest.mark.parametrize("height,block,expected", [
+    (6, "oak_leaves", True), (2, "oak_leaves", False),
+    (7, "stone", False), (6, "water", False), (4, "oak_log", False),
+])
+def test_canopy_requires_clear_standing_space(world, monkeypatch, height, block, expected):
+    original = egress.pearl_recovery._block
+
+    def read(client, pos):
+        if pos[1] == 75 + height:
+            return "minecraft:" + block
+        return original(client, pos)
+
+    monkeypatch.setattr(egress.pearl_recovery, "_block", read)
+    assert egress._stand(world, (-8, 75, -48)) is expected
+
+
+def test_climbing_rejects_descent_and_sideways_detour(world, monkeypatch):
+    world.cell = (-8, 44, -48)
+
+    def navigate(client, *goal, route_guard, **kwargs):
+        assert route_guard(world.live(world.cell))
+        assert not route_guard(world.live((-8, 43, -48)))
+        assert not route_guard(world.live((-12, 45, -48)))
+        return False
+
+    monkeypatch.setattr(egress.navigation, "recovery_goto", navigate)
+    assert not egress.recover_to_surface(world, HOME, WALL)
