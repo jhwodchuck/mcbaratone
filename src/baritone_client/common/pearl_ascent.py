@@ -1,0 +1,149 @@
+"""Select a short uphill goal for supervised egress, never issue movement here."""
+
+from collections import Counter
+import math
+
+from ..inventory_evidence import observed_free_slots
+from ..observability import emit_diagnostic
+from . import crafting_grid, crafting_workstation, inventory, pearl_recovery, pearl_shelter
+from . import resources, workstation_ledger
+from .combat_action import exclusive_combat_action
+from .path_lighting import _read
+from .water_hazards import fenced_hazard
+
+STONE = "minecraft:stone_pickaxe"
+COBBLE = "minecraft:cobblestone"
+STICK = "minecraft:stick"
+TABLE = workstation_ledger.TABLE
+ROCK = pearl_recovery.GROUND | {COBBLE, "minecraft:cobbled_deepslate",
+                               "minecraft:coal_ore", "minecraft:iron_ore", "minecraft:copper_ore"}
+DRY = ROCK | pearl_recovery.AIR
+LEG = 5
+REPLACE = 32
+MINIMUM = 10
+
+
+def _record(reason, **fields):
+    emit_diagnostic("pearl_ascent", reason=reason, **fields)
+
+
+def _pack(client):
+    raw = _read(client, "get_inventory")
+    free = observed_free_slots(raw)
+    if free is None:
+        raise ValueError("unverified_ascent_pack")
+    counts = Counter()
+    picks = []
+    for row in raw["inventory"]:
+        item = row["id"]
+        counts[item] += row["count"]
+        if item in resources.PICKAXE_ITEMS and row["count"]:
+            damage = row.get("damage")
+            maximum = row.get("max_damage", resources.PICKAXE_MAX_DAMAGE[item])
+            if (type(damage) is not int or type(maximum) is not int
+                    or not 0 <= damage <= maximum or row["count"] != 1):
+                raise ValueError("unverified_pick_wear")
+            picks.append((maximum - damage, item, row["slot"]))
+    return free, counts, max(picks, default=(0, None, None))
+
+
+def _table(client, start, carried):
+    x, y, z = start
+    blocks = pearl_recovery._view(client, start, 3)
+    existing = [p for p, block in blocks.items() if block == TABLE]
+    if existing:
+        return min(existing, key=lambda p: math.dist(start, p))
+    if not carried or workstation_ledger.near_home(client):
+        return None
+    for dx, dz in pearl_recovery.SIDES:
+        target = x + dx, y, z + dz
+        if (pearl_recovery._block(client, target) in pearl_recovery.AIR
+                and pearl_recovery._block(client, (x + dx, y - 1, z + dz)) in ROCK
+                and pearl_recovery._block(client, (x + dx, y + 1, z + dz)) in pearl_recovery.AIR
+                and pearl_shelter._safe(client, start)):
+            if not workstation_ledger.place_temporary(client, target):
+                raise ValueError("unverified_ascent_table")
+            return target
+    return None
+
+
+def prepare_pick(client) -> bool:
+    """Prefer an intact pick by slot. Make at most one with carried inputs."""
+    from .pearl_egress import _cell, _fit, _stopped
+
+    with exclusive_combat_action(client, blocking=False) as owned:
+        if not owned or pearl_recovery._pending(client):
+            return False
+        live = _read(client, "get_state")
+        if not _fit(live) or not _stopped(live) or live.get("is_on_ground") is not True:
+            return False
+        start = _cell(live)
+        free, counts, best = _pack(client)
+        if best[0] < REPLACE and free and counts[COBBLE] >= 3 and counts[STICK] >= 2:
+            if not pearl_shelter._safe(client, start):
+                return False
+            table = _table(client, start, counts[TABLE])
+            if table:
+                if not pearl_shelter._safe(client, start):
+                    return False
+                try:
+                    if not (crafting_workstation._interact_with_table(client, table)
+                            and crafting_grid.craft_catalog_recipe(client, STONE)):
+                        _record("pick_craft_unverified", table=table)
+                        return False
+                finally:
+                    inventory._safe_close_screen(client, "ascent pick")
+                _, after, best = _pack(client)
+                if after[STONE] != counts[STONE] + 1 or best[0] < REPLACE:
+                    _record("pick_delta_missing", table=table)
+                    return False
+                _record("pick_replaced", table=table, uses=best[0])
+        uses, item, slot = best
+        if uses < MINIMUM:
+            _record("insufficient_pick", uses=uses)
+            return False
+        return inventory.select_item(client, item, slot=slot, allow_swap=True)
+
+
+def _dry_column(client, start, goal, view):
+    x, _, z = goal
+    # A view omits air. Verify every block in the shaft individually, including
+    # the cap above head height. A loaded probe in each adjacent column also
+    # verifies the chunks supplying the surrounding view at chunk boundaries.
+    for h in range(start[1], goal[1] + 3):
+        if pearl_recovery._block(client, (x, h, z)) not in DRY:
+            return False
+        for dx, dz in pearl_recovery.SIDES:
+            neighbor = x + dx, h, z + dz
+            if h == start[1]:
+                if pearl_recovery._block(client, neighbor) not in DRY | {TABLE}:
+                    return False
+            elif view.get(neighbor, "minecraft:air") not in DRY:
+                return False
+    return True
+
+
+def next_leg(client, start, anchor, bounds, landing=None):
+    """Return a verified intermediate goal only. The caller owns route safety."""
+    from .pearl_egress import _cell, _outside
+
+    x, y, z = start
+    top = landing[1] if landing else min(anchor[1], bounds[4]) - 10
+    if top <= y + LEG or not _outside(start, anchor, bounds) or fenced_hazard(client, x, z):
+        return None
+    if _cell(_read(client, "get_state")) != start or not prepare_pick(client):
+        _record("pick_not_ready", position=start)
+        return None
+    view = pearl_recovery._view(client, start, LEG + 2)
+    previous = getattr(client, "_pearl_egress_last", None)
+    goals = [(x + i, y + LEG, z + j) for i, j in ((0, 0), *pearl_recovery.SIDES)]
+    goals.sort(key=lambda p: (p == previous, p[::2] != start[::2],
+                              math.dist(p, landing) if landing else 0))
+    for goal in goals:
+        if not _outside(goal, anchor, bounds) or fenced_hazard(client, goal[0], goal[2]):
+            continue
+        if _dry_column(client, start, goal, view) and _cell(_read(client, "get_state")) == start:
+            _record("dry_leg", position=start, target=goal)
+            return goal
+    _record("no_dry_leg", position=start)
+    return None
