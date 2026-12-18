@@ -1,0 +1,142 @@
+"""Bounded rock ascent and direct, local-only crafting in a synthetic pocket."""
+
+import pytest
+
+from baritone_client.common import pearl_ascent as a
+from baritone_client.common.tasks import PlayerDeathDetected
+
+START = (1, 30, -50)
+HOME = (0, 74, 0)
+WALL = (-30, -30, 30, 30, 74)
+TABLE = (2, 30, -50)
+GOAL = (1, 35, -50)
+
+
+class World:
+    def __init__(self):
+        self.transport = self
+        self.pos = START
+        self.blocks = {START: "minecraft:cave_air", TABLE: "minecraft:air",
+                       (1, 31, -50): "minecraft:air", (2, 31, -50): "minecraft:air"}
+        self.pack = [dict(slot=i, id="minecraft:air", count=0) for i in range(36)]
+        for i, (item, count) in enumerate(((a.STONE, 1), (a.TABLE, 1), (a.STICK, 3), (a.COBBLE, 60))):
+            self.pack[i].update(id=item, count=count)
+        self.pack[0]["damage"] = 105
+        self.placed = []
+        self.selected = []
+        self.crafted = 0
+        self.safe = True
+        self.wet = False
+
+    def dispatch(self, cmd, params):
+        if cmd == "get_inventory":
+            return dict(snapshot_valid=True, inventory=self.pack)
+        if cmd == "get_state":
+            return dict(block_position=dict(zip("xyz", self.pos)), dimension="minecraft:overworld",
+                        is_on_ground=True, game_mode="survival", is_dead=False, is_pathing=False,
+                        path_calculating=False, on_fire=False, eyes_in_water=False, health=20,
+                        food_level=19, has_gui=False, is_using_item=False)
+        if cmd == "get_view":
+            r = params["radius"]
+            return dict(voxels=[dict(x=x, y=y, z=z, id=b) for (x, y, z), b in self.blocks.items()
+                                if abs(y-30) <= r and b not in a.pearl_recovery.AIR]
+                        + [dict(x=1, y=29, z=-50, id="minecraft:stone")])
+        if cmd == "get_block":
+            cell = tuple(params[k] for k in "xyz")
+            return dict(id=self.blocks.get(cell, "minecraft:stone"), loaded=True,
+                        state=dict(waterlogged=self.wet))
+        if cmd == "close_screen":
+            return {}
+        pytest.fail(cmd)
+
+    def place(self, client, cell):
+        assert self.pack[1]["count"] == 1
+        self.placed.append(cell)
+        self.blocks[cell] = a.TABLE
+        self.pack[1].update(id="minecraft:air", count=0)
+        return True
+
+    def craft(self, client, item):
+        self.crafted += 1
+        self.pack[4].update(id=item, count=1, damage=0)
+        self.pack[2]["count"] -= 2
+        self.pack[3]["count"] -= 3
+        return True
+
+    def leg(self):
+        return a.next_leg(self, START, HOME, WALL)
+
+
+@pytest.fixture
+def world(monkeypatch):
+    w = World()
+    monkeypatch.setattr(a, "emit_diagnostic", lambda *a, **k: None)
+    monkeypatch.setattr(a.pearl_shelter, "_safe", lambda c, p: w.safe and w.pos == p)
+    monkeypatch.setattr(a.workstation_ledger, "place_temporary", w.place)
+    monkeypatch.setattr(a.crafting_workstation, "_interact_with_table", lambda c, p: p == TABLE)
+    monkeypatch.setattr(a.crafting_grid, "craft_catalog_recipe", w.craft)
+    monkeypatch.setattr(a.inventory, "select_item", lambda c, item, *, slot, allow_swap:
+                        w.selected.append(slot) or True)
+    return w
+
+
+def test_crafts_once_selects_fresh_twin_and_chooses_vertical_leg(world):
+    assert world.leg() == GOAL
+    assert world.leg() == GOAL
+    assert world.placed == [TABLE] and world.crafted == 1
+    assert world.selected == [4, 4]
+
+
+def test_existing_table_prevents_duplicate(world):
+    world.blocks[TABLE] = a.TABLE
+    assert world.leg() == GOAL
+    assert not world.placed and world.crafted == 1
+
+
+def test_prior_stall_rotates_to_neighbor_without_losing_height(world):
+    world._pearl_egress_last = GOAL
+    goal = world.leg()
+    assert goal != GOAL and goal[1] == GOAL[1]
+    assert goal[::2] != TABLE[::2]
+
+
+@pytest.mark.parametrize("block", ["minecraft:lava", "minecraft:water", "minecraft:sand",
+                                   "minecraft:chest", "minecraft:gravel", "minecraft:oak_planks"])
+def test_refuse_unsafe_cap(world, block):
+    world.blocks[1, 37, -50] = block
+    assert world.leg() is None
+
+
+def test_no_mutation_inside_wall_or_close_to_landing(world):
+    assert a.next_leg(world, (0, 30, 0), HOME, WALL) is None
+    assert a.next_leg(world, START, HOME, WALL, (1, 34, -50)) is None
+    assert not world.placed and not world.selected
+
+
+def test_no_table_replacement_needed_if_wear_reserve_suffices(world):
+    world.pack[2]["count"] = 1
+    assert world.leg() == GOAL
+    world.pack[0]["damage"] = 129
+    assert world.leg() is None
+    assert not world.placed and world.selected == [0]
+
+
+def test_uncertain_craft_stops(world, monkeypatch):
+    monkeypatch.setattr(a.crafting_grid, "craft_catalog_recipe", lambda *_: True)
+    assert world.leg() is None
+    assert not world.selected
+
+
+def test_unsafe_workshop_stops(world):
+    world.safe = False
+    assert world.leg() is None
+    assert not world.placed
+
+
+def test_survival_interrupt_propagates(world, monkeypatch):
+    def death(*a):
+        raise PlayerDeathDetected("dead")
+
+    monkeypatch.setattr(a.crafting_grid, "craft_catalog_recipe", death)
+    with pytest.raises(PlayerDeathDetected):
+        world.leg()

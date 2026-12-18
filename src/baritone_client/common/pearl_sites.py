@@ -21,7 +21,7 @@ MAX_PROBES = 6
 MAX_SITES = 3
 LIMIT = 4096  # Bridge maximum. Smaller limits can silently truncate a complete scan.
 RADIUS = 15
-OBSTRUCTIONS = ("minecraft:short_grass", "minecraft:tall_grass", "minecraft:water", "minecraft:lava",
+OBSTRUCTIONS = ("minecraft:short_grass", "minecraft:leaf_litter", "minecraft:tall_grass", "minecraft:water", "minecraft:lava",
                 "minecraft:fire", "minecraft:cactus", "minecraft:sweet_berry_bush", "minecraft:powder_snow")
 PAD = [(i, j) for i in range(-2, 3) for j in range(-2, 3)] + [(-3, -1), (-3, -2)]
 
@@ -79,7 +79,7 @@ def _flats(client, center, dim):
             cells[cell] = row["block"]
 
     def pad_cost(x, y, z):
-        # The builder can trim short grass only, and rechecks the complete
+        # The builder can trim short grass and litter, and rechecks the complete
         # footprint on arrival. Prioritize a pad over an ordinary waypoint.
         count = 0
         for i, j in PAD:
@@ -87,7 +87,7 @@ def _flats(client, center, dim):
             if ground not in FLOORS[OVERWORLD]:
                 return None
             plant = obstacles.get((x + i, y + 1, z + j))
-            if plant and (plant != "minecraft:short_grass" or ground != "minecraft:grass_block"):
+            if plant and (plant not in ("minecraft:short_grass", "minecraft:leaf_litter") or ground != "minecraft:grass_block"):
                 return None
             count += bool(plant)
         return count
@@ -117,7 +117,7 @@ def _clear(client, feet, dim, pad):
     if block(0, -1, 0).get("id") not in FLOORS[dim]:
         return False
     # Three blocks for the Enderman, plus clear steps away from the stand.
-    steps = {"minecraft:air", "minecraft:short_grass"} if pad else {"minecraft:air"}
+    steps = {"minecraft:air", "minecraft:short_grass", "minecraft:leaf_litter"} if pad else {"minecraft:air"}
     return (all(block(0, dy, 0).get("id") == "minecraft:air" for dy in (1, 2))
             and all(block(dx, 0, dz).get("id") in steps for dx, dz in BEARINGS[:4]))
 

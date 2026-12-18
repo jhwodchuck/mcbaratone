@@ -1,4 +1,4 @@
-"""Verify or extend a low Enderman canopy. Only short grass may be cleared."""
+"""Verify or extend a low Enderman canopy. Clear only short grass or leaf litter on grass."""
 
 from contextlib import contextmanager
 from collections import Counter
@@ -100,12 +100,15 @@ def _build_plan(center):
             yield (xx, y + 2, zz), face, (xx, y, zz)
 
 
+TRIMMABLE = {"minecraft:short_grass", "minecraft:leaf_litter"}
+
+
 def _grass(blocks, center):
     x, y, z = center
     footprint = [*_square(center), (x - 3, y, z - 1), (x - 3, y, z - 2)]
     if not all(blocks.get((i, y - 1, j)) in GROUND for i, _, j in footprint):
         return []
-    return [p for p in footprint if blocks.get(p) == "minecraft:short_grass"
+    return [p for p in footprint if blocks.get(p) in TRIMMABLE
             and blocks.get((p[0], p[1] - 1, p[2])) == "minecraft:grass_block"]
 
 
@@ -123,14 +126,14 @@ def _trim(client, center, target):
         if (walking_cell(live) != stand or live.get("is_pathing") is not False
                 or not hypot(pos["x"] - x - .5, pos["y"] + 1.62 - y - .5, pos["z"] - z - .5) <= 4.5
                 or _block(client, (x, y - 1, z)) != "minecraft:grass_block"
-                or _block(client, target) != "minecraft:short_grass"):
+                or _block(client, target) not in TRIMMABLE):
             return False
         # One swing, never a held dig. Verify air instead of trusting the ACK.
         client.transport.dispatch("attack_block", {"x": x, "y": y, "z": z})
         for _ in range(4):
             time.sleep(.07)
             actual = _block(client, target)
-            if actual != "minecraft:short_grass":
+            if actual not in TRIMMABLE:
                 return actual in AIR
         return False
 
