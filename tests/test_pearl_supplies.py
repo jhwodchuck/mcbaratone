@@ -89,6 +89,8 @@ def test_managed_sources_exclude_player_adjacent_and_machine_chests(monkeypatch)
 
 def test_end_unlock_top_up_immediately_precedes_hunt(kit, monkeypatch):
     from baritone_client.automator.phases import end_game
+    from baritone_client.common import food_workstation
+    monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **kw: HOME)
     handler = end_game.WorldUnlockHandler()
     monkeypatch.setattr(handler, "_ensure_combat_readiness", lambda *_: True)
     monkeypatch.setattr(end_game, "withdraw_required_from_catalog", lambda *a, **kw: 0)
