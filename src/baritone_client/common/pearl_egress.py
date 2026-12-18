@@ -24,6 +24,7 @@ def _cell(state):
 def _fit(state):
     return (state.get("dimension") == OVERWORLD and state.get("game_mode") == "survival"
             and state.get("is_dead") is False and state.get("on_fire") is False
+            and state.get("has_gui") is False and state.get("is_using_item") is False
             and state.get("eyes_in_water") is False and 14 <= state["health"] <= 20
             and 10 <= state["food_level"] <= 20)
 
@@ -42,8 +43,9 @@ def _outside(p, home, bounds):
 def _stand(client, goal):
     x, y, z = goal
     return (pearl_recovery._block(client, (x, y - 1, z)) in SURFACE
+            and pearl_recovery._block(client, goal) in ("minecraft:air", "minecraft:leaf_litter")
             and all(pearl_recovery._block(client, (x, y + h, z)) == "minecraft:air"
-                    for h in range(4)))
+                    for h in range(1, 13)))
 
 
 def _landing(client, here, home, bounds):
@@ -76,6 +78,26 @@ def _landing(client, here, home, bounds):
     options.sort(key=lambda p: (previous is not None and math.dist(p, previous) < 6,
                                 math.hypot(p[0] - cx, p[2] - cz), p))
     return next((p for p in options[:8] if _stand(client, p)), None)
+
+
+def _exit_guard(client, start):
+    # A remembered horizontal fence can surround a mine far below the water.
+    # Leave it only from depth. Never approach the water or re-enter the fence.
+    from .water_hazards import FENCE_RADIUS
+
+    hazards = tuple(getattr(client, "_drowning_hazards", ()) or ())
+    distances = {h: math.dist(start[::2], h[::2]) for h in hazards}
+
+    def permitted(p):
+        for h in hazards:
+            distance = math.dist(p[::2], h[::2])
+            if distance <= FENCE_RADIUS and (distances[h] > FENCE_RADIUS
+                    or p[1] >= h[1] - 8 or distance < distances[h] - 1):
+                return False
+            distances[h] = max(distance, distances[h])
+        return True
+
+    return permitted
 
 
 def _ascent(client, goal, guard):
@@ -133,20 +155,31 @@ def recover_to_surface(client, anchor, bounds) -> bool:
             if (abs(here[1] - anchor[1]) <= 8 and _stand(client, here)
                     and home_surface.restore_owed_home_route_settings(client)):
                 return finish("already_on_surface", True)
-            if not _outside(here, anchor, bounds):
+            if here[1] >= ceiling + 3 and not _outside(here, anchor, bounds):
                 return finish("protected_surface")
         goal = _landing(client, here, anchor, bounds)
         if not goal or goal[1] <= here[1]:
             return finish("no_loaded_landing")
 
         start = here
+        leaving = not _outside(start, anchor, bounds) or fenced_hazard(client, start[0], start[2])
+        if leaving:
+            # Request an outward leg well below the protected floor first.
+            goal = (goal[0], min(max(start[1], ceiling - 4), start[1] + 8), goal[2])
+            for dy in (-1, 0, 1, 2):
+                block = pearl_recovery._block(client, (goal[0], goal[1] + dy, goal[2]))
+                if block not in ("minecraft:stone", "minecraft:andesite", "minecraft:diorite",
+                                 "minecraft:granite", "minecraft:dirt", "minecraft:deepslate",
+                                 "minecraft:tuff", "minecraft:air", "minecraft:cave_air"):
+                    return finish("unsafe_waypoint")
+        permitted = _exit_guard(client, start)
 
         def guard(live):
             p = _cell(live)
             return (_fit(live) and start[1] - 1 <= p[1] <= goal[1] + 2
                     and math.hypot(p[0] - goal[0], p[2] - goal[2]) <= math.dist(start[::2], goal[::2]) + 8
-                    and not fenced_hazard(client, p[0], p[2])
-                    and (p[1] < ceiling or _outside(p, anchor, bounds)))
+                    and permitted(p)
+                    and (p[1] < ceiling or (leaving and p[1] <= start[1] + 1) or _outside(p, anchor, bounds)))
 
         fresh = _read(client, "get_state")
         if (_cell(fresh) != start or not _stopped(fresh) or not guard(fresh)
@@ -160,6 +193,8 @@ def recover_to_surface(client, anchor, bounds) -> bool:
             if not _fit(live) or here != goal or not _stopped(live):
                 return finish("arrival_unverified")
             if live.get("is_on_ground") is True:
+                if leaving:
+                    return finish("outside_waypoint")
                 if getattr(client, "_home_route_owed", None) or not _stand(client, here):
                     return finish("landing_changed")
                 return finish("surface_verified", True)
