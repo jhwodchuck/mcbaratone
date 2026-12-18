@@ -220,4 +220,8 @@ def recover_to_surface(client, anchor, bounds) -> bool:
         finish("survival_interrupted")
         raise
     except (ValueError, KeyError, TypeError, RuntimeError, OSError, OverflowError) as exc:
+        if isinstance(exc, ValueError) and str(exc) in {
+                "unverified_ascent_table", "invalid_table_stance", "unverified_ascent_pack",
+                "unverified_pick_wear", "unloaded block", "wet block", "invalid_settings"}:
+            return finish(str(exc))
         return finish(type(exc).__name__)
