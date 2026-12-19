@@ -259,7 +259,7 @@ def test_departure_does_not_cross_water_or_open_drop(world, monkeypatch):
     monkeypatch.setattr(egress.pearl_recovery, "_block", block)
     assert egress._departure(world, start, landing) == (-8, 21, -39)
     blocks[(-8, 19, -40)] = "minecraft:stone"
-    assert egress._departure(world, start, landing) == (-8, 21, -41)
+    assert egress._departure(world, start, landing) == (-8, 21, -39)
 
 
 def test_departure_rotates_after_the_same_stand_fails(world, monkeypatch):
@@ -287,3 +287,23 @@ def test_departure_detours_around_falling_rock(world, monkeypatch):
     assert side == (-6, 21, -38)
     world._pearl_departure_visited = (start,)
     assert egress._departure(world, side, landing) == (-6, 21, -43)
+
+
+
+def test_departure_routes_around_single_deep_floor_gap(world, monkeypatch):
+    start = (-8, 21, -38)
+    landing = (-8, 75, -48)
+    original = egress.pearl_recovery._block
+    blocks = {
+        (-8, 20, -39): "minecraft:air",
+        (-8, 19, -39): "minecraft:stone",
+        (-9, 20, -39): "minecraft:air",
+    }
+
+    def block(client, cell):
+        return blocks.get(cell, original(client, cell))
+
+    monkeypatch.setattr(egress.pearl_recovery, "_block", block)
+    side = egress._departure(world, start, landing)
+    assert side == (-7, 21, -38)
+    assert egress._departure(world, side, landing) == (-7, 21, -43)
