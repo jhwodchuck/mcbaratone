@@ -265,3 +265,38 @@ def test_leg_after_stocking_the_hotbar(world, monkeypatch):
     w = Stocked(A1_HOTBAR)
     assert w.leg() == GOAL
     assert w.clicks and w.pack[2]["id"] == a.COBBLE
+
+
+
+@pytest.mark.parametrize("plain,confirmed,expected", [
+    (True, True, True), (False, True, False), (True, False, False),
+])
+def test_missing_pick_crafts_verified_sticks_from_carried_planks(
+        world, monkeypatch, plain, confirmed, expected):
+    from types import SimpleNamespace
+
+    world.pack[0].update(id="minecraft:oak_planks", count=4)
+    world.pack[2].update(id="minecraft:air", count=0)
+    world.pack[3]["count"] = 7
+    world.blocks[TABLE] = a.TABLE
+    monkeypatch.setattr(a.crafting_grid, "open_player_grid", lambda client: True)
+    menu = SimpleNamespace(grid_size=4, ingredients={9} if plain else set(),
+                           slots={slot: ("minecraft:air", 0) for slot in range(9, 45)})
+    menu.slots[9] = ("minecraft:oak_planks", 4)
+    monkeypatch.setattr(a.crafting_grid, "read_menu", lambda *a, **kw: menu)
+
+    def craft(client, item, placements, *, output_per_recipe, player):
+        assert item == a.STICK and player and output_per_recipe == 4
+        assert placements == [("minecraft:oak_planks", 1), ("minecraft:oak_planks", 3)]
+        assert plain
+        if confirmed:
+            world.pack[0]["count"] -= 2
+            world.pack[2].update(id=a.STICK, count=4)
+        return True
+
+    monkeypatch.setattr(a.crafting_grid, "craft_recipe", craft)
+    assert a.prepare_pick(world) is expected
+    assert world.crafted == int(expected)
+    assert world.pack[3]["count"] == (4 if expected else 7)
+    assert world.selected == ([4] if expected else [])
+    assert not world.placed

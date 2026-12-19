@@ -134,6 +134,31 @@ def _stock_hotbar(client):
     return True
 
 
+def _craft_recovery_sticks(client, counts):
+    """Craft one batch from carried plain planks in the player grid."""
+    from .crafting_engine import manual_spec
+
+    if sum(count for item, count in counts.items() if item.endswith("_planks")) < 2:
+        return False
+    if not crafting_grid.open_player_grid(client):
+        return False
+    menu = crafting_grid.read_menu(client, player=True)
+    if menu is None:
+        return False
+    planks = {item: count for item, count in
+              crafting_grid._counts(menu, menu.ingredients).items()
+              if item.endswith("_planks")}
+    recipe = manual_spec(STICK, planks)
+    if recipe is None:
+        return False
+    # The catalog describes table slots. This two-cell recipe also fits the
+    # player grid, where the second row begins at slot 3 instead of slot 4.
+    placements = [(item, slot - (slot - 1) // 3) for item, slot in recipe["placements"]]
+    return crafting_grid.craft_recipe(
+        client, STICK, placements, output_per_recipe=recipe["output"], player=True,
+    )
+
+
 def prepare_pick(client) -> bool:
     """Prefer an intact pick by slot. Make at most one with carried inputs."""
     from .pearl_egress import _cell, _fit, _stopped
@@ -147,10 +172,26 @@ def prepare_pick(client) -> bool:
             return False
         start = _cell(live)
         free, counts, best = _pack(client)
-        if best[0] < REPLACE and free and counts[COBBLE] >= 3 and counts[STICK] >= 2:
-            if not pearl_shelter._safe(client, start):
-                return False
-            table = _table(client, start, counts[TABLE])
+        if best[0] < REPLACE and free and counts[COBBLE] >= 3:
+            if counts[STICK] < 2 and free >= 2:
+                if not pearl_shelter._safe(client, start):
+                    return False
+                old_sticks = counts[STICK]
+                crafted = _craft_recovery_sticks(client, counts)
+                free, counts, best = _pack(client)
+                if crafted:
+                    if counts[STICK] != old_sticks + 4:
+                        _record("stick_delta_missing")
+                        return False
+                    _record("sticks_crafted")
+                elif counts[STICK] != old_sticks:
+                    _record("stick_craft_unverified")
+                    return False
+            table = None
+            if free and counts[STICK] >= 2 and counts[COBBLE] >= 3:
+                if not pearl_shelter._safe(client, start):
+                    return False
+                table = _table(client, start, counts[TABLE])
             if table:
                 if not pearl_shelter._safe(client, start):
                     return False
