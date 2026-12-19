@@ -284,6 +284,6 @@ def test_departure_detours_around_falling_rock(world, monkeypatch):
 
     monkeypatch.setattr(egress.pearl_recovery, "_block", block)
     side = egress._departure(world, start, landing)
-    assert side == (-3, 21, -38)
+    assert side == (-6, 21, -38)
     world._pearl_departure_visited = (start,)
-    assert egress._departure(world, side, landing) == (-3, 21, -43)
+    assert egress._departure(world, side, landing) == (-6, 21, -43)

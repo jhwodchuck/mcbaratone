@@ -103,53 +103,82 @@ def _exit_guard(client, start):
     return permitted
 
 
-def _departure(client, start, landing):
-    """Choose a short dry tunnel toward the landing at the current depth."""
+def _dry_departure_cell(client, goal, direction):
     from .pearl_ascent import DRY, ROCK
 
+    x, y, z = goal
+    dx, dz = direction
+    try:
+        floor = pearl_recovery._block(client, (x, y - 1, z))
+        if floor not in ROCK:
+            if (floor not in pearl_recovery.AIR or
+                    pearl_recovery._block(client, (x, y - 2, z)) not in ROCK):
+                return False
+        bore = [(x, h, z) for h in (y, y + 1, y + 2)]
+        walls = [(x + dz * side, h, z + dx * side)
+                 for side in (-1, 1) for h in (y, y + 1)]
+        return all(pearl_recovery._block(client, cell) in DRY for cell in bore + walls)
+    except ValueError as exc:
+        if str(exc) not in ("wet block", "unloaded block"):
+            raise
+        return False
+
+
+def _departure(client, start, landing):
+    """Choose a short dry tunnel toward the landing at the current depth."""
     x, y, z = start
     failed_start, failed_goals = getattr(client, "_pearl_departure_failures", (None, ()))
     visited = getattr(client, "_pearl_departure_visited", ())
     horizontal = start[::2]
     destination = landing[::2]
     remaining = math.dist(horizontal, destination)
+    vx, vz = destination[0] - x, destination[1] - z
+    outward = (0, 1 if vz > 0 else -1) if abs(vz) > abs(vx) else (1 if vx > 0 else -1, 0)
     candidates = []
     for dx, dz in pearl_recovery.SIDES:
-        # A perpendicular leg can skirt a flooded or unstable forward bore.
-        # Keep it short and never move in the opposite direction of the exit.
-        if dx * (destination[0] - x) + dz * (destination[1] - z) < 0:
+        # Permit a perpendicular leg if the direct bore is blocked.
+        if (dx, dz) == (-outward[0], -outward[1]):
             continue
         permitted = _exit_guard(client, start)
         if not permitted(start):
             continue
         for distance in range(1, 6):
-            cx, cz = x + dx * distance, z + dz * distance
-            goal = (cx, y, cz)
-            if goal in visited or not permitted(goal):
+            goal = (x + dx * distance, y, z + dz * distance)
+            if goal in visited or not permitted(goal) or not _dry_departure_cell(client, goal, (dx, dz)):
                 break
-            try:
-                floor = pearl_recovery._block(client, (cx, y - 1, cz))
-                if floor not in ROCK:
-                    if (floor not in pearl_recovery.AIR or
-                            pearl_recovery._block(client, (cx, y - 2, cz)) not in ROCK):
-                        break
-                bore = [(cx, h, cz) for h in (y, y + 1, y + 2)]
-                walls = [(cx + dz * side, h, cz + dx * side)
-                         for side in (-1, 1) for h in (y, y + 1)]
-                if any(pearl_recovery._block(client, cell) not in DRY for cell in bore + walls):
-                    break
-            except ValueError as exc:
-                if str(exc) not in ("wet block", "unloaded block"):
-                    raise
-                break
-            candidates.append(goal)
-    def rank(goal):
-        distance = math.dist(goal[::2], destination)
-        lateral = distance >= remaining
-        return (start == failed_start and goal in failed_goals,
-                lateral, -math.dist(start, goal) if lateral else distance)
+            candidates.append((goal, (dx, dz)))
 
-    return min(candidates, key=rank, default=None)
+    def rank(candidate):
+        goal, direction = candidate
+        distance = math.dist(goal[::2], destination)
+        return (start == failed_start and goal in failed_goals, direction != outward, distance)
+
+    candidates.sort(key=rank)
+    if not candidates:
+        return None
+    preferred, direction = candidates[0]
+    if direction == outward:
+        return preferred
+
+    # Before taking a lateral leg, verify which side actually opens back into
+    # a forward bore. A dry side tunnel can otherwise end at the same obstacle.
+    best = None
+    for goal, direction in candidates:
+        if direction == outward:
+            continue
+        gx, _, gz = goal
+        permitted = _exit_guard(client, goal)
+        reach = 0
+        for step in range(1, 4):
+            ahead = (gx + outward[0] * step, y, gz + outward[1] * step)
+            if ahead in visited or not permitted(ahead) or not _dry_departure_cell(client, ahead, outward):
+                break
+            reach = step
+        if reach:
+            score = (rank((goal, direction))[0], -reach, math.dist(start, goal))
+            if best is None or score < best[0]:
+                best = (score, goal)
+    return best[1] if best else None
 
 
 def _ascent(client, goal, guard):
