@@ -103,6 +103,55 @@ def _exit_guard(client, start):
     return permitted
 
 
+def _departure(client, start, landing):
+    """Choose a short dry tunnel toward the landing at the current depth."""
+    from .pearl_ascent import DRY, ROCK
+
+    x, y, z = start
+    failed_start, failed_goals = getattr(client, "_pearl_departure_failures", (None, ()))
+    visited = getattr(client, "_pearl_departure_visited", ())
+    horizontal = start[::2]
+    destination = landing[::2]
+    remaining = math.dist(horizontal, destination)
+    candidates = []
+    for dx, dz in pearl_recovery.SIDES:
+        # A perpendicular leg can skirt a flooded or unstable forward bore.
+        # Keep it short and never move in the opposite direction of the exit.
+        if dx * (destination[0] - x) + dz * (destination[1] - z) < 0:
+            continue
+        permitted = _exit_guard(client, start)
+        if not permitted(start):
+            continue
+        for distance in range(1, 6):
+            cx, cz = x + dx * distance, z + dz * distance
+            goal = (cx, y, cz)
+            if goal in visited or not permitted(goal):
+                break
+            try:
+                floor = pearl_recovery._block(client, (cx, y - 1, cz))
+                if floor not in ROCK:
+                    if (floor not in pearl_recovery.AIR or
+                            pearl_recovery._block(client, (cx, y - 2, cz)) not in ROCK):
+                        break
+                bore = [(cx, h, cz) for h in (y, y + 1, y + 2)]
+                walls = [(cx + dz * side, h, cz + dx * side)
+                         for side in (-1, 1) for h in (y, y + 1)]
+                if any(pearl_recovery._block(client, cell) not in DRY for cell in bore + walls):
+                    break
+            except ValueError as exc:
+                if str(exc) not in ("wet block", "unloaded block"):
+                    raise
+                break
+            candidates.append(goal)
+    def rank(goal):
+        distance = math.dist(goal[::2], destination)
+        lateral = distance >= remaining
+        return (start == failed_start and goal in failed_goals,
+                lateral, -math.dist(start, goal) if lateral else distance)
+
+    return min(candidates, key=rank, default=None)
+
+
 def _ascent(client, goal, guard):
     if not home_surface.restore_owed_home_route_settings(client):
         raise ValueError("pending_route_settings")
@@ -176,18 +225,21 @@ def recover_to_surface(client, anchor, bounds) -> bool:
                     or not _outside(goal, anchor, bounds) or fenced_hazard(client, goal[0], goal[2])):
                 return finish("no_safe_climb")
         if leaving:
-            # Request an outward leg well below the protected floor first.
-            goal = (goal[0], min(max(start[1], ceiling - 4), start[1] + 8), goal[2])
-            for dy in (-1, 0, 1, 2):
-                block = pearl_recovery._block(client, (goal[0], goal[1] + dy, goal[2]))
-                if block not in ("minecraft:stone", "minecraft:andesite", "minecraft:diorite",
-                                 "minecraft:granite", "minecraft:dirt", "minecraft:deepslate",
-                                 "minecraft:tuff", "minecraft:air", "minecraft:cave_air"):
-                    return finish("unsafe_waypoint")
+            from .pearl_ascent import prepare_pick
+
+            goal = _departure(client, start, goal)
+            if goal is None:
+                return finish("no_dry_departure")
+            if not prepare_pick(client):
+                return finish("departure_pick_not_ready")
         permitted = _exit_guard(client, start)
 
         def guard(live):
             p = _cell(live)
+            if leaving and (p[1] != start[1]
+                            or any(not min(a, b) <= v <= max(a, b)
+                                   for a, b, v in zip(start[::2], goal[::2], p[::2]))):
+                return False
             if climbing and (p[1] < start[1] or not _outside(p, anchor, bounds)
                              or any(not min(a, b) - 2 <= v <= max(a, b) + 2
                                     for a, b, v in zip(start[::2], goal[::2], p[::2]))):
@@ -202,6 +254,13 @@ def recover_to_surface(client, anchor, bounds) -> bool:
                 or fresh.get("is_on_ground") is not True):
             return finish("start_changed")
         if not _ascent(client, goal, guard):
+            if leaving:
+                failed_start, failed_goals = getattr(client, "_pearl_departure_failures", (None, ()))
+                if failed_start != start:
+                    failed_goals = ()
+                # Keep per-stand history so consecutive failures try genuinely
+                # different legs, including shorter ones through the same bore.
+                client._pearl_departure_failures = (start, (*failed_goals, goal)[-20:])
             return finish(getattr(client, "_last_navigation_outcome", None) or "route_failed")
         for _ in range(5):
             live = _read(client, "get_state")
@@ -210,7 +269,12 @@ def recover_to_surface(client, anchor, bounds) -> bool:
                 return finish("arrival_unverified")
             if live.get("is_on_ground") is True:
                 if leaving or climbing:
-                    return finish("outside_waypoint" if leaving else "climb_waypoint")
+                    if climbing:
+                        return finish("climb_waypoint")
+                    visited = getattr(client, "_pearl_departure_visited", ())
+                    client._pearl_departure_visited = (*visited, start)[-32:]
+                    return finish("outside_waypoint" if _outside(here, anchor, bounds)
+                                  else "departure_waypoint")
                 if getattr(client, "_home_route_owed", None) or not _stand(client, here):
                     return finish("landing_changed")
                 return finish("surface_verified", True)
