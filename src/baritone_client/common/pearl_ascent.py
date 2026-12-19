@@ -16,7 +16,8 @@ COBBLE = "minecraft:cobblestone"
 STICK = "minecraft:stick"
 TABLE = workstation_ledger.TABLE
 ROCK = pearl_recovery.GROUND | {COBBLE, "minecraft:cobbled_deepslate",
-                               "minecraft:coal_ore", "minecraft:iron_ore", "minecraft:copper_ore"}
+                               "minecraft:coal_ore", "minecraft:iron_ore", "minecraft:copper_ore",
+                               "minecraft:lapis_ore"}
 DRY = ROCK | pearl_recovery.AIR
 LEG = 5
 SIDE = (2, 3, 4)
