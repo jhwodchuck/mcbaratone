@@ -110,10 +110,11 @@ def _dry_departure_cell(client, goal, direction):
     dx, dz = direction
     try:
         floor = pearl_recovery._block(client, (x, y - 1, z))
+        # A generic Baritone goal can descend into a single-deep hole
+        # instead of placing a floor. The departure guard requires level
+        # travel, so every candidate cell must already have solid support.
         if floor not in ROCK:
-            if (floor not in pearl_recovery.AIR or
-                    pearl_recovery._block(client, (x, y - 2, z)) not in ROCK):
-                return False
+            return False
         bore = [(x, h, z) for h in (y, y + 1, y + 2)]
         walls = [(x + dz * side, h, z + dx * side)
                  for side in (-1, 1) for h in (y, y + 1)]
@@ -129,9 +130,7 @@ def _departure(client, start, landing):
     x, y, z = start
     failed_start, failed_goals = getattr(client, "_pearl_departure_failures", (None, ()))
     visited = getattr(client, "_pearl_departure_visited", ())
-    horizontal = start[::2]
     destination = landing[::2]
-    remaining = math.dist(horizontal, destination)
     vx, vz = destination[0] - x, destination[1] - z
     outward = (0, 1 if vz > 0 else -1) if abs(vz) > abs(vx) else (1 if vx > 0 else -1, 0)
     candidates = []
