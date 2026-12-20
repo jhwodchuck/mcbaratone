@@ -18,7 +18,10 @@ A departure needs all of the following.
 - A known home, a recorded Overworld village, a verified world identity
   and a bridge reporting `guarded_trade_v1`.
 - A safe stationary start within 96 horizontal blocks of home. Loading
-  uses managed home storage with the same exclusions as shelter supplies.
+  prefers the largest managed stacks with a verified adjacent stand.
+  Only rotten flesh may also come from a mining overflow chest. The
+  chest must be a single, unreserved home chest before and after opening.
+  Machine inventories, player chests and possible joined halves are excluded.
   An inventory recount must match each withdrawal.
 - At least 18 health, 18 hunger, 32 bread-equivalent meals, a verified
   combat kit and six free pack slots after loading trade goods.
@@ -53,7 +56,9 @@ unverified menu disqualifies the payment.
 | Cleric | 32 rotten flesh | 0 rotten flesh |
 
 The food reserve also applies after a sale. An unknown village gets a
-first visit with available carrots, rotten flesh and emeralds. Later
+first visit with available carrots, rotten flesh and emeralds. A short
+scouting trip can leave extra carrots at home when the bot already has
+32 meals and enough rotten flesh for a sale. Later
 loads use recorded offers. Merchant observations expire after six hours.
 They guide packing and destinations only. Every payment needs fresh
 evidence from the villager and the current screen.
@@ -75,7 +80,7 @@ The controller writes these events to telemetry and compact job history.
 | `villager_offer` | Merchant identity, profession, level, XP, accepted goods and whether a qualifying pearl offer exists. An offer can be out of stock. |
 | `villager_trade` | A one-use receipt matched the observed price and the inventory gained the result after the menu closed. The purpose is `earn`, `level` or `pearl`. |
 | `villager_level` | A fresh observation of the same cleric after closing the menu confirmed a higher level. XP alone cannot prove promotion. |
-| `village_trip` | Departure, skipped work, stop reason, recovery or verified home arrival. The home event gives net changes in carried emeralds and pearls and the count of confirmed trades. |
+| `village_trip` | Departure, verified loads, skipped sources, stop reason, recovery or verified home arrival. The home event gives net changes in carried emeralds and pearls and the count of confirmed trades. |
 
 Use a confirmed pearl purchase and a home event with positive pearl
 change to verify collection and return. A positive pack delta on its
