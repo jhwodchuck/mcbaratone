@@ -30,6 +30,7 @@ WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "
 #: of 28 used slots, the iron trip needed 10 free and had 8-9, and no bank list
 #: named any of them, so every tidy ended "no_excess".
 BANKABLE_PICKUPS = frozenset({
+    "minecraft:polished_andesite_stairs", "minecraft:stone_bricks", "minecraft:white_banner",
     "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
     "minecraft:bone_meal",  # composter output; nothing spends it from the pack
     "minecraft:ominous_bottle", "minecraft:crimson_roots", "minecraft:warped_roots",  # no consumer
@@ -229,8 +230,14 @@ def run_pack_upkeep(client: Any, state: Any, *, now: Optional[float] = None) -> 
 
 __all__ = [
     "CARRY_LIMITS", "CARRY_MINIMUMS", "STACK", "at_limit", "home_stock", "over_limit",
-    "run_pack_upkeep", "select_pack_opportunity", "under_minimum",
+    "prepare_departure", "run_pack_upkeep", "select_pack_opportunity", "under_minimum",
 ]
+
+
+def _room_limits():
+    # Even a partial stack of unsmelted copper belongs in ore storage
+    # under pressure. The general over-harvest threshold stays unchanged.
+    return {**CARRY_LIMITS, "minecraft:raw_copper": 0}
 
 
 def _room_items(raw):
@@ -240,7 +247,7 @@ def _room_items(raw):
     from ..common.resources import LOG_BLOCKS, PLANK_ITEMS
     from .iron_stockpile import CLUTTER, WANT_TORCHES
 
-    items = set(CLUTTER | DIGGING_JUNK | BANKABLE_PICKUPS) | set(PLANK_ITEMS)
+    items = set(CLUTTER | DIGGING_JUNK | BANKABLE_PICKUPS) | set(PLANK_ITEMS) | {"minecraft:raw_copper"}
     totals = {}
     for slot in unwrap_inventory(raw)["inventory"]:
         item = slot["id"]
@@ -268,7 +275,7 @@ def _overflow_chest(state):
 
 
 def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
-    """One local overflow pass, with enough supplies to avoid gathering or dropping."""
+    """Use existing storage first, then fund one verified overflow chest."""
     from collections import Counter
     from ..common.resources import PLANK_ITEMS
     from ..inventory_evidence import unwrap_inventory
@@ -278,16 +285,20 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
 
     if _overflow_chest(state) != previous_chest:
         return "already_expanded"
-    retains = retain_counts(state, CARRY_LIMITS)
+    retains = retain_counts(state, _room_limits())
     stacks = unwrap_inventory(raw)["inventory"]
     totals = Counter()
     for row in stacks:
         totals[row["id"]] += row["count"]
     eligible = {item for item in _room_items(raw) if totals[item] > retains.get(item, 0)}
     if not eligible:
-        return "no_excess"
-    # The mining helper can gather logs or discard spoil to make a chest.
-    # An ordinary tidy only authorizes a carried chest or spare plain planks.
+        from .spent_gear import _carried_spent
+
+        if not _carried_spent(client, state)[1]:
+            return "no_excess"
+        # An empty allow-list would activate the generic deposit defaults.
+        eligible.add("minecraft:cobblestone")
+    # Fund the chest first so cleanup cannot spend the escape supplies.
     plain = Counter()
     for row in stacks:
         if row.get("plain_for_feed") is True:
@@ -295,11 +306,16 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
     if plain["minecraft:chest"] != totals["minecraft:chest"]:
         return "custom_chest"
     if not plain["minecraft:chest"]:
-        if not free or sum(plain[p] for p in PLANK_ITEMS) < 12:
-            return "no_spare_chest_materials"
         eligible.difference_update(PLANK_ITEMS)
         if not eligible:
             return "planks_reserved"
+        if sum(plain[p] for p in PLANK_ITEMS) < 12:
+            from .pack_supplies import supply_capacity
+
+            if not supply_capacity(client, state, anchor):
+                return "no_spare_chest_materials"
+        elif not free:
+            return "no_crafting_room"
     if not bank_mining_overflow(client, state, anchor, ROOM_WANTED, eligible, retains):
         return "overflow_insufficient"
     return "overflow_reported_ready"
@@ -329,7 +345,16 @@ def make_pack_space(client, state, *, now=None):
     if before is None or before >= ROOM_WANTED:
         return False, "pack cleanup no longer confirmed necessary", 0, 0
     previous_chest = _overflow_chest(state)
-    ready = bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw), CARRY_LIMITS)
+    from .gear_recycling import DURABILITY, consolidate_carried
+    from ..inventory_evidence import unwrap_inventory
+
+    carried = [s["id"] for s in unwrap_inventory(raw)["inventory"] if s["id"] in DURABILITY]
+    if len(set(carried)) < len(carried):
+        consolidate_carried(client, state, anchor, ROOM_WANTED)
+        raw = client.transport.dispatch("get_inventory", {})
+        if observed_free_slots(raw) is None:
+            return False, "pack after repair unverified", 0, 0
+    ready = bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw), _room_limits())
     after = read()
     if (after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
@@ -342,11 +367,11 @@ def make_pack_space(client, state, *, now=None):
             if compact_home_stacks(client, anchor, ROOM_WANTED):
                 after = read()
     reason = "primary_reported_ready" if ready else "away_or_unsafe"
-    if (not ready and after is not None and after <= before
+    if (not ready and after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
         raw = client.transport.dispatch("get_inventory", {})
         after = observed_free_slots(raw)
-        if after is not None and after <= before:
+        if after is not None and after < ROOM_WANTED:
             reason = _try_pack_overflow(client, state, anchor, raw, after, previous_chest)
             after = read()
     if after is None:
@@ -361,3 +386,28 @@ def make_pack_space(client, state, *, now=None):
     if after <= before:
         detail += f" ({reason})"
     return after > before, detail, ROOM_WANTED - before, max(0, ROOM_WANTED - after)
+
+
+def prepare_departure(client, state):
+    """Require ten actually empty slots, including after any home cleanup."""
+    from ..common.path_lighting import INTERRUPTS
+    from ..inventory_evidence import observed_free_slots
+    from ..observability import emit_diagnostic
+    from .iron_stockpile import ROOM_WANTED
+
+    before = after = None
+    try:
+        before = after = observed_free_slots(client.transport.dispatch("get_inventory", {}))
+        if (before is not None and before < ROOM_WANTED
+                and time.time() >= float(_record(state).get("room_retry") or 0)):
+            make_pack_space(client, state)
+            after = observed_free_slots(client.transport.dispatch("get_inventory", {}))
+    except INTERRUPTS:
+        raise
+    except Exception as exc:
+        emit_diagnostic("pack_space", outcome="departure_unverified", reason=type(exc).__name__)
+        return False
+    ready = after is not None and after >= ROOM_WANTED
+    emit_diagnostic("pack_space", outcome="departure_ready" if ready else "departure_deferred",
+                    free_before=before, free_after=after, required=ROOM_WANTED)
+    return ready

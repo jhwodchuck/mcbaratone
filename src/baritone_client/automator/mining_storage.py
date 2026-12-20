@@ -64,7 +64,7 @@ def _house_cells(state, anchor):
 def _spot(client, state, anchor, *, reserved=()):
     from ..common.base import _ALL_PLANKS
 
-    house_blocks = {"minecraft:cobblestone", "minecraft:stone"} | set(_ALL_PLANKS)
+    house_blocks = {"minecraft:cobblestone", "minecraft:stone", "minecraft:polished_andesite"} | set(_ALL_PLANKS)
     for cell, wall in _house_cells(state, anchor):
         if cell in reserved:
             continue
@@ -110,6 +110,7 @@ def _full(client, chest):
 @protect_home_route(surface_work=True, safe_movement=True)
 def _bank(client, state, x, y, z, required, items, retains):
     from ..core.exceptions import CommandError
+    from ..common.chest_pairs import chest_partner
     from ..common.harness_ops import place_block_exact
     from ..common.inventory import count_item, craft, deposit_excess_to_chest, get_inventory, drop_items
     from ..common.resources import LOG_TO_PLANKS, PLANK_ITEMS
@@ -122,8 +123,9 @@ def _bank(client, state, x, y, z, required, items, retains):
     record = state.custom_data.setdefault("mining_storage", {})
     reserved = reserved_home_cells(catalog_for(client, state))
     may_expand = True
+    observed_full = set()
     for chest in _local_chests(client, state, anchor, record.get("chest")):
-        if chest in reserved:
+        if chest in reserved or chest in observed_full:
             continue  # Protected storage is outside the usable capacity pool.
         if not _at_home(client, anchor):
             return False
@@ -153,6 +155,10 @@ def _bank(client, state, x, y, z, required, items, retains):
         # uncertain interaction must never justify building more capacity.
         if not _full(client, chest):
             may_expand = False
+        else:
+            # Only reciprocal live states identify a second access point
+            # to the exact inventory just observed as full.
+            observed_full.add(chest_partner(client, chest))
     if not may_expand:
         return False
     chest = None  # Retain the old checkpoint landmark until new placement is verified.
