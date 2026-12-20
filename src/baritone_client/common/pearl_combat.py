@@ -58,16 +58,24 @@ def _in_reach(player, entity):
     return math.hypot(max(0, abs(px - x) - .3), dy, max(0, abs(pz - z) - .3)) <= 3
 
 
-def targets(client, radius=_WATCH_RADIUS):
-    """Visible living vanilla Endermen only. An unreadable scan is not an empty one."""
+def scan_targets(client, radius=_WATCH_RADIUS):
+    """Return living and eligible Endermen from the same verified observation."""
     try:
         player, entities = _frame(client, radius)
-        return sorted((e for e in entities if e["type"] == _END and e["health"] > 0
-                       and (e["can_see_player"] or _in_reach(player, e))), key=lambda e: e["distance"])
+        living = [e for e in entities if e["type"] == _END and e["health"] > 0]
+        eligible = sorted((e for e in living if e["can_see_player"] or _in_reach(player, e)),
+                          key=lambda e: e["distance"])
+        return living, eligible
     except _INTERRUPTS:
         raise
     except Exception:
         return None
+
+
+def targets(client, radius=_WATCH_RADIUS):
+    """An unreadable scan is not an empty one."""
+    scan = scan_targets(client, radius)
+    return scan[1] if scan is not None else None
 
 
 def _safe(player, entities):

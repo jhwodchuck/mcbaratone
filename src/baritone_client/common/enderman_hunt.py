@@ -24,6 +24,8 @@ _ENDERMAN_MIN_HEALTH = 12.0
 _ENDERMAN_MIN_FOOD = 18
 # A damaged roof or regrowing plants must not buy unlimited free retries.
 _MAX_BUILD_HOLDS = 3
+# One full 11,000-tick hunting window at 20 TPS, even if the world clock stalls.
+_MAX_NIGHT_WATCH = 550
 
 
 def _enderman_safety_tick(client) -> bool:
@@ -328,8 +330,9 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
 
 def _watch(client, center, hunt, target, deadline):
     last_seen = {}
-    barren_since = None
-    last_report = 0
+    night_start = None
+    next_report = 0
+    living, visible, eligible = set(), set(), set()
     while time.time() < deadline:
         if not _enderman_safety_tick(client):
             return "safety_stop"
@@ -340,22 +343,40 @@ def _watch(client, center, hunt, target, deadline):
         if pearls >= target:
             return "target_met"
         now = time.time()
-        if now >= last_report:
-            hunt.record("watch", position=center, pearls=pearls, health=live["health"],
-                        reason=f"day tick {live['world_time'] % 24000}")
-            last_report = now + 60
+        tick = live["world_time"] % 24000
         if live.get("is_raining") is not False:
             return "weather"
-        if not 12500 <= live["world_time"] % 24000 < 23500:
-            if barren_since is not None:
+        if not 12500 <= tick < 23500:
+            if night_start is not None:
                 return "dawn"
+            if now >= next_report:
+                hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                            reason=f"day tick {tick}, waiting for night")
+                next_report = now + 60
             time.sleep(2)
             continue
-        if barren_since is None:
-            barren_since = now
-        seen = pearl_combat.targets(client)
-        if seen is None:
+        if night_start is None:
+            night_start = now
+            next_report = now
+        if now - night_start >= _MAX_NIGHT_WATCH:
+            return "barren"
+        scan = pearl_combat.scan_targets(client)
+        if scan is None:
+            hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                        reason=f"night tick {tick}, scan unavailable")
             return "scan_unavailable"
+        nearby, seen = scan
+        living.update(e["uuid"] for e in nearby)
+        visible.update(e["uuid"] for e in nearby if e["can_see_player"])
+        eligible.update(e["uuid"] for e in seen)
+        if now >= next_report:
+            hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                        reason=(f"night tick {tick}, distinct Endermen within 60m since last report: "
+                                f"living={len(living)} visible={len(visible)} eligible={len(eligible)}"))
+            living.clear()
+            visible.clear()
+            eligible.clear()
+            next_report = now + 60
         entity = next((e for e in seen if last_seen.get(e["uuid"], 0) <= now), None)
         if entity is not None:
             last_seen[entity["uuid"]] = now + 30
@@ -369,13 +390,10 @@ def _watch(client, center, hunt, target, deadline):
                 hunt.record("confirmed_kill", mob_id=entity["id"])
             if after > pearls:
                 hunt.record("pickup", pearls=after)
-                barren_since = now
             if after >= target:
                 return "target_met"
             if result in ("unsafe", "no_weapon", "pack_full", "unverified"):
                 return result
-        if now - barren_since >= 180:
-            return "barren"
         time.sleep(1)
     return "timeout"
 
