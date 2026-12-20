@@ -2,9 +2,10 @@
 
 import math
 import time
+from contextlib import contextmanager
 
 from ..inventory_evidence import carried_output_capacity, inventory_counts, observed_free_slots
-from . import combat_loadout, combat_telemetry, navigation, pearl_shelter
+from . import combat_loadout, combat_telemetry, home_surface, navigation, pearl_shelter
 from .combat_action import exclusive_combat_action
 from .defense import assess_threats
 from .path_lighting import _read
@@ -78,8 +79,28 @@ def targets(client, radius=_WATCH_RADIUS):
     return scan[1] if scan is not None else None
 
 
-def _safe(player, entities):
-    return (player["dimension"] == "minecraft:overworld" and player["is_dead"] is False
+def _warped_stance(player, *, walking=False):
+    position = _finite_vector(player.get("position"))
+    velocity = _finite_vector(player.get("velocity"))
+    return (player.get("dimension") == "minecraft:the_nether"
+            and player.get("biome") == "minecraft:warped_forest"
+            and player.get("game_mode") == "survival"
+            and player.get("is_on_ground") is True and _numeric(player.get("fall_distance")) == 0
+            and position is not None and _finite_vector(player.get("block_position")) == _cell(player)
+            and velocity is not None and abs(velocity[1]) <= .1
+            and math.hypot(velocity[0], velocity[2]) <= (.65 if walking else .1)
+            and (walking or (player.get("is_pathing") is False and player.get("path_calculating") is False)))
+
+
+def _covered(client, center, warped):
+    if warped:
+        return pearl_shelter.covered(client, center, warped=True)
+    return pearl_shelter.covered(client, center)
+
+
+def _safe(player, entities, *, warped=False, walking=False):
+    location = _warped_stance(player, walking=walking) if warped else player["dimension"] == "minecraft:overworld"
+    return (location and player["is_dead"] is False
             and player.get("is_using_item") is False and player.get("has_gui") is False
             and 16 <= player["health"] <= 20 and 12 <= player["food_level"] <= 20 and player["screen"] == "none"
             and player["eyes_in_water"] is False and player["on_fire"] is False
@@ -116,7 +137,57 @@ def _clear_path(client, center, goal):
     return True
 
 
-def _collect(client, center, target, old_items, before, hunt):
+def _warped_path(client, center, goal):
+    """Prove support over both step orders and one block beyond each edge.
+
+    The view omits air. Require positive floor evidence for every column and
+    reject obstructions on the route, lava and fire even in the margin.
+    """
+    if center[1] != goal[1] or math.dist(center, goal) > 3.6:
+        return False
+    blocks = pearl_shelter._view(client, 5)
+    low_x, high_x = sorted((center[0], goal[0]))
+    low_z, high_z = sorted((center[2], goal[2]))
+    y = center[1]
+    for x in range(low_x - 1, high_x + 2):
+        for z in range(low_z - 1, high_z + 2):
+            if blocks.get((x, y - 1, z)) not in ("minecraft:warped_nylium", "minecraft:netherrack"):
+                return False
+            route = low_x <= x <= high_x and low_z <= z <= high_z
+            for h in (y, y + 1, y + 2):
+                block = blocks.get((x, h, z))
+                if block in ("minecraft:lava", "minecraft:fire", "minecraft:soul_fire",
+                             "minecraft:magma_block", "minecraft:water", "minecraft:nether_portal"):
+                    return False
+                if route and h < y + 2 and block is not None:
+                    return False
+    return True
+
+
+@contextmanager
+def _loot_guard(client, warped):
+    with pearl_shelter.movement_guard(client):
+        if not warped:
+            yield
+            return
+        restore = {}
+        try:
+            for key, desired in (("allowWaterBucketFall", "false"), ("allowParkour", "false"),
+                                 ("maxFallHeightNoWater", "0")):
+                value = home_surface._read_route_setting(client, key)
+                if desired == "false" and value not in ("true", "false"):
+                    raise ValueError("unverified loot travel settings")
+                if value != desired:
+                    restore[key] = value
+                    home_surface._write_route_setting(client, key, desired)
+            yield
+        finally:
+            if restore:
+                home_surface._owe(client, restore)
+                home_surface.restore_owed_home_route_settings(client)
+
+
+def _collect(client, center, target, old_items, before, hunt, *, warped=False):
     # ItemEntity has a UUID and position but no stack ID on this bridge.
     # Never equate a disappearing target, dropped item or swing with a kill.
     confirmed = target["health"] == 0
@@ -131,15 +202,17 @@ def _collect(client, center, target, old_items, before, hunt):
 
     time.sleep(0.65)
     count, space = _inventory(client)
+    if warped and not _covered(client, center, warped):
+        return finish("cover_lost", "unsafe")
     if count > before:
         return finish("already_collected", success)
     if not space:
         return finish("pack_full", "pack_full")
 
-    def safe(live, nearby):
+    def safe(live, nearby, *, walking=False):
         others = [e for e in nearby if not (e["uuid"] == target["uuid"] and e["type"] == _END
                                             and e["health"] == 0)]
-        return (_safe(live, others) and not any(e["type"] == _END and
+        return (_safe(live, others, warped=warped, walking=walking) and not any(e["type"] == _END and
                 (e["uuid"] == target["uuid"] or e["distance"] < 8) for e in others))
 
     player, entities = _frame(client)
@@ -152,27 +225,45 @@ def _collect(client, center, target, old_items, before, hunt):
         return finish("no_new_drop", no_gain)
     drop = min(drops, key=lambda e: e["distance"])
     goal = _cell(drop)
-    if not _clear_path(client, center, goal):
+    path = _warped_path if warped else _clear_path
+    if not path(client, center, goal):
         return finish("no_safe_path", no_gain, goal)
 
     def inside(state):
         return all(min(a, b) <= c <= max(a, b) for a, b, c in zip(center, goal, _cell(state)))
 
     def guard(state):
-        if not inside(state):
+        if not inside(state) or (warped and (not _safe(state, [], warped=True, walking=True)
+                                             or not path(client, center, goal))):
             return False
         live, nearby = _frame(client)
-        return inside(live) and safe(live, nearby)
+        return inside(live) and safe(live, nearby, walking=True)
 
     def walk(cell):
-        return navigation.goto(client, *cell, timeout=4, tolerance=0.5, check_interval=0.2,
-                               on_defense=lambda: False, route_guard=guard)
+        if not navigation.goto(client, *cell, timeout=4, tolerance=0.5, check_interval=0.2,
+                               on_defense=lambda: False, route_guard=guard):
+            return False
+        if warped:
+            # Baritone can report the goal one tick before horizontal motion
+            # settles. Never start the next leg on an unverified arrival.
+            for attempt in range(5):
+                if attempt:
+                    time.sleep(.1)
+                live, nearby = _frame(client)
+                if _cell(live) != cell or not safe(live, nearby, walking=True):
+                    return False
+                if _warped_stance(live):
+                    return True
+            return False
+        return True
 
-    if not pearl_shelter.covered(client, center):
+    if not warped and not _covered(client, center, warped):
         return finish("cover_lost", "unsafe")
-    with pearl_shelter.movement_guard(client):
+    with _loot_guard(client, warped):
         # Path inspection and movement settings can take several seconds.
         # Confirm the same item is still here before leaving cover.
+        if warped and not _covered(client, center, warped):
+            return finish("cover_lost", "unsafe")
         live, nearby = _frame(client)
         if (_cell(live) != center or not safe(live, nearby) or live["is_on_ground"] is not True
                 or live["is_pathing"] is not False or live["path_calculating"] is not False):
@@ -185,7 +276,7 @@ def _collect(client, center, target, old_items, before, hunt):
                 walk(center)
             return finish("outbound_failed", "unsafe", goal)
         time.sleep(0.4)
-        if not walk(center) or not pearl_shelter.covered(client, center):
+        if not walk(center) or not _covered(client, center, warped):
             return finish("return_failed", "unsafe", goal)
     gained = _inventory(client)[0] > before
     return finish("inventory_gain" if gained else "no_inventory_gain", success if gained else no_gain, goal)
@@ -197,7 +288,14 @@ def _look(client, x, y, z):
         raise ValueError("unconfirmed gaze")
 
 
-def _fight(client, entity, center, hunt):
+def _fight(client, entity, center, hunt, *, warped=False):
+    if warped:
+        player, rows = _frame(client, _WATCH_RADIUS)
+        others = [e for e in rows if e["uuid"] != entity["uuid"]]
+        if (_cell(player) != center or not _safe(player, others, warped=True)
+                or not any(e["id"] == entity["id"] and e["uuid"] == entity["uuid"]
+                           and e["type"] == _END and e["health"] > 0 for e in rows)):
+            return "unsafe"
     before, space = _inventory(client)
     if not space:
         return "pack_full"
@@ -211,7 +309,7 @@ def _fight(client, entity, center, hunt):
     for _ in range(120):
         if time.monotonic() >= deadline:
             break
-        if not pearl_shelter.covered(client, center):
+        if not _covered(client, center, warped):
             return "unsafe"
         player, rows = _frame(client, _WATCH_RADIUS)
         match = next((e for e in rows if e["id"] == entity["id"] and e["uuid"] == entity["uuid"]
@@ -219,18 +317,18 @@ def _fight(client, entity, center, hunt):
         if match is None:
             if last_strike is None or time.monotonic() - last_strike[0] > 3:
                 return "lost"
-            if not _safe(player, rows) or any(e["uuid"] == entity["uuid"] or e["id"] == entity["id"] for e in rows):
+            if not _safe(player, rows, warped=warped) or any(e["uuid"] == entity["uuid"] or e["id"] == entity["id"] for e in rows):
                 return "unsafe"
-            return _collect(client, center, last_strike[1], old_items, before, hunt)
+            return _collect(client, center, last_strike[1], old_items, before, hunt, warped=warped)
         others = [e for e in rows if e is not match]
-        if (not _safe(player, others) or _cell(player) != center or player["is_on_ground"] is not True
+        if (not _safe(player, others, warped=warped) or _cell(player) != center or player["is_on_ground"] is not True
                 or player["is_pathing"] is not False or player["path_calculating"] is not False
                 or not player["main_hand"].endswith(("_sword", "_axe"))):
             return "unsafe"
         if match["health"] == 0:
             if not attacks:
                 return "lost"
-            return _collect(client, center, match, old_items, before, hunt)
+            return _collect(client, center, match, old_items, before, hunt, warped=warped)
         if not _in_reach(player, match):
             last_strike = None  # observed retreat/teleport invalidates a previous loot location
             # Sustained staring freezes an angry Enderman. Break eye contact
@@ -273,16 +371,16 @@ def _fight(client, entity, center, hunt):
     return "timeout"
 
 
-def engage(client, entity, center, *, hunt=None):
+def engage(client, entity, center, *, hunt=None, warped=False):
     """Never follow a live target. A pickup needs independent drop evidence."""
     try:
-        if (entity.get("type") != _END or type(entity.get("id")) is not int or not entity.get("uuid")
-                or not pearl_shelter.covered(client, center)):
+        if (type(warped) is not bool or entity.get("type") != _END or type(entity.get("id")) is not int
+                or not entity.get("uuid") or not _covered(client, center, warped)):
             return "unsafe"
         with exclusive_combat_action(client, blocking=False) as acquired:
             if not acquired:
                 return "busy"
-            return _fight(client, entity, tuple(center), hunt)
+            return _fight(client, entity, tuple(center), hunt, warped=warped)
     except _INTERRUPTS:
         raise
     except Exception:
