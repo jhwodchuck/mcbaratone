@@ -193,19 +193,41 @@ def _available(blocks, center, resume):
 
 
 def _safe(client, stand):
+    return _safety_failure(client, stand) is None
+
+
+def _safety_failure(client, stand):
     frame = _read(client, "get_combat_snapshot", radius=12)
-    if (frame.get("radius") != 12 or frame.get("serialization_errors")
-            or _snapshot_failure(frame, stand, stand, None)):
-        return False
+    if frame.get("radius") != 12 or frame.get("serialization_errors"):
+        return "incomplete_snapshot"
+    failure = _snapshot_failure(frame, stand, stand, None)
+    if failure:
+        return failure
     player, entities = frame["player"], frame["entities"]
-    return (player.get("game_mode") == "survival" and 16 <= player["health"] <= 20
-            and player["is_on_ground"] and 12 <= player["food_level"] <= 20
-            and player.get("is_pathing") is False and player.get("path_calculating") is False
-            and player.get("is_using_item") is False and player.get("has_gui") is False
-            and player["screen"] == "none" and player["on_fire"] is False and player["eyes_in_water"] is False
-            and tuple(player["block_position"][k] for k in "xyz") == stand
-            and not any(normalize_entity_type(e["type"]) == "player" for e in entities)
-            and not assess_threats(entities, player))
+    if player.get("game_mode") != "survival":
+        return "not_in_survival"
+    if not 16 <= player["health"] <= 20 or not 12 <= player["food_level"] <= 20:
+        return "health_or_food"
+    if not player["is_on_ground"] or tuple(player["block_position"][k] for k in "xyz") != stand:
+        return "stand_changed"
+    if player.get("is_pathing") is not False:
+        return "pathing"
+    if player.get("has_gui") is not False or player.get("screen") != "none":
+        return "screen_open"
+    if player.get("on_fire") is not False or player.get("eyes_in_water") is not False:
+        return "fire_or_water"
+    if any(normalize_entity_type(e["type"]) == "player" for e in entities):
+        return "player_nearby"
+    threats = assess_threats(entities, player)
+    if threats:
+        return f"threat {threats[0].entity['type']} at {threats[0].distance:.1f}m"
+    if type(player.get("path_calculating")) is not bool or type(player.get("is_using_item")) is not bool:
+        return "unverified_controls"
+    if player["path_calculating"]:
+        return "path_calculating"
+    if player["is_using_item"]:
+        return "using_item"
+    return None
 
 
 def _block(client, cell):
@@ -225,22 +247,38 @@ def _place(client, target, face, stand, item):
                         stand=stand, support=support, **evidence)
         return False
 
-    with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as owned:
-        # Recheck on arrival before changing equipment, then again after selection.
-        if not owned or _here(client) != stand or not _safe(client, stand):
-            return refuse("placement_controls_or_safety")
-        if not inventory.select_item(client, item, allow_swap=True):
-            return refuse("material_selection_unverified", item=item)
-        if _here(client) != stand or not _safe(client, stand):
-            return refuse("placement_safety_changed")
-        support_block, target_block = _block(client, support), _block(client, target)
-        if support_block not in GROUND or target_block not in AIR:
-            return refuse("placement_geometry_changed", support_block=support_block, target_block=target_block)
-        if not build_window(_read(client, "get_state")):
+    def check():
+        live = _read(client, "get_state")
+        if not build_window(live):
             raise _BuildWindowClosed
-        _read(client, "place_block", x=x, y=y, z=z, block=item, expected_item=item, support_face=face)
-        actual = _block(client, target)
-        return actual == item or refuse("placement_postcondition_missing", expected=item, actual=actual)
+        if walking_cell(live) != stand or live.get("is_pathing") is not False:
+            return "stand_changed"
+        return _safety_failure(client, stand)
+
+    # Only wait before touching the hotbar. Release input between polls so
+    # defense can finish. Neither selection nor placement is ever retried.
+    for attempt in range(1, 4):
+        if attempt > 1:
+            time.sleep(.1)
+        with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as owned:
+            failure = check() if owned else "controls_busy"
+            if failure:
+                if attempt < 3 and failure in ("controls_busy", "path_calculating", "using_item"):
+                    emit_diagnostic("pearl_shelter", reason="placement_wait", detail=failure,
+                                    attempt=attempt, stand=stand, target=target)
+                    continue
+                return refuse("placement_refused", detail=failure, attempt=attempt)
+            if not inventory.select_item(client, item, allow_swap=True):
+                return refuse("material_selection_unverified", item=item)
+            support_block, target_block = _block(client, support), _block(client, target)
+            if support_block not in GROUND or target_block not in AIR:
+                return refuse("placement_geometry_changed", support_block=support_block, target_block=target_block)
+            failure = check()
+            if failure:
+                return refuse("placement_safety_changed", detail=failure)
+            _read(client, "place_block", x=x, y=y, z=z, block=item, expected_item=item, support_face=face)
+            actual = _block(client, target)
+            return actual == item or refuse("placement_postcondition_missing", expected=item, actual=actual)
 
 
 @contextmanager
@@ -345,7 +383,9 @@ def prepare(client, state, center):
             counts = inventory.get_inventory(client)
             if sum(counts.get(item, 0) for item in MATERIALS) < len(plan):
                 return stop("insufficient_blocks")
-            if not _safe(client, here):
+            failure = _safety_failure(client, here)
+            if failure:
+                diagnostics["detail"] = failure
                 return stop("unsafe_site")
         state.custom_data["pearl_shelter"] = {"center": list(center), "complete": False}
         if plan or grass or here != center:
