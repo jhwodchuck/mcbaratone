@@ -140,6 +140,11 @@ def mining_offer(client, state, current, cooldown_ready, stock, reasons):
                                     target_item="minecraft:raw_gold")
         reasons[gold.value] = blocker
     if iron_ready and stock < target:
+        from .pearl_armor_kit import batch_due
+
+        if _repairing(state) and batch_due(state, current) is not None:
+            reasons[iron.value] = "armor_iron_processing"
+            return None
         pending = pending_iron(state, current)
         if stock + pending >= target:
             reasons[iron.value] = "iron_processing"

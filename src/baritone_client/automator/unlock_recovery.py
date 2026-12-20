@@ -67,6 +67,16 @@ def pace(state, signals, plan):
     strategy = ("resume_ascent" if climbing else "return_for_repair" if not home else
                 "replenish_kit" if repairing else "check_home_supplies")
     now = time.time()
+    if repairing and home:
+        from .pearl_armor_kit import batch_due
+
+        due = batch_due(state, now)
+        if due is not None:
+            # Keep emergency work eligible, but do not bury collection under
+            # repeated failures, the normal iron reserve target or long jobs.
+            remaining = max(0, ceil(due - now))
+            hold = f"home armor furnace recheck in {remaining}s" if remaining else ""
+            return replace(plan, step="armor_furnace", hold=hold, allowed=frozenset())
     until = row.get("retry_at")
     remaining = ceil(until - now) if type(until) in (float, int) and now < until <= now + MAX_DELAY else 0
     if count >= 3 and not row.get("reported"):

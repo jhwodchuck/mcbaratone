@@ -1,5 +1,7 @@
 """Home-only equipment recovery for pearl hunts. Mining belongs to the scheduler."""
 
+import time
+
 from ..common import crafting_grid, crafting_workstation, inventory, pearl_recovery
 from ..common.combat import eat_until_hunger
 from ..common.combat_loadout import SHIELD, expedition_shield_status
@@ -14,6 +16,58 @@ from .armor_upkeep import ARMOR_PLAN
 IRON = "minecraft:iron_ingot"
 RAW = "minecraft:raw_iron"
 KEY = "pearl_gear_resupply"
+BATCH = "pearl_armor_furnace"
+
+
+def _station(state):
+    structures = state.custom_data.get("structures")
+    house = structures.get("starter_house") if isinstance(structures, dict) else None
+    coords = house.get("furnace") if isinstance(house, dict) else None
+    if not isinstance(coords, (list, tuple)) or len(coords) != 3 or any(type(v) is not int for v in coords):
+        return None
+    pos = tuple(coords)
+    anchor = _base_anchor(state)
+    return pos if pos and anchor and pack_upkeep._at_home(pos, anchor) else None
+
+
+def batch_due(state, now):
+    """A short collection window, never credit against iron stock or armor."""
+    data = getattr(state, "custom_data", {})
+    row = data.get(BATCH)
+    if data.get(KEY) is not True or not isinstance(row, dict):
+        return None
+    started, count, needed = (row.get(k) for k in ("started", "count", "needed"))
+    if (type(started) not in (float, int) or not now - 900 <= started <= now
+            or type(count) is not int or not 1 <= count <= 64
+            or type(needed) is not int or not 1 <= needed <= 25
+            or not isinstance(row.get("position"), list) or any(type(v) is not int for v in row["position"])
+            or tuple(row["position"]) != _station(state)):
+        return None
+    from ..common.furnace_tending import SECONDS_PER_ITEM
+
+    due = started + min(count, needed) * SECONDS_PER_ITEM + 2
+    return due if started <= now <= due + 60 else None
+
+
+def _remember_batch(state, pos, visit, short):
+    """Only a verified new load or fuel transfer can start a new timer."""
+    from ..common.furnace_tending import FurnaceVisit
+
+    if (not isinstance(visit, FurnaceVisit) or visit.opened is not True
+            or visit.slots_verified is not True or visit.problem):
+        return
+    collected = visit.collected.get(IRON, 0)
+    if type(collected) is not int or collected < 0:
+        return
+    n = visit.input_count
+    if (visit.input_item != RAW or type(n) is not int or not 1 <= n <= 64
+            or collected >= short):
+        state.custom_data.pop(BATCH, None)
+        return
+    if (all(type(v) is int and 0 <= v <= 64 for v in (visit.loaded, visit.fuelled, visit.fuel_count))
+            and (visit.loaded or visit.fuelled) and (visit.fuel_count or visit.fuelled)):
+        state.custom_data[BATCH] = dict(position=list(pos), started=time.time(), count=n,
+                                        needed=short - collected)
 
 
 def gaps(client):
@@ -73,12 +127,10 @@ def _smelt(client, state, anchor, short):
     """Tend a recorded house furnace, leaving enough boards for recovery."""
     from ..common import escape_kit
     from ..common.crafting_stations import run_station
-    from ..common.livestock_food import _xyz
     from ..common.resources import PLANK_ITEMS
 
-    house = state.custom_data.get("structures", {}).get("starter_house", {})
-    pos = _xyz(house.get("furnace")) if isinstance(house, dict) else None
-    if not pos or not pack_upkeep._at_home(pos, anchor):
+    pos = _station(state)
+    if not pos:
         return
     pack = escape_kit._snapshot(client)
     amount = min(pack[RAW], 64)
@@ -94,7 +146,9 @@ def _smelt(client, state, anchor, short):
         visit = run_station(client, "furnace", action="tend", position=pos,
                             load=RAW, output=IRON, fuel=fuel, fuel_budget=needed,
                             fuel_floor=escape_kit.BOARDS)
+        _remember_batch(state, pos, visit, short)
         emit_diagnostic("pearl_armor", reason="home_smelting", needed=short, loaded=visit.loaded,
+                        recheck_at=batch_due(state, time.time()),
                         collected=visit.collected.get(IRON, 0), problem=visit.problem)
         return visit.slots_verified
 
@@ -166,9 +220,13 @@ def ready_to_hunt(client, state):
                 return _hold("resupply_pack_full", missing)
             _replenish(client, state, anchor, missing)
             missing = gaps(client)
+            if (BATCH in state.custom_data and missing is not None
+                    and inventory.count_item(client, IRON) >= sum(missing.values())):
+                state.custom_data.pop(BATCH, None)
             if missing is None or missing:
                 return _hold("managed_resupply_needed", missing)
         state.custom_data.pop(KEY, None)
+        state.custom_data.pop(BATCH, None)
         top_up(client, state)
         if not pack_upkeep.prepare_departure(client, state):
             state.custom_data["pearl_return_for_space"] = True

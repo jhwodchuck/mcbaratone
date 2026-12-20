@@ -128,3 +128,74 @@ def test_armor_resupply_prioritizes_iron_over_gold_and_honors_cooldowns(world, m
     assert mining_gates.mining_offer(world.client, world.state, world.now, lambda *_: False, 32, {}) is None
     world.state.custom_data.pop("pearl_gear_resupply")
     assert mining_gates.mining_offer(world.client, world.state, world.now, None, 32, {}).kind is Kind.GOLD_TRIP
+
+
+def _start_batch(world, monkeypatch, **changes):
+    from baritone_client.automator import pearl_armor_kit as kit
+    from baritone_client.common import crafting_stations, escape_kit
+    from baritone_client.common.furnace_tending import FurnaceVisit
+    from collections import Counter
+
+    world.state.custom_data.update(pearl_gear_resupply=True,
+                                   structures={"starter_house": {"furnace": [1, 64, 0]}})
+    visit = FurnaceVisit(opened=True, slots_verified=True, input_item=kit.RAW, loaded=14,
+                         fuelled=2, fuel_count=1, input_count=14)
+    monkeypatch.setattr(kit, "time", SimpleNamespace(time=lambda: world.now))
+    monkeypatch.setattr(escape_kit, "_home", lambda *a: True)
+    monkeypatch.setattr(escape_kit, "_snapshot", lambda *a: Counter({kit.RAW: 14, "minecraft:coal": 2}))
+    monkeypatch.setattr(crafting_stations, "run_station", lambda *a, **kw: replace(visit, **changes))
+    kit._smelt(world.client, world.state, (0, 64, 0), 7)
+    return kit
+
+
+def test_funded_armor_iron_preempts_reserve_and_backoff_until_collection(world, monkeypatch):
+    fail(world, 12)
+    kit = _start_batch(world, monkeypatch)
+    world.jobs[Kind.IRON_REFILL] = LocalOpportunity(Kind.IRON_REFILL, 200, "refill")
+    world.now += 6
+    assert world.decide().role_hold
+    reasons = {}
+    assert mining_gates.mining_offer(world.client, world.state, world.now, None, 0, reasons) is None
+    assert reasons["iron_refill"] == "armor_iron_processing"
+    assert kit.batch_due(world.state, world.now) == 1072
+    world.now = 1072
+    assert world.decide().objective is world.obj
+    assert not world.signals.count(kit.IRON)
+    world.now = 1133
+    _start_batch(world, monkeypatch, loaded=0, fuelled=0)
+    assert kit.batch_due(world.state, world.now) is None
+    assert mining_gates.mining_offer(world.client, world.state, world.now, None, 0, {}).kind is Kind.IRON_REFILL
+
+
+@pytest.mark.parametrize("changes", [
+    {"slots_verified": False}, {"opened": False}, {"input_item": "minecraft:raw_gold"},
+    {"fuelled": 0, "fuel_count": 0}, {"input_count": True}, {"input_count": 65},
+    {"problem": "unverified"}, {"collected": {"minecraft:iron_ingot": 7}},
+])
+def test_no_wait_for_unconfirmed_or_already_satisfied_furnace(world, monkeypatch, changes):
+    kit = _start_batch(world, monkeypatch, **changes)
+    assert kit.batch_due(world.state, world.now) is None
+
+
+def test_armor_batch_must_still_belong_to_the_same_home(world, monkeypatch):
+    kit = _start_batch(world, monkeypatch)
+    world.state.custom_data["structures"]["starter_house"]["furnace"][0] += 1
+    assert kit.batch_due(world.state, world.now) is None
+
+
+def test_unconfirmed_stub_does_not_start_wait(world):
+    from baritone_client.automator import pearl_armor_kit as kit
+
+    kit._remember_batch(world.state, (1, 64, 0), SimpleNamespace(loaded=14, slots_verified=True), 7)
+    assert kit.BATCH not in world.state.custom_data
+
+
+def test_furnace_blocks_dispatch_but_never_withholds_satisfied_kit(world, monkeypatch):
+    kit = _start_batch(world, monkeypatch)
+    monkeypatch.setattr(mining_gates, "departure_stock", lambda *a: (0, ""))
+    monkeypatch.setattr(scheduler.iron_stockpile, "time", SimpleNamespace(time=lambda: world.now))
+    run = scheduler.iron_stockpile.run_mining_job
+    ok, detail, _, _ = run(world.client, world.state, Kind.IRON_REFILL, lambda *_: True)
+    assert not ok and "armor_iron_processing" in detail
+    world.state.custom_data.pop(kit.KEY)
+    assert kit.batch_due(world.state, world.now) is None
