@@ -115,6 +115,29 @@ class WorldUnlockHandler(PhaseHandler):
         resources.refresh_inventory()
         state.save_checkpoint(resources.get_summary()["inventory"])
 
+    @staticmethod
+    def _continue_under_cover(client, state):
+        """Stay at an occupied roof between hunts. Rotate only in clear daylight."""
+        from ...common import pearl_shelter
+        from ...common.path_lighting import _read
+
+        data = getattr(state, "custom_data", {})
+        roof = data.get("pearl_shelter")
+        if not isinstance(roof, dict) or roof.get("complete") is not True:
+            return False
+        center = pearl_shelter.saved_center(state)
+        if not center or not pearl_shelter.covered(client, center):
+            return False
+        scout = data.get("pearl_scout", {})
+        dry = scout.get("dry", 0) if isinstance(scout, dict) else None
+        if type(dry) is not int or dry < 0:
+            raise PacingHoldRequired("pearl shelter rotation state unverified")
+        if dry < 2:
+            return True
+        if not pearl_shelter.build_window(_read(client, "get_state"), starting=True):
+            raise PacingHoldRequired("pearl shelter rotation needs clear daylight")
+        return False
+
     def _craft_eyes(
         self, client, state: StateManager, resources: ResourceManager, *,
         queue_resupply: bool = False, active_portal: bool = False,
@@ -128,8 +151,12 @@ class WorldUnlockHandler(PhaseHandler):
         if plan.rods_missing:
             bank_requirements["minecraft:blaze_rod"] = plan.rods_needed
         from ...common.pearl_shelter import at_partial_site
-        resume = (not plan.rods_missing and pearls < pearl_target and at_partial_site(client, state))
-        if not resume:
+        needs_hunt = not plan.rods_missing and pearls < pearl_target
+        resume = needs_hunt and at_partial_site(client, state)
+        # Only a partial build may use the reduced local pack requirement.
+        # A completed roof skips the catalog walk but still needs the full kit.
+        under_cover = needs_hunt and not resume and self._continue_under_cover(client, state)
+        if not resume and not under_cover:
             withdraw_required_from_catalog(
                 client,
                 bank_requirements,
@@ -165,6 +192,8 @@ class WorldUnlockHandler(PhaseHandler):
             return self._blaze_shortfall(state, plan, queue_resupply)
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
+            if under_cover and not self._continue_under_cover(client, state):
+                return False
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
             if resume:
                 hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state, local_only=True)

@@ -112,9 +112,12 @@ def quiet_recovery(monkeypatch):
         return goal
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", ready)
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "covered", lambda *_: True)
-    monkeypatch.setattr(enderman_hunt.pearl_combat, "targets", lambda c: [
-        dict(e, uuid="example", distance=4.0, type="minecraft:enderman") for e in c.transport.endermen
-    ])
+    def scan(c, radius=60):
+        targets = [dict(e, uuid="example", distance=4.0, type="minecraft:enderman", can_see_player=True)
+                   for e in c.transport.endermen]
+        return targets, targets
+
+    monkeypatch.setattr(enderman_hunt.pearl_combat, "scan_targets", scan)
 
     def move(client, x, y, z, **kwargs):
         client.transport.position = dict(x=x, y=y, z=z)
