@@ -52,7 +52,13 @@ def top_up(client, state):
         saved = pearl_shelter.saved_center(state)
         scout = state.custom_data.get("pearl_scout", {})
         alternate = pearl_shelter._point(scout.get("alternate"))
-        if (saved and dist(here, saved) <= 96 and state.custom_data["pearl_shelter"].get("complete") is True
+        from ..common.pearl_rotation import rested_sites
+
+        rested = rested_sites(scout)
+        if alternate in rested:
+            alternate = None
+        if (saved and saved not in rested and dist(here, saved) <= 96
+                and state.custom_data["pearl_shelter"].get("complete") is True
                 and (scout.get("dry", 0) < 2 or (alternate and alternate != saved
                      and scout.get("alternate_complete") is True and dist(here, alternate) <= 96))):
             return  # the hunt re-verifies the roof in person before provoking anything

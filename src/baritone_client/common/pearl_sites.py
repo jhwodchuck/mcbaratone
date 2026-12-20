@@ -225,6 +225,12 @@ def sites(client, anchor, visited, *, target=None, warped=False, state=None):
             anchor = (anchor[0], floor(home[1]), anchor[2])
         selected = []
         centers = sorted(_targets(anchor, home, nether), key=lambda p: _rank(p, player, target))
+        from .pearl_rotation import clearings, rested_sites
+
+        custom = getattr(getattr(client, "_automation_state", None), "custom_data", {})
+        rested = [] if nether else rested_sites(custom.get("pearl_scout", {}))
+        preferred = clearings(client, home, player, rested)
+        centers = preferred + centers
         # Empty regions (ocean, dense forest, lit roads) must not monopolize
         # every subsequent pass, even when a plausible waypoint fails on arrival.
         key = (dim, anchor, target)
@@ -247,6 +253,10 @@ def sites(client, anchor, visited, *, target=None, warped=False, state=None):
             if flats or canopy:
                 surveyed.append(center)
             for feet, cost in flats:
+                if rested and (any(_near(feet, old, 14) for old in rested)
+                               or _distance(feet, player) > 96
+                               or (home and _distance(feet, home) > 92)):
+                    continue
                 # Two 5x5 roofs overlap within four blocks. The builder can
                 # shift up to three more in either axis to find a clear pad.
                 if roof and max(abs(feet[0] - roof[0]), abs(feet[2] - roof[2])) <= 7:
@@ -260,7 +270,8 @@ def sites(client, anchor, visited, *, target=None, warped=False, state=None):
                 if any(_near(feet, old, 0 if cost is not None else 9) for old in visited):
                     continue
                 gap, distance = _rank(feet, player, target)
-                rank = (cost is None, gap, cost or 0, distance, _distance(feet, center))
+                rank = (cost is None, gap, bool(preferred) and center not in preferred,
+                        cost or 0, distance, _distance(feet, center))
                 if feet not in options or rank < options[feet]:
                     options[feet] = rank
         if trees:
