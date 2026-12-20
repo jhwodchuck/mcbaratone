@@ -12,7 +12,7 @@ from .food_workstation import _fresh_safe_position
 from .path_lighting import INTERRUPTS, _read
 from .pearl_ascent import COBBLE, STICK, STONE, TABLE
 from .resources import LOG_TO_PLANKS, PICKAXE_MAX_DAMAGE, PLANK_ITEMS
-from .tunnel_miner import MINING_PICKAXES, PICKAXE_RETURN_RESERVE
+from .tunnel_miner import IRON_TIER_PICKAXES, MINING_PICKAXES, PICKAXE_RETURN_RESERVE
 
 BLOCKS = 32
 HANDLES = 4
@@ -20,7 +20,7 @@ BOARDS = 4
 SPARE_USES = 96
 
 
-def _snapshot(client):
+def _snapshot(client, gold=False):
     data = _read(client, "get_inventory")
     free = observed_free_slots(data)
     if free is None:
@@ -34,16 +34,23 @@ def _snapshot(client):
             if (type(damage) is not int or type(maximum) is not int or row["count"] != 1
                     or maximum != PICKAXE_MAX_DAMAGE[item] or not 0 <= damage <= maximum):
                 raise ValueError("unverified_pick")
-            uses.append(maximum - damage)
+            uses.append((maximum - damage, item))
         elif row.get("plain_for_crafting") is True and row["count"] <= 64:
             counts[item] += row["count"]
     counts["planks"] = sum(counts[item] for item in PLANK_ITEMS)
     counts["logs"] = sum(counts[item] for item in LOG_TO_PLANKS)
     counts["free"] = free
-    counts["picks"] = min(2, sum(n > PICKAXE_RETURN_RESERVE for n in uses))
-    counts["best_pick_uses"] = max(uses, default=0)
+    counts["picks"] = min(2, sum(n > PICKAXE_RETURN_RESERVE for n, _ in uses))
+    counts["best_pick_uses"] = max((n for n, _ in uses), default=0)
     if counts["best_pick_uses"] < SPARE_USES:
         counts["picks"] = min(counts["picks"], 1)
+    if gold:
+        capable = [i for i, (n, item) in enumerate(uses)
+                   if item in IRON_TIER_PICKAXES and n > PICKAXE_RETURN_RESERVE]
+        if not capable:
+            raise ValueError("no_gold_tool")
+        if not any(i != j and n >= SPARE_USES for i in capable for j, (n, _) in enumerate(uses)):
+            counts["picks"] = 1
     return counts
 
 
@@ -56,10 +63,10 @@ def _report(pack, reason=None):
     return reason is None and not missing
 
 
-def ready(client):
+def ready(client, *, gold=False):
     """Read-only departure check. Require a spare with a full ascent budget."""
     try:
-        return _report(_snapshot(client))
+        return _report(_snapshot(client, gold))
     except INTERRUPTS:
         raise
     except Exception as exc:
@@ -111,7 +118,7 @@ def _pick(client):
         inventory._safe_close_screen(client, "escape kit")
 
 
-def _restock(client, state, pack):
+def _restock(client, state, pack, gold=False):
     from ..automator.charcoal_wood import gather_charcoal_logs
 
     anchor = _base_anchor(state)
@@ -124,17 +131,17 @@ def _restock(client, state, pack):
     if pack[COBBLE] < stone:
         if not _fetch(client, state, anchor, [COBBLE], stone):
             return _report(pack, "stone_transfer_unverified")
-        pack = _snapshot(client)
+        pack = _snapshot(client, gold)
         if pack[COBBLE] < stone:
             return _report(pack, "insufficient_stone")
     if pack["planks"] + 4 * pack["logs"] < boards:
         if not _fetch(client, state, anchor, PLANK_ITEMS, boards):
             return _report(pack, "plank_transfer_unverified")
-        pack = _snapshot(client)
+        pack = _snapshot(client, gold)
         wanted = ceil((boards - pack["planks"]) / 4) - pack["logs"]
         if wanted > 0 and _home(client, anchor):
             gather_charcoal_logs(client, state, wanted, anchor)
-            pack = _snapshot(client)
+            pack = _snapshot(client, gold)
 
     # One pass, at most three log crafts, two stick batches, a table and two picks.
     for _ in range(8):
@@ -160,22 +167,22 @@ def _restock(client, state, pack):
             made = _pick(client)
         else:
             break
-        after = _snapshot(client)
+        after = _snapshot(client, gold)
         if not made or after[item] != pack[item] + amount:
             return _report(after, "unverified_" + item.split(":")[-1])
         pack = after
     return _report(pack) if _home(client, anchor) else _report(pack, "unsafe_or_away")
 
 
-def prepare(client, state):
+def prepare(client, state, *, gold=False):
     """Try bounded home resupply. Never mine for the materials needed to leave a mine."""
     try:
-        pack = _snapshot(client)
+        pack = _snapshot(client, gold)
         if _report(pack):
             return True
         if pack["free"] < 3:
             return _report(pack, "pack_full")
-        return _restock(client, state, pack)
+        return _restock(client, state, pack, gold)
     except INTERRUPTS:
         raise
     except Exception as exc:

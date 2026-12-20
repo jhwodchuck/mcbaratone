@@ -1,6 +1,6 @@
 """Keep enough pickaxe durability for the return from a managed mine."""
 
-from .tunnel_miner import MINING_PICKAXES, MineAbort, PICKAXE_RETURN_RESERVE
+from .tunnel_miner import IRON_TIER_PICKAXES, MINING_PICKAXES, MineAbort, PICKAXE_RETURN_RESERVE
 
 
 def _picks(raw):
@@ -27,12 +27,19 @@ def check_after_use(raw, selected):
         raise MineAbort("escape pickaxe reserve")
 
 
-def _select_working(client, pickaxes):
+def _select_working(client, pickaxes, gold):
     """Prefer the most durable pick that can safely spend another use."""
     from .escape_kit import SPARE_USES
     from .inventory import select_item
 
     picks = sorted(_picks(client.transport.dispatch("get_inventory", {})), reverse=True)
+    if gold:
+        # Preserve a separate ascent tool while a gold-capable pick is usable.
+        for uses, item, slot in picks:
+            if (uses > PICKAXE_RETURN_RESERVE and item in IRON_TIER_PICKAXES and item in pickaxes
+                    and any(s != slot and n >= SPARE_USES for n, _, s in picks)):
+                return select_item(client, item, slot=slot, allow_swap=True)
+        raise MineAbort("gold working pickaxe reserve")
     for uses, item, slot in picks:
         if item not in pickaxes or uses <= PICKAXE_RETURN_RESERVE:
             continue
@@ -41,11 +48,11 @@ def _select_working(client, pickaxes):
     raise MineAbort("escape pickaxe reserve")
 
 
-def equip_work_pick(client, pickaxes, reserve):
+def equip_work_pick(client, pickaxes, reserve, gold):
     from .resources import equip_best_pickaxe
     from ..inventory_evidence import unwrap_inventory, valid_inventory
 
-    equipped = (_select_working(client, pickaxes) if reserve
+    equipped = (_select_working(client, pickaxes, gold) if reserve
                 else equip_best_pickaxe(client, pickaxe_ids=sorted(pickaxes)))
     if not equipped:
         raise MineAbort("no pickaxe")

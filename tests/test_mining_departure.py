@@ -67,3 +67,28 @@ def test_spend_weaker_pick_when_best_is_exactly_the_reserve(monkeypatch, remaini
     miner.reserve_escape_pick = True
     miner.equip()
     assert raw["selected_slot"] == 1
+
+
+def test_gold_working_pick_and_emergency_pick_must_be_different(monkeypatch):
+    from baritone_client.common import escape_kit
+    client = Client()
+    client.slots[0] = stack(IRON, uses=96)
+    client.slots[1] = stack(escape_kit.STONE, uses=95)
+    assert escape_kit.ready(client) and not escape_kit.ready(client, gold=True)
+    client.slots[2]["count"] += 2
+    client.slots[4]["count"] += 3
+    monkeypatch.setattr(escape_kit, "_home", lambda *_: True)
+
+    def make_spare(c):
+        c.slots[2]["count"] -= 2
+        c.slots[4]["count"] -= 3
+        c.slots.append(stack(escape_kit.STONE, uses=131))
+        return True
+
+    monkeypatch.setattr(escape_kit, "_pick", make_spare)
+    assert escape_kit.prepare(client, None, gold=True)
+    chosen = []
+    monkeypatch.setattr("baritone_client.common.inventory.select_item",
+                        lambda _, i, slot, allow_swap: chosen.append((i, slot)) or True)
+    assert mining_reserve._select_working(client, tunnel_miner.MINING_PICKAXES, True)
+    assert chosen == [(IRON, 0)]

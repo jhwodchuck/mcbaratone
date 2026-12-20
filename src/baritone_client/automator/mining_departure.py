@@ -8,11 +8,11 @@ def prepare_reserve(client, state, kind, early_gold=False):
     from . import iron_stockpile, pack_upkeep
     from .mining_gates import departure_stock
 
-    if not escape_kit.prepare(client, state):
+    if not escape_kit.prepare(client, state, gold=kind == "gold"):
         return "mine escape kit incomplete"
     if not pack_upkeep.prepare_departure(client, state):
         return "not enough verified inventory space for mining"
-    if not escape_kit.ready(client):
+    if not escape_kit.ready(client, gold=kind == "gold"):
         return "mine escape kit changed during packing"
     free = observed_free_slots(client.transport.dispatch("get_inventory", {}))
     if free is None or free < iron_stockpile.ROOM_WANTED:

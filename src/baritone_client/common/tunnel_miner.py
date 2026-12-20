@@ -352,7 +352,7 @@ class TunnelMiner:
     def equip(self, pickaxes: Collection[str] = MINING_PICKAXES) -> None:
         from .mining_reserve import equip_work_pick
 
-        equip_work_pick(self.client, pickaxes, self.reserve_escape_pick)
+        equip_work_pick(self.client, pickaxes, self.reserve_escape_pick, self.metal == 'gold')
 
     def step(self, target: Cell) -> None:
         from .navigation import goto
