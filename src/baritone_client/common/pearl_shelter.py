@@ -114,28 +114,40 @@ def _grass(blocks, center):
 
 def _trim(client, center, target):
     x, y, z = target
-    # The two support cells can be just beyond reach from the center.
-    stand = center if x >= center[0] - 2 else (x + 1, y, z)
-    if not _stand(client, stand):
+
+    def refuse(reason):
+        emit_diagnostic("pearl_shelter", stage="trim", target=target, stand=stand, reason=reason)
         return False
-    with exclusive_combat_action(client, blocking=False) as owned:
-        if not owned or not _safe(client, stand):
-            return False
+
+    # A nearby plant can be cleared from the current stand. In particular,
+    # avoid walking onto the next uncleared cell to trim a scaffold corner.
+    stand = _here(client)
+    if stand not in _square(center) or hypot(stand[0] - x, stand[2] - z) > 3:
+        stand = center if x >= center[0] - 2 else (x + 1, y, z)
+        if not _stand(client, stand):
+            return refuse("trim_stand_unreachable")
+    with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as owned:
+        if not owned:
+            return refuse("trim_controls_busy")
+        if not _safe(client, stand):
+            return refuse("trim_unsafe")
         live = _read(client, "get_state")
         pos = live["position"]
         if (walking_cell(live) != stand or live.get("is_pathing") is not False
-                or not hypot(pos["x"] - x - .5, pos["y"] + 1.62 - y - .5, pos["z"] - z - .5) <= 4.5
-                or _block(client, (x, y - 1, z)) != "minecraft:grass_block"
+                or not hypot(pos["x"] - x - .5, pos["y"] + 1.62 - y - .5, pos["z"] - z - .5) <= 4.5):
+            return refuse("trim_out_of_reach")
+        if (_block(client, (x, y - 1, z)) != "minecraft:grass_block"
                 or _block(client, target) not in TRIMMABLE):
-            return False
-        # One swing, never a held dig. Verify air instead of trusting the ACK.
+            return refuse("trim_geometry_changed")
+        # One swing, never a held dig. A delayed tick needs another read,
+        # never another attack on a potentially different block.
         client.transport.dispatch("attack_block", {"x": x, "y": y, "z": z})
-        for _ in range(4):
+        for _ in range(10):
             time.sleep(.07)
             actual = _block(client, target)
             if actual not in TRIMMABLE:
-                return actual in AIR
-        return False
+                return actual in AIR or refuse("trim_target_replaced")
+        return refuse("trim_no_air_observed")
 
 
 def _layout_problem(blocks, center, resume):
@@ -172,7 +184,8 @@ def _safe(client, stand):
             or _snapshot_failure(frame, stand, stand, None)):
         return False
     player, entities = frame["player"], frame["entities"]
-    return (player["health"] >= 16 and player["is_on_ground"] and player["food_level"] >= 12
+    return (player.get("game_mode") == "survival" and 16 <= player["health"] <= 20
+            and player["is_on_ground"] and 12 <= player["food_level"] <= 20
             and player.get("is_pathing") is False and player.get("path_calculating") is False
             and player.get("is_using_item") is False and player.get("has_gui") is False
             and player["screen"] == "none" and player["on_fire"] is False and player["eyes_in_water"] is False
@@ -198,7 +211,7 @@ def _place(client, target, face, stand, item):
                         stand=stand, support=support, **evidence)
         return False
 
-    with exclusive_combat_action(client, blocking=False) as owned:
+    with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as owned:
         # Recheck on arrival before changing equipment, then again after selection.
         if not owned or _here(client) != stand or not _safe(client, stand):
             return refuse("placement_controls_or_safety")

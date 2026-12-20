@@ -5,7 +5,7 @@ import math
 import time
 from types import SimpleNamespace
 
-from . import pearl_combat, pearl_recovery, pearl_shelter, pearl_sites
+from . import defence_walks, pearl_combat, pearl_recovery, pearl_shelter, pearl_sites
 from .combat import defend_or_flee, eat_until_hunger, ensure_alive, heal_if_needed
 from .inventory import count_item, get_equipped_armor
 from .navigation import goto as _supervised_goto
@@ -80,13 +80,39 @@ def _position(live):
     return pos
 
 
-def _travel(client, goal, hunt):
+def _travel(client, goal, hunt, deadline):
     if _position(_live(client)) == goal:
         return "arrived"
-    client._last_navigation_outcome = None
-    with pearl_shelter.movement_guard(client):
-        arrived = _supervised_goto(client, *goal, timeout=35, tolerance=0.7,
-                                   route_guard=lambda s: s.get("dimension") == "minecraft:overworld")
+    attempts = 0
+
+    def approach(timeout):
+        nonlocal attempts
+        if attempts:
+            if pearl_recovery._pending(client) or not _enderman_safety_tick(client):
+                return False
+            here = _position(_live(client))
+            if not pearl_shelter._safe(client, here):
+                return False
+            hunt.record("resume_approach", position=here, reason="defense settled")
+        attempts += 1
+        if time.time() >= deadline:
+            return False
+        with pearl_shelter.movement_guard(client):
+            ok = _supervised_goto(client, *goal, timeout=timeout, tolerance=0.7,
+                                  route_guard=lambda s: s.get("dimension") == "minecraft:overworld")
+        if not ok and client._last_navigation_outcome == "unknown":
+            # Other walks may retry on the requested outcome. This hunt must
+            # observe the previous goal actually stopped before moving again.
+            raise _UnconfirmedStop
+        return ok
+
+    try:
+        arrived = defence_walks.walk_resuming(
+            client, approach, 35, label="pearl shelter approach",
+            hard_deadline=time.monotonic() + max(0, deadline - time.time()))
+    except _UnconfirmedStop:
+        hunt.record("navigation_stop", position=goal, reason="unconfirmed stop")
+        return "unsafe"
     live = _live(client)
     if arrived and _position(live) == goal and live.get("is_on_ground") is True:
         hunt.record("arrival", position=goal)
@@ -94,7 +120,19 @@ def _travel(client, goal, hunt):
     reason = client._last_navigation_outcome or "unverified"
     stalled = reason in ("stalled", "timeout")
     hunt.record("navigation_stall" if stalled else "navigation_stop", position=goal, reason=reason)
+    # A grass-covered center may be unreachable until the builder clears it.
+    # Survey from within the footprint. prepare() still requires exact center
+    # occupancy and a freshly verified roof before allowing any combat.
+    here = _position(live)
+    if (stalled and here in pearl_shelter._square(goal) and not pearl_recovery._pending(client)
+            and pearl_shelter._here(client) == here and pearl_shelter._safe(client, here)):
+        hunt.record("nearby_survey", position=here, reason=reason)
+        return "nearby"
     return "stalled" if stalled else "unsafe"
+
+
+class _UnconfirmedStop(Exception):
+    """Do not retry a pearl approach until the previous walk has stopped."""
 
 
 def _miss(record, point):
@@ -150,6 +188,7 @@ def _refuge(client, state, hunt, deadline):
     queue = [saved] if saved else []
     recovery_checked = False
     stalls = 0
+    empty_surveys = 0
     for _ in range(6):
         if time.time() >= deadline:
             return None, "timeout"
@@ -169,12 +208,19 @@ def _refuge(client, state, hunt, deadline):
                      if p not in visited]
             hunt.record("survey", position=anchor, reason=f"{len(queue)} candidates, {len(seen)} visible")
             if not queue:
+                # Survey rotates its bounded probes through different sectors.
+                # Give a dark area beyond the lit yard a chance this hunt.
+                empty_surveys += 1
+                if empty_surveys < 3:
+                    if not _enderman_safety_tick(client):
+                        return None, "safety_stop"
+                    continue
                 record["misses"] = record.get("misses", [])[-4:]
                 return None, "no_safe_site"
         goal = queue.pop(0)
         if not _enderman_safety_tick(client):
             return None, "safety_stop"
-        result = _travel(client, goal, hunt)
+        result = _travel(client, goal, hunt, deadline)
         if result == "unsafe":
             _miss(record, goal)
             if goal == saved:

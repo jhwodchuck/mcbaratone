@@ -231,3 +231,27 @@ def test_partial_descent_reports_exact_refusal_and_step_count(world, monkeypatch
     assert not recovery.recover(world, stalled=True)
     assert events == [("pearl_recovery", dict(success=None, reason="missing single-step support",
                                              steps=1, position=(0, 75, 0)))]
+
+
+@pytest.mark.parametrize("fault", [None, "unloaded", "active", "no_exit", "player"])
+def test_off_center_walking_surface_is_not_a_pillar(fault, world, monkeypatch):
+    other = World(height=0)
+    other._protected_home_anchor = (20, 65, 0)
+    other.player_changes.update(position=dict(x=.1, y=65, z=.5), biome="minecraft:forest",
+                                is_using_item=False, has_gui=False)
+    if fault == "unloaded":
+        other.blocks[(0, 64, 0)] = "minecraft:void_air"
+    if fault == "active":
+        other.player_changes.update(is_pathing=True)
+    if fault == "no_exit":
+        for x, z in recovery.SIDES:
+            other.blocks[(x, 64, z)] = "minecraft:air"
+    if fault == "player":
+        other.entities = [dict(id=2, type="minecraft:player", distance=1.,
+                               position=dict(x=1., y=65., z=.5), velocity=dict(x=0., y=0., z=0.))]
+    events = []
+    monkeypatch.setattr(recovery, "emit_diagnostic", lambda event, **fields: events.append(fields))
+    assert recovery.recover(other, stalled=True) is (None if fault else False)
+    assert not other.digs
+    if not fault:
+        assert events[-1]["reason"] == "walking_surface"
