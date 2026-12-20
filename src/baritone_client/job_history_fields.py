@@ -1,7 +1,8 @@
 """Compact job history fields retained for each telemetry event."""
 
 HISTORY_FIELDS = {
-    "villager_trade": "villager profession level purpose payment price result quantity emeralds pearls",
+    "villager_trade": "villager profession level purpose payment price result quantity emeralds pearls xp",
+    "villager_level": "villager profession previous level xp",
     "villager_offer": "villager profession level xp buys sells_pearls",
     "village_trip": "stage reason destination trades pearls emeralds returned pending",
     "session_start": "source_revision",

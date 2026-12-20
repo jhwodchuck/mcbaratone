@@ -198,16 +198,20 @@ class WorldUnlockHandler(PhaseHandler):
             if under_cover and not self._continue_under_cover(client, state):
                 return False
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
+            village_result = False
             if resume:
                 hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state, local_only=True)
-            elif (not village_trading.attempt(client, state, pearl_target)
-                  and (under_cover or not warped_expedition.attempt(client, state, resources, pearl_target))):
-                hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
+            else:
+                village_result = village_trading.attempt(client, state, pearl_target)
+                if not village_result and (under_cover or not warped_expedition.attempt(client, state, resources, pearl_target)):
+                    hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
             if plan.rods_missing:
                 return self._blaze_shortfall(state, plan, queue_resupply)
             pearl_target = plan.eyes_needed + GATEWAY_PEARLS
             if pearls < pearl_target:
+                if village_result == village_trading.PRODUCTIVE:
+                    raise PacingHoldRequired("verified village trades returned, recheck pearl needs")
                 print(f"  Eye crafting blocked: Ender pearls remain {pearls}/{pearl_target}.")
                 return False
         if plan.eyes_needed and not ensure_supplies(

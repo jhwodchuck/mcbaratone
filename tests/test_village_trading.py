@@ -17,7 +17,7 @@ GEM, PEARL, CARROT = market.GEM, market.PEARL, market.CARROT
 
 
 def offer(item=GEM, cost=5, result=PEARL, *, uses=0, index=0, quantity=1):
-    return dict(index=index, uses=uses, max_uses=12, xp=2, available=uses < 12, out_of_stock=uses >= 12,
+    return dict(index=index, uses=uses, max_uses=12, xp=2, price_multiplier=.05, available=uses < 12, out_of_stock=uses >= 12,
                 cost_a=dict(id=item, count=cost), cost_b=dict(id="minecraft:air", count=0),
                 result=dict(id=result, count=quantity))
 
@@ -137,6 +137,9 @@ class Bridge:
             return dict(accepted=True)
         if route == "close_screen":
             self.opened = False
+            level = self.entity["level"]
+            if self.screen["merchant"]["trader_xp"] >= market.LEVEL_XP.get(level, 10000):
+                self.entity["level"] += 1
             self.counts.update(self.refund)
             self.refund.clear()
             return {}
@@ -145,19 +148,40 @@ class Bridge:
             payment = row["cost_a"]["id"]
             result = row["result"]["id"]
             assert self.opened and self.before[-1]["pending"]["payment"] == payment
-            assert p == dict(sync_id=45, index=0, count=1, expected_offer=row)
+            assert p == dict(sync_id=45, index=0, count=0,
+                             expected_offer=dict(row, price_multiplier=0.05000000074505806))
+            slots = [dict(slot=j, id="minecraft:air", count=0) for j in range(39)]
+            slots[0].update(id=payment, count=self.counts[payment], plain_for_feed=True)
+            slots[2].update(**row["result"], plain_for_feed=True)
+            self.screen["slots"] = slots
+            selected = deepcopy(row)
+            if self.fault == "changed":
+                row["cost_a"]["count"] += 1
+            if self.fault == "occupied":
+                slots[30].update(id="minecraft:diamond", count=1)
+            return dict(sync_id=45, requested_count=0, completed_count=0, selected_index=0, acquired_results=[],
+                        selected_offer=selected, uses_before=row["uses"], uses_after=row["uses"],
+                        inputs_autofilled=True, selection_packet_sent=True)
+        if route == "inventory_click":
+            assert p == dict(sync_id=45, slot=2, type="SWAP", button=0)
+            row = self.screen["merchant_offers"][0]
+            payment, result = row["cost_a"]["id"], row["result"]["id"]
+            slots = self.screen["slots"]
+            before = dict(menu_type="MerchantMenu", sync_id=45, slots=deepcopy(slots), cursor=deepcopy(slots[1]))
             self.trades += 1
             self.refund[payment] = self.counts[payment] - row["cost_a"]["count"]
             self.counts[payment] = 0
+            slots[0]["count"] = self.refund[payment]
+            slots[30].update(**row["result"], plain_for_feed=True)
             if self.fault != "missing":
                 self.counts[result] += row["result"]["count"]
             self.screen["merchant"]["trader_xp"] += row["xp"]
             if self.fault == "timeout":
                 raise TimeoutError("lost_reply")
-            row["uses"] += 1
-            return dict(sync_id=45, requested_count=1, completed_count=1, selected_index=0,
-                        acquired_results=[row["result"]], selected_offer=row, uses_before=row["uses"]-1,
-                        uses_after=0 if self.fault == "uses" else row["uses"])
+            if self.fault != "uses":
+                row["uses"] += 1
+            return dict(slot=2, clicked=True, postcondition_verified=True, action_status="observed_complete",
+                        before=before, after=dict(before, slots=deepcopy(slots)))
         raise AssertionError(route)
 
 
@@ -232,7 +256,7 @@ def test_interrupted_return_resumes_only_home_leg(run):
     assert "trip" not in state.custom_data[trading.KEY] and bridge.loc == HOME and bridge.trades == 1
 
 
-@pytest.mark.parametrize("fault", ["custom", "baby", "blind", "sold", "wrong_level"])
+@pytest.mark.parametrize("fault", ["custom", "baby", "blind", "sold", "wrong_level", "changed", "occupied"])
 def test_no_unsafe_payment(run, fault):
     client, state, bridge, events = run
     bridge.fault = fault
@@ -298,13 +322,14 @@ def test_first_visit_earns_from_flesh_then_levels_cleric_on_next_visit(run, monk
     assert bridge.loc == HOME and bridge.counts[market.FLESH] == 0
     book = state.custom_data[trading.KEY]
     assert book["merchants"]["adult"]["buys"] == [market.FLESH]
-    assert not trading._destination([location(DEST)], HOME, book, Counter(), trading.time.time() + 800)
+    assert not trading._destination([location(DEST)], HOME, book, Counter(), trading.time.time() + 500)
     book.update(retry_at=0, visits=[])
     monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_: [])
     bridge.screen = menu(offer(GEM, 1, "minecraft:redstone", quantity=2), level=1, xp=8)
     assert trading.attempt(client, state, 10)
     assert bridge.counts["minecraft:redstone"] == 2 and bridge.counts[GEM] == 1
     assert events[-1]["trades"] == 1 and book["merchants"]["adult"]["xp"] == 10
+    assert any(e["event"] == "villager_level" and e["level"] == 2 for e in events)
 
 
 def test_farmer_only_takes_surplus(run):
@@ -357,7 +382,8 @@ def test_daylight_trading_gets_a_turn_while_night_hunting_stays_available(run, m
         SimpleNamespace(eyes_needed=12, rods_missing=0), bridge.counts[PEARL]))
     monkeypatch.setattr(pearl_armor, "prepare_home_armor", lambda *_: True)
     monkeypatch.setattr(end_game, "hunt_endermen", lambda *a, **kw: hunts.append(kw))
-    assert not handler._craft_eyes(client, state, None)
+    with pytest.raises(PacingHoldRequired, match="verified village trades"):
+        handler._craft_eyes(client, state, None)
     assert bridge.trades == 2 and not hunts
     bridge.tick = 17000
     assert not handler._craft_eyes(client, state, None)
@@ -414,3 +440,74 @@ def test_route_stops_for_danger_or_late_day_but_allows_safe_return(run):
     for hazard in (dict(eyes_in_water=True), dict(health=10), dict(has_gui=True), dict(on_fire=True),
                    dict(block_position=pos((0, 14, 0)))):
         assert not trading._route(state, book, dict(live, **hazard), True)
+
+
+def test_return_after_one_step_over_limit_cannot_extend_the_excursion(run):
+    client, state, bridge, events = run
+    book = dict(world="world", trip=dict(home=HOME, destination=DEST))
+    bridge.loc = (100, HOME[1]+41, 0)
+    live = bridge.dispatch("get_state", {})
+    assert not trading._route(state, book, live, False)
+    assert trading._stop(client, state, book, returning=True) == bridge.loc
+    assert not trading._route(state, book, dict(live, block_position=pos((100, HOME[1]+42, 0))), True, bridge.loc)
+    assert trading._walk(client, state, book, HOME, returning=True) == HOME
+
+
+def test_verified_stops_saved_before_merchant_scan(run):
+    client, state, bridge, events = run
+    trading.attempt(client, state, 1)
+    assert any(len(b.get("trip", {}).get("route", [])) == 2 and not b["merchants"] for b in bridge.before)
+
+
+def test_return_preempts_scheduler_even_after_eating_below_reserve(run, monkeypatch):
+    from baritone_client.automator import automator
+
+    client, state, bridge, events = run
+    bridge.fault = "return"
+    with pytest.raises(PacingHoldRequired):
+        trading.attempt(client, state, 1)
+    bridge.fault = ""
+    bridge.counts[CARROT] = 53
+    bot = automator.EndGameAutomator(client)
+    bot.state.custom_data.update(state.custom_data)
+    bot.systems = []
+    bot.resources.initialize_recipes = lambda: None
+    bot.stop = lambda: None
+    bot._handle_death_recovery = lambda: False
+    bot._save_checkpoint = lambda: None
+    bot.state.save_checkpoint = state.save_checkpoint
+    bot.scheduler.next_step = lambda *_: pytest.fail("scheduled work before village return")
+    monkeypatch.setattr(automator, "recover_survival_before_objective", lambda *_: True)
+    monkeypatch.setattr(automator, "hold_between_turns", lambda *a, **kw: setattr(bot, "_running", False))
+    bot.run(resume=False)
+    assert bridge.loc == HOME and "trip" not in bot.state.custom_data[trading.KEY]
+
+
+def test_wait_for_daybreak_and_choose_shorter_affordable_destination(run):
+    client, state, bridge, events = run
+    bridge.tick = 23750
+    with pytest.raises(PacingHoldRequired, match="dawn"):
+        trading.attempt(client, state, 1)
+    assert trading.KEY not in state.custom_data
+    bridge.tick = 4300
+    far = (710, 70, 0)
+    book = dict(merchants={"seller": dict(position=far, sells_pearls=True, buys=[], profession="cleric", level=4)},
+                visits=[], short_verified=True)
+    assert trading._destination([location(far), location(DEST)], HOME, book, bridge.counts, 1000,
+                                bridge.dispatch("get_state", {})) == DEST
+
+
+def test_first_purchase_vacates_hotbar_for_subsequent_swaps(run, monkeypatch):
+    client, state, bridge, events = run
+    slots = [dict(slot=j, id="minecraft:air", count=0) for j in range(46)]
+    slots[37].update(id=GEM, count=1, plain_for_feed=True)
+    calls = []
+
+    def dispatch(client, route, **kw):
+        calls.append((route, kw))
+        return dict(type="InventoryMenu", sync_id=0, total_slots=46, cursor_empty=True, slots=slots)
+
+    monkeypatch.setattr(merchant, "_read", dispatch)
+    monkeypatch.setattr(merchant, "pack", lambda _: (Counter({GEM: 1}), 10, {}))
+    merchant._stack_output(client, SimpleNamespace(result=GEM, quantity=1), 1, Counter({GEM: 1}))
+    assert calls[-1] == ("inventory_click", dict(slot=37, type="QUICK_MOVE", button=0, sync_id=0))

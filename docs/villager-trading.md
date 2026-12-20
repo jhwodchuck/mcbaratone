@@ -35,7 +35,7 @@ at each stop and before payment. The return follows verified outward
 stops in reverse when available. If interrupted, the controller only
 attempts the return on the next End preparation pass. A verified home
 arrival starts a ten-minute cooldown. Nearby village markers share a
-30-minute visit cooldown.
+ten-minute visit cooldown.
 
 ## What the bot can pay
 
@@ -74,6 +74,7 @@ The controller writes these events to telemetry and compact job history.
 | --- | --- |
 | `villager_offer` | Merchant identity, profession, level, XP, accepted goods and whether a qualifying pearl offer exists. An offer can be out of stock. |
 | `villager_trade` | A one-use receipt matched the observed price and the inventory gained the result after the menu closed. The purpose is `earn`, `level` or `pearl`. |
+| `villager_level` | A fresh observation of the same cleric after closing the menu confirmed a higher level. XP alone cannot prove promotion. |
 | `village_trip` | Departure, skipped work, stop reason, recovery or verified home arrival. The home event gives net changes in carried emeralds and pearls and the count of confirmed trades. |
 
 Use a confirmed pearl purchase and a home event with positive pearl
@@ -85,8 +86,11 @@ pre-trip amounts, currency and pearls.
 ## Interrupted purchases
 
 The checkpoint stores `custom_data.pearl_trading`, scoped to the world.
-The controller saves a `pending` order before sending one guarded
-`select_trade` request with the screen ID and exact offer. It checks the
+The controller saves a `pending` order before selecting the exact offer
+with the screen ID and `select_trade` count zero. After checking both
+inputs, the output and empty hotbar destination, it takes one result
+with a single slot swap. Shift-clicking a merchant result can spend
+multiple payments. The controller checks the
 use counter and result, closes the matching merchant screen, then
 checks the final payment and result counts. Closing first lets the
 server return unused items from the merchant input slots.

@@ -4,7 +4,7 @@ import math
 import time
 
 from ..common import inventory, merchant_visit as merchant, navigation, pearl_market as market
-from ..common import pearl_recovery, pearl_shelter
+from ..common import pearl_recovery, pearl_shelter, surface_recovery, water_hazards
 from ..common.combat import eat_until_hunger, ensure_alive
 from ..common.container_transfer import withdraw_bounded_items
 from ..common.food_supply import _base_anchor
@@ -17,6 +17,7 @@ from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies
 from .expedition_observation import expedition_identity
 
 KEY = "pearl_trading"
+PRODUCTIVE = "confirmed_trades_returned"
 OVERWORLD = "minecraft:overworld"
 SHORT = 256
 LONG = 768
@@ -55,7 +56,7 @@ def _local(book, dest):
     return [v for v in book["merchants"].values() if math.dist(v["position"], dest) <= 96]
 
 
-def _destination(locations, home, book, counts, now):
+def _destination(locations, home, book, counts, now, live=None):
     radius = LONG if book.get("short_verified") is True else SHORT
     candidates = set()
     for row in locations:
@@ -66,8 +67,10 @@ def _destination(locations, home, book, counts, now):
             candidates.add(dest)
     choices = []
     for dest in sorted(candidates):
+        if live and not _day(live, _range(home, dest) + _range(home, _here(live)) / 2, leaving=True):
+            continue
         last = max((v["at"] for v in book["visits"] if math.dist(v["position"], dest) <= 72), default=0)
-        if last and now - last < 1800:
+        if last and now - last < 600:
             continue
         known = _local(book, dest)
         seller = any(v["sells_pearls"] for v in known)
@@ -96,16 +99,22 @@ def _day(live, distance, *, leaving=False):
             and live.get("is_thundering") is False and live.get("is_raining") is False)
 
 
-def _route(state, book, live, returning):
+def _route(state, book, live, returning, start=None):
     home = book["trip"]["home"]
     here = _here(live)
     distance = _range(home, here)
+    vertical = 40
+    radius = _range(home, book["trip"]["destination"]) + 112
+    if returning and start:
+        # A step over the limit may cancel a leg. Permit retreat from that
+        # position but never extend a leg's envelope while walking back.
+        vertical = max(vertical, min(48, abs(start[1] - home[1])))
+        radius = max(radius, min(radius + 12, _range(home, start)))
     return (book["world"] and _world(state, live) == book["world"]
             and live.get("game_mode") == "survival" and live.get("is_dead") is False
             and live.get("on_fire") is False and live.get("eyes_in_water") is False
             and live.get("has_gui") is False and 14 <= live["health"] <= 20 and 12 <= live["food_level"] <= 20
-            and abs(here[1] - home[1]) <= 40
-            and distance <= _range(home, book["trip"]["destination"]) + 112
+            and abs(here[1] - home[1]) <= vertical and distance <= radius
             and (returning or _day(live, distance)))
 
 
@@ -114,7 +123,7 @@ def _stop(client, state, book, returning=False):
     for attempt in range(5):
         live = _read(client, "get_state")
         ensure_alive(client, live)
-        if not _route(state, book, live, returning):
+        if not _route(state, book, live, returning, _here(live)):
             raise ValueError("unsafe_route")
         here = _here(live)
         if (live.get("is_pathing") is False and live.get("path_calculating") is False
@@ -125,9 +134,10 @@ def _stop(client, state, book, returning=False):
     raise ValueError("unsafe_stop")
 
 
+@water_hazards.avoiding_water
 def _walk(client, state, book, dest, *, returning=False, approach=False):
     def guard(live):
-        return _route(state, book, live, returning)
+        return _route(state, book, live, returning, here)
 
     here = _stop(client, state, book, returning)
     if approach:
@@ -154,6 +164,7 @@ def _walk(client, state, book, dest, *, returning=False, approach=False):
             raise ValueError("no_route_progress")
         if not returning:
             book["trip"]["route"].append(list(here))
+            _save(client, state)
     raise ValueError("travel_limit")
 
 
@@ -165,11 +176,12 @@ def _load(client, state, book):
         wanted.add(market.GEM)
     here = _stop(client, state, book)
     counts, free, _ = merchant.pack(client)
-    rows = pearl_supplies._sources(state, home, here, counts, wanted)
+    rows = pearl_supplies._sources(state, home, here, counts, wanted | {market.CARROT})
     visits = 0
     for pos, item in sorted(rows, key=lambda pair: list(LOAD).index(pair[1])):
         # Preserve six slots for purchases and for travel recovery.
-        target = min(LOAD[item], counts[item] + max(0, free - 6) * 64)
+        load = 64 if item == market.CARROT and item not in wanted else LOAD[item]
+        target = min(load, counts[item] + max(0, free - 6) * 64)
         if counts[item] >= target or visits >= 4:
             continue
         if not pack_upkeep._at_home(_stop(client, state, book), home):
@@ -270,6 +282,14 @@ def _return(client, state, book, reason):
                 or live.get("game_mode") != "survival" or live.get("has_gui") is not False
                 or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
             raise ValueError("unverified_return_state")
+        if (live.get("eyes_in_water") is True or (live.get("is_on_ground") is False
+                and surface_recovery.position_is_aquatic(client, _here(live)))):
+            with pearl_shelter.movement_guard(client):
+                if not surface_recovery._swim_to_loaded_dry_shore(client, _here(live), timeout=12):
+                    raise SurvivalRecoveryRequired("village return needs dry shore")
+            live = _read(client, "get_state")
+            if _world(state, live) != book["world"]:
+                raise ValueError("world_changed")
         if live["food_level"] < 16 and not eat_until_hunger(client, minimum_food=18):
             raise SurvivalRecoveryRequired("village return needs food")
         if live["health"] < 16 and not recover_health(client, minimum_health=16, timeout=30):
@@ -308,6 +328,7 @@ def _return(client, state, book, reason):
     _record("home", reason, destination=trip["destination"], trades=trip["trades"],
             pearls=counts[market.PEARL] - trip["pearls"], emeralds=counts[market.GEM] - trip["emeralds"],
             returned=True, pending="pending" in book)
+    return PRODUCTIVE if trip["trades"] and "pending" not in book and reason == "visited" else True
 
 
 def resume(client, state):
@@ -336,7 +357,13 @@ def attempt(client, state, target):
         live = _read(client, "get_state")
         world = _world(state, live)
         if (not world or book.get("world", world) != world or live["health"] < 18 or live["food_level"] < 18
-                or _range(home, _here(live)) > 96 or not _day(live, 0, leaving=True)):
+                or _range(home, _here(live)) > 96):
+            return False
+        if (market.natural(live.get("world_time")) and live["world_time"] % 24000 >= 23500
+                and live.get("is_raining") is False and live.get("is_thundering") is False
+                and _destination(locations, home, book or dict(visits=[], merchants={}), merchant.pack(client)[0], now)):
+            raise PacingHoldRequired("village departure waiting for dawn")
+        if not _day(live, 0, leaving=True):
             return False
         counts, _, _ = merchant.pack(client)
         if counts[market.PEARL] >= target:
@@ -345,8 +372,8 @@ def attempt(client, state, target):
             book = dict(world=world, merchants={}, visits=[])
         book["merchants"] = {k: v for k, v in book["merchants"].items() if v["seen"] > now - STALE}
         book["visits"] = [v for v in book["visits"] if v["at"] > now - STALE][-31:]
-        dest = _destination(locations, home, book, counts, now)
-        if not dest or not _day(live, _range(home, dest) + _range(home, _here(live)) / 2, leaving=True):
+        dest = _destination(locations, home, book, counts, now, live)
+        if not dest:
             return False
         if _read(client, "get_version")["capabilities"].get("guarded_trade_v1") is not True:
             return False
@@ -390,5 +417,4 @@ def attempt(client, state, target):
         if reason == "no_trade_goods":
             book["visits"].append(dict(position=list(dest), at=now))
         _record("stop", reason, pending="pending" in book)
-    _return(client, state, book, reason)
-    return True
+    return _return(client, state, book, reason)

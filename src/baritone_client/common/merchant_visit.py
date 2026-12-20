@@ -91,18 +91,87 @@ def _close(client, sync):
     utility_villagers._close_merchant(client)
 
 
-def _receipt(data, sync, order):
+def _select(client, order, sync, hotbar):
+    """Autofill only. A quick move from the result can spend the entire payment stack."""
+    import struct
+
     offer = order.offer
-    required = dict(sync_id=sync, selected_index=offer["index"], requested_count=1, completed_count=1,
-                    uses_before=offer["uses"], uses_after=offer["uses"] + 1)
-    acquired = data.get("acquired_results")
-    return (data.get("success") is not False and not data.get("error") and not data.get("failure_reason")
-            and all(market.natural(data.get(k)) and data[k] == v for k, v in required.items())
-            and isinstance(acquired, list) and len(acquired) == 1
-            and acquired[0].get("id") == order.result and market.natural(acquired[0].get("count"))
-            and acquired[0]["count"] == order.quantity
-            and data["selected_offer"]["result"]["id"] == order.result
-            and data["selected_offer"]["uses"] == required["uses_after"])
+    # Gson compares the original Java float with the parsed JSON double.
+    expected = dict(offer)
+    if "price_multiplier" in expected:
+        expected["price_multiplier"] = struct.unpack(">f", struct.pack(">f", expected["price_multiplier"]))[0]
+    row = _read(client, "select_trade", index=offer["index"], count=0, sync_id=sync, expected_offer=expected)
+    required = dict(sync_id=sync, selected_index=offer["index"], requested_count=0, completed_count=0,
+                    uses_before=offer["uses"], uses_after=offer["uses"])
+    if (not all(market.natural(row.get(k)) and row[k] == v for k, v in required.items())
+            or row.get("selected_offer") != offer or row.get("inputs_autofilled") is not True
+            or row.get("selection_packet_sent") is not True or row.get("acquired_results") != []):
+        raise ValueError("selection_unknown")
+    for attempt in range(8):
+        if attempt:
+            time.sleep(.1)
+        menu = _read(client, "get_screen")
+        if market.offers(menu)[offer["index"]] != offer or menu["sync_id"] != sync:
+            raise ValueError("offer_changed")
+        slots = _slots(menu)
+        if (slots[0]["id"] == order.payment and slots[0]["count"] >= order.price
+                and slots[0].get("plain_for_feed") is True and _empty(slots[1])
+                and _matches(slots[2], order) and _empty(slots[30 + hotbar])):
+            return
+    raise ValueError("trade_inputs_unverified")
+
+
+def _slots(menu):
+    slots = menu["slots"]
+    if len(slots) != 39 or any(r["slot"] != i for i, r in enumerate(slots)):
+        raise ValueError("merchant_slots_changed")
+    return slots
+
+
+def _empty(row):
+    return row["id"] == "minecraft:air" and row["count"] == 0
+
+
+def _matches(row, order):
+    return (row["id"] == order.result and row["count"] == order.quantity
+            and row.get("plain_for_feed") is True)
+
+
+def _take(client, order, sync, hotbar):
+    # SWAP into the verified empty selected hotbar slot takes exactly one result.
+    receipt = _read(client, "inventory_click", slot=2, type="SWAP", button=hotbar, sync_id=sync)
+    before, after = receipt["before"], receipt["after"]
+    if (receipt.get("clicked") is not True or receipt.get("postcondition_verified") is not True
+            or receipt.get("action_status") != "observed_complete" or receipt.get("slot") != 2
+            or any(m["sync_id"] != sync or m["menu_type"] != "MerchantMenu" or not _empty(m["cursor"])
+                   for m in (before, after))):
+        raise ValueError("trade_click_unknown")
+    old, new = _slots(before), _slots(after)
+    if (not _empty(old[30 + hotbar]) or not _matches(new[30 + hotbar], order)
+            or not _matches(old[2], order) or old[0]["id"] != order.payment
+            or old[0]["count"] - new[0]["count"] != order.price or not _empty(old[1])):
+        raise ValueError("trade_delta_unknown")
+    screen = _read(client, "get_screen")
+    row = market.offers(screen)[order.offer["index"]]
+    if (screen["sync_id"] != sync or row["uses"] != order.offer["uses"] + 1
+            or row["result"] != order.offer["result"]):
+        raise ValueError("trade_receipt_unknown")
+    return screen["merchant"]["trader_xp"]
+
+
+def _stack_output(client, order, hotbar, after):
+    """Merge only the acquired hotbar stack, after the merchant menu closed."""
+    screen = _read(client, "get_screen")
+    if (screen.get("type") != "InventoryMenu" or screen.get("sync_id") != 0
+            or screen.get("cursor_empty") is not True or screen.get("total_slots") != 46):
+        return
+    slots = screen["slots"]
+    if (_matches(slots[36 + hotbar], order) and any(
+            _empty(r) or (r["id"] == order.result and r.get("plain_for_feed") is True
+                          and r["count"] + order.quantity <= r["max_count"]) for r in slots[9:36])):
+        _read(client, "inventory_click", slot=36 + hotbar, type="QUICK_MOVE", button=0, sync_id=0)
+        if pack(client)[0] != after:
+            raise ValueError("trade_stack_unverified")
 
 
 def _confirmed_pack(client, before, order):
@@ -168,19 +237,41 @@ def transact(client, villager, book, target, guard, checkpoint):
             except Exception:
                 book.pop("pending")
                 raise
-            payload = dict(index=order.offer["index"], count=1, sync_id=sync, expected_offer=order.offer)
-            data = client.transport.dispatch("select_trade", payload, timeout=35)
-            if data.get("success") is False or data.get("error") or not _receipt(data.get("data", data), sync, order):
-                raise ValueError("trade_receipt_unknown")
+            hotbar = fresh["selected_slot"]
+            if not market.natural(hotbar) or hotbar >= 9:
+                raise ValueError("invalid_hotbar")
+            try:
+                _select(client, order, sync, hotbar)
+                guard()
+                _check(client, entity)
+            except Exception:
+                # Selection only fills input slots. No purchase has been sent.
+                book.pop("pending")
+                raise
+            xp = _take(client, order, sync, hotbar)
         finally:
             _close(client, sync)
         after = _confirmed_pack(client, before, order)
         if order.purpose == "level":
             book["trip"]["spent"] += order.price
         book["trip"]["trades"] += 1
+        known[uid]["xp"] = xp
         book.pop("pending")
         checkpoint()
         emit_diagnostic("villager_trade", villager=uid, profession=role, level=observed["level"],
                         purpose=order.purpose, payment=order.payment, price=order.price, result=order.result,
-                        quantity=order.quantity, emeralds=after[market.GEM], pearls=after[market.PEARL])
+                        quantity=order.quantity, emeralds=after[market.GEM], pearls=after[market.PEARL], xp=xp)
+        _stack_output(client, order, hotbar, after)
+        if role == "cleric" and xp >= market.LEVEL_XP.get(observed["level"], math.inf):
+            for _ in range(16):
+                time.sleep(.25)
+                guard()
+                level = _check(client, entity)["level"]
+                if level > observed["level"]:
+                    known[uid]["level"] = level
+                    emit_diagnostic("villager_level", villager=uid, profession=role, previous=observed["level"],
+                                    level=level, xp=xp)
+                    checkpoint()
+                    break
+            return None
         return order
