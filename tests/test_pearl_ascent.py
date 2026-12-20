@@ -37,6 +37,12 @@ class World:
                         is_on_ground=True, game_mode="survival", is_dead=False, is_pathing=False,
                         path_calculating=False, on_fire=False, eyes_in_water=False, health=20,
                         food_level=19, has_gui=False, is_using_item=False)
+        if cmd == "find_blocks":
+            assert params["blocks"] == ["minecraft:lava"]
+            rows = [dict(x=x, y=y, z=z, block=b) for (x, y, z), b in self.blocks.items()
+                    if b == "minecraft:lava"]
+            return dict(found=rows, count=len(rows), complete=True,
+                        center=params["center"], dimension="minecraft:overworld")
         if cmd == "get_view":
             r = params["radius"]
             return dict(voxels=[dict(x=x, y=y, z=z, id=b) for (x, y, z), b in self.blocks.items()
@@ -300,3 +306,21 @@ def test_missing_pick_crafts_verified_sticks_from_carried_planks(
     assert world.pack[3]["count"] == (4 if expected else 7)
     assert world.selected == ([4] if expected else [])
     assert not world.placed
+
+
+def test_lava_above_next_leg_turns_early_on_supported_floor(world):
+    world.blocks[1, 42, -50] = "minecraft:lava"
+    world.blocks[1, 41, -49] = "minecraft:lava"
+    leg = world.leg()
+    assert leg[1] == START[1] and leg[::2] != (1, -48)
+    for i, j in a.pearl_recovery.SIDES:
+        world.blocks[1 + i, 29, -50 + j] = "minecraft:air"
+    assert world.leg() is None
+
+
+def test_unknown_lava_scan_denies_climb(world, monkeypatch):
+    dispatch = world.dispatch
+    monkeypatch.setattr(world, "dispatch", lambda cmd, params: (
+        {"complete": False} if cmd == "find_blocks" else dispatch(cmd, params)
+    ))
+    assert world.leg() is None

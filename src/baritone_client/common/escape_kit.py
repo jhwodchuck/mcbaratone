@@ -1,0 +1,183 @@
+"""Verify mine escape reserves from live pack slots before leaving home."""
+
+from collections import Counter
+from math import ceil, floor
+
+from ..inventory_evidence import observed_free_slots
+from ..observability import emit_diagnostic
+from . import crafting_grid, crafting_workstation, inventory, pearl_ascent, pearl_recovery, pearl_shelter
+from .container_transfer import withdraw_bounded_items
+from .food_supply import _base_anchor
+from .food_workstation import _fresh_safe_position
+from .path_lighting import INTERRUPTS, _read
+from .pearl_ascent import COBBLE, STICK, STONE, TABLE
+from .resources import LOG_TO_PLANKS, PICKAXE_MAX_DAMAGE, PLANK_ITEMS
+from .tunnel_miner import MINING_PICKAXES, PICKAXE_RETURN_RESERVE
+
+BLOCKS = 32
+HANDLES = 4
+BOARDS = 4
+SPARE_USES = 96
+
+
+def _snapshot(client):
+    data = _read(client, "get_inventory")
+    free = observed_free_slots(data)
+    if free is None:
+        raise ValueError("unverified_pack")
+    uses = []
+    counts = Counter()
+    for row in data["inventory"]:
+        item = row["id"]
+        if item in MINING_PICKAXES:
+            damage, maximum = row.get("damage"), row.get("max_damage")
+            if (type(damage) is not int or type(maximum) is not int or row["count"] != 1
+                    or maximum != PICKAXE_MAX_DAMAGE[item] or not 0 <= damage <= maximum):
+                raise ValueError("unverified_pick")
+            uses.append(maximum - damage)
+        elif row.get("plain_for_crafting") is True and row["count"] <= 64:
+            counts[item] += row["count"]
+    counts["planks"] = sum(counts[item] for item in PLANK_ITEMS)
+    counts["logs"] = sum(counts[item] for item in LOG_TO_PLANKS)
+    counts["free"] = free
+    counts["picks"] = min(2, sum(n > PICKAXE_RETURN_RESERVE for n in uses))
+    counts["best_pick_uses"] = max(uses, default=0)
+    if counts["best_pick_uses"] < SPARE_USES:
+        counts["picks"] = min(counts["picks"], 1)
+    return counts
+
+
+def _report(pack, reason=None):
+    requirements = {"picks": 2, STICK: HANDLES, "planks": BOARDS, COBBLE: BLOCKS, TABLE: 1}
+    missing = {item: n - pack[item] for item, n in requirements.items() if pack[item] < n}
+    emit_diagnostic("escape_kit", reason=reason or ("short" if missing else "ready"),
+                    missing=missing, free=pack["free"], picks=pack["picks"],
+                    best_pick_uses=pack["best_pick_uses"])
+    return reason is None and not missing
+
+
+def ready(client):
+    """Read-only departure check. Require a spare with a full ascent budget."""
+    try:
+        return _report(_snapshot(client))
+    except INTERRUPTS:
+        raise
+    except Exception as exc:
+        emit_diagnostic("escape_kit", reason="unverified", error=type(exc).__name__)
+        return False
+
+
+def _home(client, anchor):
+    from ..automator.pack_upkeep import _at_home
+
+    here = _fresh_safe_position(client, require_grounded=True)
+    return (anchor is not None and not pearl_recovery._pending(client) and _at_home(here, anchor)
+            and pearl_shelter._safe(client, tuple(map(floor, here))))
+
+
+def _fetch(client, state, anchor, items, target):
+    """Only one managed home source per material. Verify the transfer before continuing."""
+    from ..automator.spent_gear import _home_rows, reserved_home_cells
+    from ..automator.station_supplies import _Stock
+    from .storage_access import unavailable
+    from .storage_organizer import _fleet_managed
+
+    catalog = _Stock(state)
+    allowed = {p for p, row, _ in _home_rows(catalog, anchor)
+               if row.get("capacity_slots") in (27, 54) and _fleet_managed(row)}
+    allowed -= reserved_home_cells(catalog, items) | unavailable(state)
+    for item in items:
+        for row in catalog.find_item(item):
+            pos = tuple(row[k] for k in "xyz")
+            if pos not in allowed or row["dimension"] != "minecraft:overworld":
+                continue
+            if not _home(client, anchor):
+                return False
+            snapshot = _snapshot(client)
+            before = sum(snapshot[i] for i in items)
+            moved = withdraw_bounded_items(client, pos, items, target_total=target, open_attempts=1,
+                                           allow_recovery_access=False, require_plain_feed=True)
+            after = _snapshot(client)
+            return (not getattr(client, "_storage_survival_abort", False)
+                    and moved >= 0 and sum(after[i] for i in items) == before + moved)
+    return True
+
+
+def _pick(client):
+    try:
+        return (crafting_workstation.reuse_table(client) is True
+                and crafting_grid.craft_catalog_recipe(client, STONE))
+    finally:
+        inventory._safe_close_screen(client, "escape kit")
+
+
+def _restock(client, state, pack):
+    from ..automator.charcoal_wood import gather_charcoal_logs
+
+    anchor = _base_anchor(state)
+    if not _home(client, anchor):
+        return _report(pack, "unsafe_or_away")
+    missing = 2 - pack["picks"]
+    stone = BLOCKS + missing * 3
+    batches = max(0, ceil((HANDLES + 2 * missing - pack[STICK]) / 4))
+    boards = BOARDS + 2 * batches + (0 if pack[TABLE] else 4)
+    if pack[COBBLE] < stone:
+        if not _fetch(client, state, anchor, [COBBLE], stone):
+            return _report(pack, "stone_transfer_unverified")
+        pack = _snapshot(client)
+        if pack[COBBLE] < stone:
+            return _report(pack, "insufficient_stone")
+    if pack["planks"] + 4 * pack["logs"] < boards:
+        if not _fetch(client, state, anchor, PLANK_ITEMS, boards):
+            return _report(pack, "plank_transfer_unverified")
+        pack = _snapshot(client)
+        wanted = ceil((boards - pack["planks"]) / 4) - pack["logs"]
+        if wanted > 0 and _home(client, anchor):
+            gather_charcoal_logs(client, state, wanted, anchor)
+            pack = _snapshot(client)
+
+    # One pass, at most three log crafts, two stick batches, a table and two picks.
+    for _ in range(8):
+        if not pack["free"] or not _home(client, anchor):
+            return _report(pack, "full_or_unsafe")
+        if pack["planks"] < boards:
+            log = next((item for item in LOG_TO_PLANKS if pack[item]), None)
+            if not log:
+                return _report(pack, "insufficient_wood")
+            item, amount = LOG_TO_PLANKS[log], 4
+            made = crafting_grid.craft_planks(client, item)
+        elif batches:
+            item, amount = STICK, 4
+            made = pearl_ascent._craft_recovery_sticks(client, pack)
+            batches -= 1
+            boards -= 2
+        elif not pack[TABLE]:
+            item, amount = TABLE, 1
+            made = crafting_grid.craft_table(client)
+            boards -= 4
+        elif pack["picks"] < 2:
+            item, amount = "picks", 1
+            made = _pick(client)
+        else:
+            break
+        after = _snapshot(client)
+        if not made or after[item] != pack[item] + amount:
+            return _report(after, "unverified_" + item.split(":")[-1])
+        pack = after
+    return _report(pack) if _home(client, anchor) else _report(pack, "unsafe_or_away")
+
+
+def prepare(client, state):
+    """Try bounded home resupply. Never mine for the materials needed to leave a mine."""
+    try:
+        pack = _snapshot(client)
+        if _report(pack):
+            return True
+        if pack["free"] < 3:
+            return _report(pack, "pack_full")
+        return _restock(client, state, pack)
+    except INTERRUPTS:
+        raise
+    except Exception as exc:
+        emit_diagnostic("escape_kit", reason="unverified", error=type(exc).__name__)
+        return False

@@ -209,7 +209,9 @@ def prepare_pick(client) -> bool:
                 _record("pick_replaced", table=table, uses=best[0])
         uses, item, slot = best
         if uses < MINIMUM:
-            _record("insufficient_pick", uses=uses)
+            _record("insufficient_pick", uses=uses, minimum=MINIMUM, free=free,
+                    sticks=counts[STICK], cobblestone=counts[COBBLE], tables=counts[TABLE],
+                    planks=sum(n for name, n in counts.items() if name.endswith("_planks")))
             return False
         return (inventory.select_item(client, item, slot=slot, allow_swap=True)
                 and _stock_hotbar(client))
@@ -233,6 +235,31 @@ def _dry_column(client, start, goal, view):
     return True
 
 
+def _lava_columns(client, start):
+    """Reject a shaft beside lava through the next two climbs, including both caps."""
+    x, y, z = start
+    radius = LEG + 1
+    center = dict(x=x, y=y + radius, z=z)
+    scan = _read(client, "find_blocks", blocks=["minecraft:lava"], center=center,
+                 radius=radius, limit=4096)
+    rows = scan.get("found")
+    if (scan.get("complete") is not True or scan.get("center") != center
+            or scan.get("dimension") != "minecraft:overworld" or not isinstance(rows, list)
+            or type(scan.get("count")) is not int or len(rows) != scan["count"] or len(rows) >= 4096):
+        raise ValueError("invalid lava scan")
+    blocked = set()
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("block") != "minecraft:lava"
+                or any(type(row.get(k)) is not int or abs(row[k] - v) > radius
+                       for k, v in center.items())):
+            raise ValueError("invalid lava position")
+        blocked.update((row["x"] + i, row["z"] + j) for i, j in ((0, 0), *pearl_recovery.SIDES))
+    if (x, z) in blocked:
+        _record("lava_overhead", position=start, nearest_y=min(r["y"] for r in rows
+                if abs(r["x"] - x) + abs(r["z"] - z) <= 1))
+    return blocked
+
+
 def next_leg(client, start, anchor, bounds, landing=None):
     """Return a verified intermediate goal only. The caller owns route safety."""
     from .pearl_egress import _cell, _outside
@@ -244,18 +271,24 @@ def next_leg(client, start, anchor, bounds, landing=None):
     if _cell(_read(client, "get_state")) != start or not prepare_pick(client):
         _record("pick_not_ready", position=start)
         return None
+    try:
+        blocked = _lava_columns(client, start)
+    except ValueError:
+        _record("lava_scan_unverified", position=start)
+        return None
     view = pearl_recovery._view(client, start, LEG + 2)
     previous = getattr(client, "_pearl_egress_last", None)
     goals = [(x + i, y + LEG, z + j) for i, j in ((0, 0), *pearl_recovery.SIDES)]
     goals.sort(key=lambda p: (p == previous, p[::2] != start[::2],
                               math.dist(p, landing) if landing else 0))
     for goal in goals:
-        if not _outside(goal, anchor, bounds) or fenced_hazard(client, goal[0], goal[2]):
+        if (goal[::2] in blocked or not _outside(goal, anchor, bounds)
+                or fenced_hazard(client, goal[0], goal[2])):
             continue
         if _dry_column(client, start, goal, view) and _cell(_read(client, "get_state")) == start:
             _record("dry_leg", position=start, target=goal)
             return goal
-    goal = _side_leg(client, start, anchor, bounds, landing)
+    goal = _side_leg(client, start, anchor, bounds, landing, blocked)
     if goal and _cell(_read(client, "get_state")) == start:
         client._pearl_side_from = start
         _record("side_leg", position=start, target=goal)
@@ -273,7 +306,7 @@ def _dry(client, cells):
         raise
 
 
-def _side_leg(client, start, anchor, bounds, landing):
+def _side_leg(client, start, anchor, bounds, landing, blocked):
     """Tunnel a few blocks sideways in dry rock to a column with a dry shaft.
 
     Live A1 2026-12-18: a lake sat four blocks above the climb, in every
@@ -290,14 +323,18 @@ def _side_leg(client, start, anchor, bounds, landing):
             cx, cz = x + i * k, z + j * k
             # Tunnel cell, its cap, and the walls on both sides of the bore.
             walls = [(cx + j * s, h, cz + i * s) for s in (-1, 1) for h in (y, y + 1)]
-            if not _dry(client, [(cx, h, cz) for h in (y - 1, y, y + 1, y + 2)] + walls):
+            if (not _dry(client, [(cx, h, cz) for h in (y - 1, y, y + 1, y + 2)] + walls)
+                    or pearl_recovery._block(client, (cx, y - 1, cz)) not in ROCK):
                 break
             goal = (cx, y, cz)
-            if (k not in SIDE or not _outside(goal, anchor, bounds) or fenced_hazard(client, cx, cz)
+            if (k not in SIDE or (cx, cz) in blocked or not _outside(goal, anchor, bounds)
+                    or fenced_hazard(client, cx, cz)
                     or (back and math.dist(goal, back) < math.dist(start, back))):
                 continue
             shaft = [(cx + a, h, cz + b) for h in range(y + 2, y + LEG + 3)
                      for a, b in ((0, 0), *pearl_recovery.SIDES)]
-            if _dry(client, shaft):
+            # Removing the last tunnel block also exposes its forward face.
+            front = [(cx + i, h, cz + j) for h in (y, y + 1)]
+            if _dry(client, front) and _dry(client, shaft):
                 return goal
     return None
