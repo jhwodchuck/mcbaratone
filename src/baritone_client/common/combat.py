@@ -5,7 +5,7 @@ Combat utilities - Mob engagement, retreat logic, and healing.
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
-from . import combat_telemetry, pen_guard
+from . import combat_telemetry, pen_guard, pearl_watch_guard
 from .food_recovery import (
     bounded_exploration_origin,
     collect_edible_drop,
@@ -1482,6 +1482,7 @@ def defend_or_flee(
     from .buried_creeper import check_buried_creeper
     from .ranged_defense import shoot_instead_of_evading
     decision = hold_alerts(client, decision, state, assessments)
+    decision = pearl_watch_guard.hold_watch(client, decision, snapshot, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
         decision = check_villager_descent(client, decision, snapshot, assessments)
@@ -1580,6 +1581,8 @@ def defend_or_flee(
                 client,
                 assess_threats(latest["entities"], latest["player"]),
             )
+            if pearl_watch_guard.incidental(client, latest, updated, target=primary.entity):
+                return False
             if updated:
                 escape_target = updated[0].entity
         escaped = run_away(client, escape_target)

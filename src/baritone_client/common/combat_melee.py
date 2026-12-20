@@ -434,6 +434,11 @@ def execute_safe_combat(
                 time.sleep(0.05)
                 continue
 
+        if distance >= 4.5 and api.pearl_watch_guard.incidental(client, snapshot, target=target):
+            from .combat_intent import current_combat_intent
+            intent = current_combat_intent(client)
+            if intent and intent.purpose == "hostile_defense" and intent.authorizes(target):
+                return finish("pearl_watch_hold")
         if stationary_pursuit_refused(client, distance, target, state):
             client.transport.dispatch("cancel", {})
             return finish("cornered_pursuit_refused")

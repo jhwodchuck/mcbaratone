@@ -417,7 +417,9 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
         else:
             center, reason = _refuge(client, state, hunt, deadline, local_only=local_only)
             if center:
-                reason = _watch(client, center, hunt, target_count, deadline)
+                from .pearl_watch_guard import guard_watch
+                with guard_watch(client, center, pearl_shelter.covered):
+                    reason = _watch(client, center, hunt, target_count, deadline)
         final = count_item(client, PEARL)
     except (PlayerDeathDetected, SurvivalRecoveryRequired, ProgressRecoveryRequired,
             IncrementalProgressRequired, PacingHoldRequired) as exc:
