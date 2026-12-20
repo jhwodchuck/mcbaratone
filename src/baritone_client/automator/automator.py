@@ -335,16 +335,8 @@ class EndGameAutomator:
 
 
     def run(self, resume: bool = True, *, max_postgame_iterations: Optional[int] = None) -> bool:
-        """
-        Run the automation loop.
-        
-        Args:
-            resume: Whether to attempt checkpoint resumption
-            
-        Returns:
-            True if the terminal city objective is verified, False if stopped/failed.
-            ``max_postgame_iterations`` is a test/one-shot seam; normal runs
-            remain in postgame until ``stop()`` is called externally.
+        """Resume if requested and run until stopped or terminal city verification.
+        Only tests or one-shot runs should bound postgame iterations.
         """
         self._running = True
         

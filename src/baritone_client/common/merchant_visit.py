@@ -231,15 +231,16 @@ def transact(client, villager, book, target, guard, checkpoint):
                 if _check(client, entity)["level"] != observed["level"]:
                     raise ValueError("level_changed")
                 current_pack, _, fresh = pack(client)
+                hotbar = fresh["selected_slot"]
+                if not market.natural(hotbar) or hotbar >= 9 or not any(
+                        r["slot"] == hotbar and _empty(r) for r in fresh["inventory"]):
+                    raise ValueError("invalid_hotbar")
                 if current_pack != before or any(
                         r["id"] == order.payment and r.get("plain_for_feed") is not True for r in fresh["inventory"]):
                     raise ValueError("inventory_changed")
             except Exception:
                 book.pop("pending")
                 raise
-            hotbar = fresh["selected_slot"]
-            if not market.natural(hotbar) or hotbar >= 9:
-                raise ValueError("invalid_hotbar")
             try:
                 _select(client, order, sync, hotbar)
                 guard()

@@ -122,6 +122,8 @@ class Bridge:
                         world_time=self.tick)
         if route == "get_inventory":
             raw = dict(pack(16), selected_slot=0)
+            if self.opened and self.fault == "hotbar":
+                raw["selected_slot"] = 10
             for index, (item, count) in enumerate(self.counts.items(), 9):
                 if count:
                     raw["inventory"][index].update(id=item, count=count, plain_for_feed=self.fault != "custom")
@@ -256,7 +258,7 @@ def test_interrupted_return_resumes_only_home_leg(run):
     assert "trip" not in state.custom_data[trading.KEY] and bridge.loc == HOME and bridge.trades == 1
 
 
-@pytest.mark.parametrize("fault", ["custom", "baby", "blind", "sold", "wrong_level", "changed", "occupied"])
+@pytest.mark.parametrize("fault", ["custom", "baby", "blind", "sold", "wrong_level", "changed", "occupied", "hotbar"])
 def test_no_unsafe_payment(run, fault):
     client, state, bridge, events = run
     bridge.fault = fault
