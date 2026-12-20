@@ -201,9 +201,13 @@ def _coords(values):
     return tuple(map(floor, values))
 
 
-def sites(client, anchor, visited, *, target=None):
+def sites(client, anchor, visited, *, target=None, warped=False, state=None):
     """Return up to three distinct feet goals. The caller controls weather and hunting time."""
     try:
+        if warped is True:
+            from .warped_shelter import survey
+
+            return survey(client, _coords(anchor), visited, state, _coords(target) if target is not None else None)
         state = _read(client, "get_state")
         dim = state["dimension"]
         nether = dim == NETHER

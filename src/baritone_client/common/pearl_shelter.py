@@ -29,8 +29,8 @@ def _point(p):
     return None
 
 
-def saved_center(state):
-    plan = state.custom_data.get("pearl_shelter")
+def saved_center(state, *, warped=False):
+    plan = state.custom_data.get("warped_pearl_shelter" if warped is True else "pearl_shelter")
     return _point(plan.get("center")) if isinstance(plan, dict) else None
 
 
@@ -83,10 +83,14 @@ def _here(client):
     return None
 
 
-def covered(client, center):
+def covered(client, center, *, warped=False):
     """Combat requires a fresh 5x5 roof and the bot standing in its center."""
     try:
         center = _point(center)
+        if warped is True:
+            from .warped_shelter import covered as warped_covered
+
+            return bool(center and warped_covered(client, center))
         return bool(center and _here(client) == center and _complete(_view(client, 3), center))
     except INTERRUPTS:
         raise
@@ -248,7 +252,7 @@ def _block(client, cell):
     return data["id"]
 
 
-def _place(client, target, face, stand, item):
+def _place(client, target, face, stand, item, *, warped=False):
     x, y, z = target
     support = x - int(face == "east"), y - int(face == "up"), z - int(face == "south")
 
@@ -258,6 +262,10 @@ def _place(client, target, face, stand, item):
         return False
 
     def check():
+        if warped is True:
+            from .warped_shelter import safety_failure
+
+            return safety_failure(client, stand)
         live = _read(client, "get_state")
         if not build_window(live):
             raise _BuildWindowClosed
@@ -281,7 +289,13 @@ def _place(client, target, face, stand, item):
             if not inventory.select_item(client, item, allow_swap=True):
                 return refuse("material_selection_unverified", item=item)
             support_block, target_block = _block(client, support), _block(client, target)
-            if support_block not in GROUND or target_block not in AIR:
+            if warped is True:
+                from .warped_shelter import FLOOR
+
+                solid = FLOOR | set(MATERIALS)
+            else:
+                solid = GROUND
+            if support_block not in solid or target_block not in AIR:
                 return refuse("placement_geometry_changed", support_block=support_block, target_block=target_block)
             failure = check()
             if failure:
@@ -361,8 +375,12 @@ def _choose(blocks, center, saved, home, diagnostics=None):
     return best or (None, [], [])
 
 
-def prepare(client, state, center, *, fixed_site=False):
+def prepare(client, state, center, *, fixed_site=False, warped=False):
     """Return only a physically occupied, freshly verified refuge."""
+    if warped is True:
+        from .warped_shelter import prepare as warped_prepare
+
+        return warped_prepare(client, state, center, fixed_site=fixed_site)
     placed = trimmed = 0
     diagnostics = {}
     step = {}
