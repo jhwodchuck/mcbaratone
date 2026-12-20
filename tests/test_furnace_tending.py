@@ -348,3 +348,22 @@ def test_iron_restock_refuses_a_larger_custom_fuel_stack(monkeypatch):
     assert result.problem == "iron ingredients unverified"
     assert not result.loaded and not result.fuelled
     assert kitchen.carried(wood) == 28 and kitchen.carried(RAW) == 6
+
+
+def test_iron_restock_leaves_other_input_and_custom_existing_fuel_alone(monkeypatch):
+    for slot, item in ((0, GOLD), (1, "minecraft:charcoal")):
+        contents = {0: None, 1: None, 2: None}
+        contents[slot] = [item, 1]
+        kitchen = Kitchen(monkeypatch, pack=[(RAW, 4), (COAL, 1)], furnaces={POS: contents})
+
+        def existing(route, payload):
+            result = kitchen.dispatch(route, payload)
+            if route == "get_screen" and slot == 1:
+                result["slots"][1]["plain_for_crafting"] = False
+            return result
+
+        kitchen.client.transport.dispatch = existing
+        visit = furnace_tending.tend_furnace(kitchen.client, POS, load=RAW, output=INGOT, fuel=COAL,
+                                             fuel_budget=3, fuel_floor=4)
+        assert visit.problem == "iron ingredients unverified"
+        assert "smelt_items" not in kitchen.calls and "inventory_click" not in kitchen.calls

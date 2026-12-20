@@ -114,6 +114,8 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
         if load != "minecraft:raw_iron" or fuel_floor < 4:
             return True
         return (len(view) == 39 and set(view) == set(range(39))
+                and (not _count(view[0]) or view[0].get("id") == load)
+                and (not _count(view[1]) or view[1].get("plain_for_crafting") is True)
                 and all(s.get("plain_for_crafting") is True for s in view.values()
                         if _count(s) and s.get("id") in (load, fuel)))
 
