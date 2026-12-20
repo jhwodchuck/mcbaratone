@@ -97,3 +97,33 @@ def test_missing_armor_worn_pick_and_unreadable_damage(monkeypatch):
     pack[0]["damage"] = 123
     del armor[0]["damage"]
     assert kit.gaps(client) is None
+
+
+@pytest.mark.parametrize("free,here,expected", [(9, True, True), (2, True, False), (9, False, False)])
+def test_resume_in_place_only_after_verified_space(setup, monkeypatch, free, here, expected):
+    from baritone_client.common import pearl_shelter
+    from tests.test_pack_pressure import pack
+
+    client, state, calls = setup
+    monkeypatch.setattr(kit, "gaps", lambda _: {})
+    monkeypatch.setattr(kit, "_read", lambda *_: pack(free))
+    monkeypatch.setattr(pearl_shelter, "at_partial_site", lambda *_: here)
+    assert kit.ready_to_hunt(client, state, local_only=True) is expected
+    assert calls == []
+
+
+def test_end_preparation_preserves_local_scope(setup, monkeypatch):
+    from baritone_client.common import pearl_shelter
+    from baritone_client.automator.phases import end_game
+    from tests.test_pack_pressure import pack
+
+    client, state, calls = setup
+    monkeypatch.setattr(kit, "gaps", lambda _: {})
+    monkeypatch.setattr(kit, "_read", lambda *_: pack(9))
+    monkeypatch.setattr(pearl_shelter, "at_partial_site", lambda *_: True)
+    monkeypatch.setattr(pearl_armor, "prepare_home_armor", lambda *_: True)
+    monkeypatch.setattr(end_game, "count_item", lambda c, item: 6 if item.endswith("rod") else 0)
+    monkeypatch.setattr(end_game, "withdraw_required_from_catalog", lambda *a, **kw: pytest.fail("chest tour"))
+    monkeypatch.setattr(end_game, "hunt_endermen", lambda *a, **kw: calls.append(kw["local_only"]))
+    assert not end_game.WorldUnlockHandler()._craft_eyes(client, state, None)
+    assert calls == [True]

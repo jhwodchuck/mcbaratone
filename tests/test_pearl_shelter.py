@@ -365,3 +365,82 @@ def test_damaged_roof_cannot_be_revisited_as_complete_at_night(world, monkeypatc
     assert world._pearl_build_stop == "await_daylight"
     assert world.state.custom_data["pearl_shelter"]["complete"] is False
     assert len(world.placed) == 29
+
+
+@pytest.mark.parametrize("conflict", ["controls_busy", "path_calculating", "using_item"])
+def test_short_control_conflict_resumes_partial_roof_once(world, monkeypatch, conflict):
+    from contextlib import nullcontext
+
+    events, locks, clicks, selected = [], [], [], []
+    dispatch = world.dispatch
+
+    def lock(*args, **kwargs):
+        if len(world.placed) == 11:
+            locks.append(True)
+        return nullcontext(conflict != "controls_busy" or len(locks) != 1)
+
+    def observe(route, params):
+        if route == "place_block":
+            clicks.append(tuple(params[k] for k in "xyz"))
+        result = dispatch(route, params)
+        if route == "get_combat_snapshot" and len(locks) == 1:
+            result["player"]["is_using_item" if conflict == "using_item" else conflict] = True
+        return result
+
+    monkeypatch.setattr(shelter, "exclusive_combat_action", lock)
+    monkeypatch.setattr(shelter, "emit_diagnostic", lambda event, **kw: events.append(kw))
+    monkeypatch.setattr(shelter.inventory, "select_item", lambda c, item, **kw: selected.append(item) or True)
+    monkeypatch.setattr(world, "dispatch", observe)
+    assert shelter.prepare(world, world.state, CENTER) == CENTER
+    assert len(locks) == 2 and len(selected) == len(clicks) == len(set(clicks)) == 29
+    assert events[0]["reason"] == "placement_wait" and events[0]["detail"] == conflict
+    assert events[0]["target"] == clicks[11]
+
+
+@pytest.mark.parametrize("issue", ["busy", "moved", "threat", "night", "missing", "after_selection", "rejected"])
+def test_placement_rechecks_before_click_and_never_repeats_input(world, monkeypatch, issue):
+    from contextlib import nullcontext
+
+    dispatch = world.dispatch
+    events, locks, clicks, selected = [], [], [], []
+
+    def lock(*args, **kwargs):
+        locks.append(True)
+        if len(locks) > 1 and issue == "moved":
+            world.pos = (1, 64, 1)
+        return nullcontext(len(locks) > 1 and issue != "busy")
+
+    def observe(route, params):
+        if route == "place_block":
+            clicks.append(True)
+            return {"accepted": True}
+        data = dispatch(route, params)
+        if route == "get_state" and issue == "night":
+            data["world_time"] = 12000
+        if route == "get_combat_snapshot":
+            if issue == "missing":
+                del data["player"]["path_calculating"]
+            if issue == "after_selection" and selected:
+                data["player"]["is_using_item"] = True
+            if issue == "threat":
+                data["entities"] = [dict(type="minecraft:zombie", id=1, distance=2,
+                                         position=coords((2, 64, 0)), velocity=coords((0, 0, 0)))]
+                data["count"] = 1
+        return data
+
+    monkeypatch.setattr(shelter, "exclusive_combat_action", lock)
+    monkeypatch.setattr(shelter, "emit_diagnostic", lambda event, **kw: events.append(kw))
+    monkeypatch.setattr(shelter.inventory, "select_item", lambda c, item, **kw: selected.append(item) or True)
+    monkeypatch.setattr(world, "dispatch", observe)
+    if issue == "night":
+        with pytest.raises(shelter._BuildWindowClosed):
+            shelter._place(world, (1, 64, 0), "up", CENTER, STONE)
+    else:
+        assert not shelter._place(world, (1, 64, 0), "up", CENTER, STONE)
+    assert len(locks) == (3 if issue == "busy" else 2)
+    assert len(selected) == int(issue in ("after_selection", "rejected"))
+    assert len(clicks) == int(issue == "rejected")
+    if issue == "threat":
+        assert "zombie" in events[-1]["detail"]
+    elif issue == "busy":
+        assert events[-1]["detail"] == "controls_busy"

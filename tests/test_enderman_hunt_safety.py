@@ -438,7 +438,8 @@ def test_partial_build_progress_resets_failures_then_invalid_ground_retires(monk
         c._pearl_build_progress = 4
         c._pearl_build_stop = "placement_unverified"
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", build)
-    enderman_hunt.hunt_endermen(client, state=state, timeout=60)
+    with pytest.raises(enderman_hunt.PacingHoldRequired, match="shelter advanced"):
+        enderman_hunt.hunt_endermen(client, state=state, timeout=60)
     assert state.custom_data["pearl_scout"]["deferred"] == 0
     assert state.custom_data["pearl_shelter"]["center"] == [3, 40, 3]
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare",
@@ -577,3 +578,78 @@ def test_verified_roof_can_be_revisited_at_night(monkeypatch, quiet_recovery):
     state = SimpleNamespace(custom_data={"pearl_shelter": {"center": list(goal), "complete": True}})
     hunt = SimpleNamespace(record=lambda *a, **k: None)
     assert enderman_hunt._refuge(client, state, hunt, enderman_hunt.time.time() + 90) == (goal, "ready")
+
+
+def test_verified_construction_holds_are_bounded_and_record_final_counts(monkeypatch, quiet_recovery):
+    from copy import deepcopy
+    from baritone_client.common import pearl_telemetry
+
+    client = SimpleNamespace(transport=HuntTransport())
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3], "complete": False}})
+    ends = []
+    monkeypatch.setattr(pearl_telemetry, "emit_diagnostic", lambda event, **kw:
+                        ends.append(kw) if event == "pearl_hunt_end" else None)
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 1)
+
+    def partial(c, s, goal):
+        c._pearl_build_progress = 11
+        c._pearl_build_stop = "placement_unverified"
+
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", partial)
+    for attempt in range(3):
+        with pytest.raises(enderman_hunt.PacingHoldRequired):
+            enderman_hunt.hunt_endermen(client, state=state)
+        assert len(ends) == attempt + 1
+        assert ends[-1]["reason"] == "construction_progress"
+        assert ends[-1]["final"] == 1 and ends[-1]["gained"] == 0
+        state = deepcopy(state)
+
+    assert enderman_hunt.hunt_endermen(client, state=state) == 1
+    assert ends[-1]["reason"] == "shelter_deferred"
+    assert state.custom_data["pearl_scout"]["deferred"] == 0
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", lambda c, s, goal: goal)
+    monkeypatch.setattr(enderman_hunt, "_watch", lambda *_: "barren")
+    assert enderman_hunt.hunt_endermen(client, state=state) == 1
+    assert "build_holds" not in state.custom_data["pearl_scout"]
+
+
+@pytest.mark.parametrize("changes", [0, False, True, None, -1, "11"])
+def test_idle_or_invalid_build_evidence_consumes_normal_retry(monkeypatch, quiet_recovery, changes):
+    client = SimpleNamespace(transport=HuntTransport(), _pearl_build_progress=4)
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3], "complete": False}})
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 1)
+
+    def idle(c, s, goal):
+        assert c._pearl_build_progress == 0
+        c._pearl_build_progress = changes
+        c._pearl_build_stop = "placement_unverified"
+
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", idle)
+    assert enderman_hunt.hunt_endermen(client, state=state) == 1
+    assert state.custom_data["pearl_scout"]["deferred"] == 1
+    assert "build_holds" not in state.custom_data["pearl_scout"]
+
+
+@pytest.mark.parametrize("case", ["here", "away", "damaged", "complete"])
+def test_local_only_resume_never_rescouts_or_walks_to_another_site(monkeypatch, quiet_recovery, case):
+    client = SimpleNamespace(transport=HuntTransport())
+    center = (1, 40, 0)
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": list(center), "complete": case == "complete"}})
+    hunt = SimpleNamespace(record=lambda *a, **k: None)
+    calls = []
+    monkeypatch.setattr(enderman_hunt, "_travel", lambda *a: pytest.fail("no departure"))
+    monkeypatch.setattr(enderman_hunt.pearl_sites, "sites", lambda *a, **kw: pytest.fail("no survey"))
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "_here", lambda c: (20, 40, 0) if case == "away" else (0, 40, 0))
+
+    def prepare(c, s, goal, *, fixed_site):
+        assert fixed_site and goal == center
+        calls.append(goal)
+        if case == "damaged":
+            c._pearl_build_stop = "no_clear_site"
+            return None
+        return center
+
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", prepare)
+    result, _ = enderman_hunt._refuge(client, state, hunt, enderman_hunt.time.time() + 60, local_only=True)
+    assert result == (center if case == "here" else None)
+    assert calls == ([center] if case in ("here", "damaged") else [])

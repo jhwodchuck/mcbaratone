@@ -127,14 +127,17 @@ class WorldUnlockHandler(PhaseHandler):
         bank_requirements = {"minecraft:ender_pearl": pearl_target}
         if plan.rods_missing:
             bank_requirements["minecraft:blaze_rod"] = plan.rods_needed
-        withdraw_required_from_catalog(
-            client,
-            bank_requirements,
-            state=state,
-            max_containers=3,
-            max_travel_distance=96.0,
-            max_vertical_distance=32.0,
-        )
+        from ...common.pearl_shelter import at_partial_site
+        resume = (not plan.rods_missing and pearls < pearl_target and at_partial_site(client, state))
+        if not resume:
+            withdraw_required_from_catalog(
+                client,
+                bank_requirements,
+                state=state,
+                max_containers=3,
+                max_travel_distance=96.0,
+                max_vertical_distance=32.0,
+            )
         plan, pearls = self._eye_material_needs(client, active_portal)
         if plan.rods_missing:
             return self._blaze_shortfall(state, plan, queue_resupply)
@@ -147,7 +150,11 @@ class WorldUnlockHandler(PhaseHandler):
             from ..pearl_armor import prepare_home_armor
             if not prepare_home_armor(client, state):
                 return False
-            if not self._ensure_combat_readiness(client, state):
+            if resume and not at_partial_site(client, state):
+                resume = False
+            ready = (self._ensure_combat_readiness(client, state, local_only=True) if resume
+                     else self._ensure_combat_readiness(client, state))
+            if not ready:
                 print(
                     "  Pearl hunting deferred until armor, food, and health "
                     "are restored."
@@ -159,7 +166,10 @@ class WorldUnlockHandler(PhaseHandler):
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
-            hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
+            if resume:
+                hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state, local_only=True)
+            else:
+                hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
             if plan.rods_missing:
                 return self._blaze_shortfall(state, plan, queue_resupply)
@@ -210,11 +220,11 @@ class WorldUnlockHandler(PhaseHandler):
         return False
 
     @staticmethod
-    def _ensure_combat_readiness(client, state: StateManager) -> bool:
+    def _ensure_combat_readiness(client, state: StateManager, *, local_only=False) -> bool:
         """Rearm locally and let the scheduler handle iron shortfalls."""
         from ..pearl_armor_kit import ready_to_hunt
 
-        return ready_to_hunt(client, state)
+        return ready_to_hunt(client, state, local_only=local_only)
 
     def _record_eyes_ready(
         self,

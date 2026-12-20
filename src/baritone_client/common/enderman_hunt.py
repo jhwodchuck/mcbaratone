@@ -22,6 +22,8 @@ _ENDERMAN_MIN_HEALTH = 12.0
 # Natural regeneration stops entirely below 18 food, so a hunt started under it
 # cannot heal from the fight it is about to start.
 _ENDERMAN_MIN_FOOD = 18
+# A damaged roof or regrowing plants must not buy unlimited free retries.
+_MAX_BUILD_HOLDS = 3
 
 
 def _enderman_safety_tick(client) -> bool:
@@ -179,10 +181,15 @@ def _resume(state, record, anchor, hunt):
     return None
 
 
-def _refuge(client, state, hunt, deadline):
+def _refuge(client, state, hunt, deadline, *, local_only=False):
     anchor = _position(_live(client))
     record = state.custom_data.setdefault("pearl_scout", {})
-    saved = _resume(state, record, anchor, hunt)
+    if local_only:
+        if not pearl_shelter.at_partial_site(client, state):
+            return None, "left_site"
+        saved = pearl_shelter.saved_center(state)
+    else:
+        saved = _resume(state, record, anchor, hunt)
     visited = {tuple(p) for p in record.get("misses", []) if isinstance(p, list)
                and len(p) == 3 and all(type(n) is int for n in p)}
     queue = [saved] if saved else []
@@ -199,6 +206,8 @@ def _refuge(client, state, hunt, deadline):
         if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
             return None, "await_daylight"
         if not queue:
+            if local_only:
+                return None, "site_deferred"
             from .inventory import get_inventory
 
             blocks = get_inventory(client)
@@ -228,7 +237,12 @@ def _refuge(client, state, hunt, deadline):
             return None, "safety_stop"
         if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
             return None, "await_daylight"
-        result = _travel(client, goal, hunt, deadline)
+        if local_only:
+            if not pearl_shelter.at_partial_site(client, state):
+                return None, "left_site"
+            result = "nearby"
+        else:
+            result = _travel(client, goal, hunt, deadline)
         if result == "unsafe":
             _miss(record, goal)
             if goal == saved:
@@ -259,12 +273,14 @@ def _refuge(client, state, hunt, deadline):
             record["interruptions"] = 0
             client._pearl_build_progress = 0
             client._pearl_build_stop = None
-            center = pearl_shelter.prepare(client, state, goal)
+            center = (pearl_shelter.prepare(client, state, goal, fixed_site=True) if local_only
+                      else pearl_shelter.prepare(client, state, goal))
             if center:
                 record["misses"] = [p for p in record.get("misses", []) if p != list(center)]
                 if saved != center:
                     record["dry"] = 0
                 record["deferred"] = 0
+                record.pop("build_holds", None)
                 hunt.record("shelter_use", position=center, reason="reused" if saved == center else "ready")
                 return center, "ready"
             partial = pearl_shelter.saved_center(state)
@@ -272,10 +288,19 @@ def _refuge(client, state, hunt, deadline):
             if reason == "await_daylight":
                 return None, reason
             if partial and math.dist(partial, goal) <= 5:
-                if client._pearl_build_progress:
+                # prepare resets this counter each visit and increments it only
+                # after observing the changed block. Keep the retry budget across
+                # checkpoint reloads and site rotation until cover is verified.
+                changes = client._pearl_build_progress
+                holds = record.get("build_holds", 0)
+                if (type(changes) is int and changes > 0
+                        and state.custom_data["pearl_shelter"].get("complete") is False):
                     record.update(deferred=0, dry=0)
                     hunt.record("construction_progress", position=partial,
-                                reason=f"{client._pearl_build_progress} changes before {reason}")
+                                reason=f"{changes} changes before {reason}")
+                    if type(holds) is int and 0 <= holds < _MAX_BUILD_HOLDS:
+                        record["build_holds"] = holds + 1
+                        return None, "construction_progress"
                     return None, "shelter_deferred"
                 record["deferred"] = record.get("deferred", 0) + 1
                 if reason != "no_clear_site" and record["deferred"] < 3:
@@ -355,7 +380,7 @@ def _watch(client, center, hunt, target, deadline):
     return "timeout"
 
 
-def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=None) -> int:
+def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=None, local_only=False) -> int:
     """Collect a total inventory target. A hunt never enters another dimension."""
     state = state if state is not None else SimpleNamespace(custom_data={})
     initial = count_item(client, PEARL)
@@ -372,7 +397,7 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
         elif not _enderman_safety_tick(client):
             reason = "safety_stop"
         else:
-            center, reason = _refuge(client, state, hunt, deadline)
+            center, reason = _refuge(client, state, hunt, deadline, local_only=local_only)
             if center:
                 reason = _watch(client, center, hunt, target_count, deadline)
         final = count_item(client, PEARL)
@@ -390,6 +415,8 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
     elif reason in ("barren", "dawn", "timeout"):
         record["dry"] = record.get("dry", 0) + 1
     hunt.finish(final, reason)
+    if reason == "construction_progress" and final < target_count:
+        raise PacingHoldRequired("pearl shelter advanced, recheck partial cover")
     if reason == "await_daylight":
         raise PacingHoldRequired("pearl shelter construction needs clear daylight")
     logger.info("Enderman hunt stopped (%s), %d/%d pearls held", reason, final, target_count)
