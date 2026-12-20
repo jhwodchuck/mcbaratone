@@ -192,6 +192,12 @@ def _refuge(client, state, hunt, deadline):
     for _ in range(6):
         if time.time() >= deadline:
             return None, "timeout"
+        # A remembered roof may be approached at night but must pass prepare()
+        # again. Never leave for an exposed construction site near dusk.
+        reuse = (queue and queue[0] == saved and
+                 state.custom_data.get("pearl_shelter", {}).get("complete") is True)
+        if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
+            return None, "await_daylight"
         if not queue:
             from .inventory import get_inventory
 
@@ -220,6 +226,8 @@ def _refuge(client, state, hunt, deadline):
         goal = queue.pop(0)
         if not _enderman_safety_tick(client):
             return None, "safety_stop"
+        if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
+            return None, "await_daylight"
         result = _travel(client, goal, hunt, deadline)
         if result == "unsafe":
             _miss(record, goal)
@@ -261,6 +269,8 @@ def _refuge(client, state, hunt, deadline):
                 return center, "ready"
             partial = pearl_shelter.saved_center(state)
             reason = client._pearl_build_stop
+            if reason == "await_daylight":
+                return None, reason
             if partial and math.dist(partial, goal) <= 5:
                 if client._pearl_build_progress:
                     record.update(deferred=0, dry=0)
@@ -274,6 +284,13 @@ def _refuge(client, state, hunt, deadline):
                 state.custom_data.pop("pearl_shelter", None)
                 record.update(deferred=0, dry=0)
                 hunt.record("site_deferred", position=partial, reason=reason or "no progress")
+                if reason == "no_clear_site":
+                    visited.update((partial, goal))
+                    queue.clear()
+                    saved = None
+                    if not _enderman_safety_tick(client):
+                        return None, "safety_stop"
+                    continue
                 return None, "site_deferred"
             if reason and reason != "no_clear_site":
                 return None, reason
@@ -373,5 +390,7 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
     elif reason in ("barren", "dawn", "timeout"):
         record["dry"] = record.get("dry", 0) + 1
     hunt.finish(final, reason)
+    if reason == "await_daylight":
+        raise PacingHoldRequired("pearl shelter construction needs clear daylight")
     logger.info("Enderman hunt stopped (%s), %d/%d pearls held", reason, final, target_count)
     return final

@@ -266,3 +266,57 @@ def test_compact_dark_alternative_uses_remaining_probe():
     client.change = terrain
     assert survey.sites(client, ANCHOR, set()) == chosen
     assert chosen and client.calls.count("get_block") == 9
+
+
+@pytest.mark.parametrize("dx,dy,dz,block", [
+    (2, 3, 2, "minecraft:oak_leaves"), (-3, 3, -1, "minecraft:birch_leaves"),
+    (-3, 2, -2, "minecraft:oak_log"), (1, 2, -1, "minecraft:vine"),
+    (2, 1, 0, "minecraft:grass_block"), (0, 3, 2, "minecraft:water"),
+    (-2, 1, 2, "minecraft:lava"), (2, 3, -2, "minecraft:flowering_azalea_leaves"),
+])
+def test_obstructed_footprint_never_returns_as_waypoint(dx, dy, dz, block):
+    client = World()
+    pads = []
+
+    def terrain(route, data, params):
+        if route != "find_blocks":
+            return
+        assert block in params["blocks"]
+        x, y, z = (params["center"][k] for k in "xyz")
+        pads.append((x, y + 1, z))
+        data["found"] = [dict(x=x+i, y=y, z=z+j, block="minecraft:grass_block") for i, j in survey.PAD]
+        if len(pads) != 2:
+            data["found"].append(dict(x=x+dx, y=y+dy, z=z+dz, block=block))
+
+    client.change = terrain
+    selected = survey.sites(client, ANCHOR, set())
+    assert selected == [pads[1]]
+    assert client.calls.count("find_blocks") == survey.MAX_SCANS
+    assert len(client.calls) <= 55
+
+
+def test_leaves_above_roof_do_not_disqualify_a_pad():
+    client = World()
+
+    def terrain(route, data, params):
+        if route == "find_blocks":
+            x, y, z = (params["center"][k] for k in "xyz")
+            data["found"] = [dict(x=x+i, y=y, z=z+j, block="minecraft:grass_block") for i, j in survey.PAD]
+            data["found"].append(dict(x=x, y=y+4, z=z, block="minecraft:oak_leaves"))
+
+    client.change = terrain
+    assert survey.sites(client, ANCHOR, set())
+
+
+def test_pad_with_roof_outside_scan_is_unverified():
+    client = World()
+
+    def terrain(route, data, params):
+        if route == "find_blocks":
+            x, y, z = (params["center"][k] for k in "xyz")
+            data["found"] = [dict(x=x+i, y=y+survey.RADIUS-2, z=z+j, block="minecraft:grass_block")
+                             for i, j in survey.PAD]
+
+    client.change = terrain
+    assert not survey.sites(client, ANCHOR, set())
+    assert "get_block" not in client.calls

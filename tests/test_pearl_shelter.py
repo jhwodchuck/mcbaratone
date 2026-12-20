@@ -28,7 +28,7 @@ class World:
         self.entities = []
 
     def dispatch(self, route, params):
-        player = dict(block_position=coords(self.pos), dimension="minecraft:overworld",
+        player = dict(world_time=1000, is_raining=False, is_thundering=False, block_position=coords(self.pos), dimension="minecraft:overworld",
                       food_level=20, screen="none", on_fire=False, eyes_in_water=False,
                       has_gui=False, is_using_item=False, path_calculating=False,
                       game_mode="survival", is_on_ground=True, health=20, is_dead=False,
@@ -306,3 +306,62 @@ def test_trim_from_nearby_safe_stand_without_walking_into_grass(world, monkeypat
     monkeypatch.setattr(shelter.navigation, "goto", lambda *a, **kw: pytest.fail("unnecessary walk"))
     assert shelter._trim(world, CENTER, CENTER)
     assert world.trimmed == [CENTER]
+
+
+@pytest.mark.parametrize("change", [
+    {"world_time": 12000}, {"world_time": None}, {"is_raining": True},
+    {"is_thundering": True}, {"is_raining": None}, {"dimension": "minecraft:the_nether"},
+])
+def test_build_window_fails_closed(change):
+    live = dict(world_time=6000, is_raining=False, is_thundering=False, dimension="minecraft:overworld")
+    assert not shelter.build_window({**live, **change})
+
+
+def test_dusk_pauses_partial_roof_and_daylight_resumes(world, monkeypatch):
+    dispatch = world.dispatch
+
+    def changing(route, params):
+        response = dispatch(route, params)
+        if route == "get_state" and world.placed:
+            response["world_time"] = 12000
+        return response
+
+    monkeypatch.setattr(world, "dispatch", changing)
+    assert shelter.prepare(world, world.state, CENTER) is None
+    assert world._pearl_build_stop == "await_daylight"
+    assert len(world.placed) == 1
+    assert world.state.custom_data["pearl_shelter"]["complete"] is False
+    monkeypatch.setattr(world, "dispatch", dispatch)
+    assert shelter.prepare(world, world.state, CENTER) == CENTER
+    assert len(world.placed) == 29
+    monkeypatch.setattr(world, "dispatch", changing)
+    assert shelter.prepare(world, world.state, CENTER) == CENTER
+    assert len(world.placed) == 29
+
+
+def test_storm_during_selection_is_a_pause_not_a_bad_site(world, monkeypatch):
+    dispatch = world.dispatch
+    selected = []
+
+    def observe(route, params):
+        response = dispatch(route, params)
+        if route == "get_state" and selected:
+            response["is_thundering"] = True
+        return response
+
+    monkeypatch.setattr(world, "dispatch", observe)
+    monkeypatch.setattr(shelter.inventory, "select_item", lambda *a, **k: selected.append(True) or True)
+    assert shelter.prepare(world, world.state, CENTER) is None
+    assert selected and not world.placed and world._pearl_build_stop == "await_daylight"
+
+
+def test_damaged_roof_cannot_be_revisited_as_complete_at_night(world, monkeypatch):
+    assert shelter.prepare(world, world.state, CENTER) == CENTER
+    del world.blocks[(0, 66, 0)]
+    dispatch = world.dispatch
+    monkeypatch.setattr(world, "dispatch", lambda route, params: (
+        dict(dispatch(route, params), world_time=16000) if route == "get_state" else dispatch(route, params)))
+    assert shelter.prepare(world, world.state, CENTER) is None
+    assert world._pearl_build_stop == "await_daylight"
+    assert world.state.custom_data["pearl_shelter"]["complete"] is False
+    assert len(world.placed) == 29

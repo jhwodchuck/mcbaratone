@@ -23,6 +23,12 @@ LIMIT = 4096  # Bridge maximum. Smaller limits can silently truncate a complete 
 RADIUS = 15
 OBSTRUCTIONS = ("minecraft:short_grass", "minecraft:leaf_litter", "minecraft:tall_grass", "minecraft:water", "minecraft:lava",
                 "minecraft:fire", "minecraft:cactus", "minecraft:sweet_berry_bush", "minecraft:powder_snow")
+TREES = tuple(f"minecraft:{wood}_{part}" for wood in (
+    "oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak"
+) for part in ("leaves", "log")) + (
+    "minecraft:azalea_leaves", "minecraft:flowering_azalea_leaves", "minecraft:mangrove_roots",
+    "minecraft:vine", "minecraft:azalea", "minecraft:flowering_azalea",
+)
 PAD = [(i, j) for i in range(-2, 3) for j in range(-2, 3)] + [(-3, -1), (-3, -2)]
 
 
@@ -59,7 +65,8 @@ def _base_area(client):
 def _flats(client, center, dim):
     """Find supported surface patches in loaded chunks, never treating omissions as air."""
     origin = dict(zip("xyz", center))
-    scan = _read(client, "find_blocks", blocks=list(FLOORS[dim] + OBSTRUCTIONS), radius=RADIUS, center=origin, limit=LIMIT)
+    requested = FLOORS[dim] + OBSTRUCTIONS + (TREES if dim == OVERWORLD else ())
+    scan = _read(client, "find_blocks", blocks=list(requested), radius=RADIUS, center=origin, limit=LIMIT)
     if scan.get("center") != origin or scan.get("dimension") != dim or scan.get("complete") is not True:
         return []
     found = scan["found"]
@@ -68,35 +75,50 @@ def _flats(client, center, dim):
     cells = {}
     obstacles = {}
     for row in found:
-        if not isinstance(row, dict) or row.get("block") not in FLOORS[dim] + OBSTRUCTIONS:
+        if not isinstance(row, dict) or row.get("block") not in requested:
             raise ValueError("unexpected surface")
         cell = tuple(row[k] for k in "xyz")
         if any(type(n) is not int or abs(n - c) > RADIUS for n, c in zip(cell, center)):
             raise ValueError("invalid coordinates")
-        if row["block"] in OBSTRUCTIONS:
+        if row["block"] not in FLOORS[dim]:
             obstacles[cell] = row["block"]
         else:
             cells[cell] = row["block"]
 
     def pad_cost(x, y, z):
-        # The builder can trim short grass and litter, and rechecks the complete
-        # footprint on arrival. Prioritize a pad over an ordinary waypoint.
+        # A waypoint may lack a complete floor, but never downgrade a known
+        # blocked pad to a waypoint. Include both scaffold columns, the
+        # builder's raised stand and the entire roof in the same scan.
+        complete = True
         count = 0
         for i, j in PAD:
             ground = cells.get((x + i, y, z + j))
             if ground not in FLOORS[OVERWORLD]:
-                return None
-            plant = obstacles.get((x + i, y + 1, z + j))
+                complete = False
+            for height in (2, 3):
+                cell = (x + i, y + height, z + j)
+                if cell in obstacles or cell in cells:
+                    return False, None
+            feet = x + i, y + 1, z + j
+            if feet in cells:
+                return False, None
+            plant = obstacles.get(feet)
             if plant and (plant not in ("minecraft:short_grass", "minecraft:leaf_litter") or ground != "minecraft:grass_block"):
-                return None
+                return False, None
             count += bool(plant)
-        return count
+        return True, count if complete else None
 
     options = []
     for x, y, z in cells:
         if max(abs(x - center[0]), abs(z - center[2])) > RADIUS - 3 or (x, y + 1, z) in obstacles:
             continue
-        cost = pad_cost(x, y, z)
+        cost = None
+        if dim == OVERWORLD:
+            if y + 3 > center[1] + RADIUS:
+                continue
+            possible, cost = pad_cost(x, y, z)
+            if not possible:
+                continue
         if cost is None and not all((x + dx, y, z + dz) in cells and (x + dx, y + 1, z + dz) not in obstacles
                                     for dx, dz in BEARINGS):
             continue
@@ -203,6 +225,10 @@ def sites(client, anchor, visited, *, target=None):
         probes = 0
         for feet in _spread(options):
             if probes >= MAX_PROBES or len(selected) >= MAX_SITES:
+                break
+            if selected and not options[selected[0]][0] and options[feet][0]:
+                # A real pad passed the light and clearance probes. If it
+                # fails on arrival, resurvey before walking to a bare waypoint.
                 break
             if any(_near(feet, old, 9) for old in selected):
                 continue

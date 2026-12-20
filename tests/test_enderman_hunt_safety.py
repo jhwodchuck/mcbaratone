@@ -21,6 +21,7 @@ class HuntTransport:
 
     def __init__(self, *, endermen=None, difficulty="easy"):
         self.calls = []
+        self.tick = 1000
         self.position = {"x": 0, "y": 40, "z": 0}
         self.difficulty = difficulty
         self.health = 20.0
@@ -39,7 +40,8 @@ class HuntTransport:
                 "food_level": self.food,
                 "is_raining": False,
                 "is_on_ground": True,
-                "world_time": 16000,
+                "world_time": self.tick,
+                "is_thundering": False,
             }
         if route == "find_blocks":
             return {
@@ -105,7 +107,10 @@ def quiet_recovery(monkeypatch):
     monkeypatch.setattr("baritone_client.common.inventory.get_inventory", lambda c: {"minecraft:stone": 32})
     monkeypatch.setattr(enderman_hunt.pearl_sites, "sites", lambda *_a, **_k: [(5, 40, 5)])
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "movement_guard", lambda c: nullcontext())
-    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", lambda c, state, goal: goal)
+    def ready(c, state, goal):
+        c.transport.tick = 16000
+        return goal
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", ready)
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "covered", lambda *_: True)
     monkeypatch.setattr(enderman_hunt.pearl_combat, "targets", lambda c: [
         dict(e, uuid="example", distance=4.0, type="minecraft:enderman") for e in c.transport.endermen
@@ -526,3 +531,49 @@ def test_nearby_survey_only_on_grounded_safe_stall(monkeypatch, quiet_recovery, 
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "_here", lambda c: (0, 40, 0))
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "_safe", lambda *_: safe)
     assert enderman_hunt._travel(client, (1, 40, 1), hunt, enderman_hunt.time.time() + 90) == expected
+
+
+@pytest.mark.parametrize("tick", [10500, 16000, 23999])
+def test_delay_uncovered_scouting_without_charging_failure(monkeypatch, quiet_recovery, tick):
+    client = SimpleNamespace(transport=HuntTransport())
+    client.transport.tick = tick
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": [3, 40, 3], "complete": False}})
+    monkeypatch.setattr(enderman_hunt, "count_item", lambda *_: 1)
+    monkeypatch.setattr(enderman_hunt, "_travel", lambda *_: pytest.fail("exposed trip"))
+    with pytest.raises(enderman_hunt.PacingHoldRequired):
+        enderman_hunt.hunt_endermen(client, state=state)
+    assert state.custom_data["pearl_shelter"]["center"] == [3, 40, 3]
+    assert not state.custom_data["pearl_scout"].get("deferred")
+
+
+def test_invalid_saved_roof_resurveys_in_same_hunt(monkeypatch, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    old, new = (3, 40, 3), (13, 40, 10)
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": list(old), "complete": True}})
+    hunt = SimpleNamespace(record=lambda *a, **k: None)
+    visits = []
+
+    def prepare(c, s, goal):
+        visits.append(goal)
+        if goal == old:
+            c._pearl_build_stop = "no_clear_site"
+            return None
+        return goal
+
+    def survey(c, anchor, visited, **kwargs):
+        assert anchor == (0, 40, 0) and old in visited
+        return [old, new]
+
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", prepare)
+    monkeypatch.setattr(enderman_hunt.pearl_sites, "sites", survey)
+    assert enderman_hunt._refuge(client, state, hunt, enderman_hunt.time.time() + 90) == (new, "ready")
+    assert visits == [old, new]
+
+
+def test_verified_roof_can_be_revisited_at_night(monkeypatch, quiet_recovery):
+    client = SimpleNamespace(transport=HuntTransport())
+    client.transport.tick = 16000
+    goal = (3, 40, 3)
+    state = SimpleNamespace(custom_data={"pearl_shelter": {"center": list(goal), "complete": True}})
+    hunt = SimpleNamespace(record=lambda *a, **k: None)
+    assert enderman_hunt._refuge(client, state, hunt, enderman_hunt.time.time() + 90) == (goal, "ready")
