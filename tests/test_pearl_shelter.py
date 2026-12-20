@@ -280,3 +280,29 @@ def test_resume_checks_actual_scaffold_headroom(world):
     previous = list(world.placed)
     assert shelter.prepare(world, world.state, CENTER) is None
     assert world.placed == previous
+
+
+def test_delayed_grass_clear_observed_without_repeating_swing(world, monkeypatch):
+    grass = (1, 64, 1)
+    world.blocks[grass] = "minecraft:short_grass"
+    reads = []
+    dispatch = world.dispatch
+
+    def delayed(route, params):
+        if route == "get_block" and params == coords(grass) and world.trimmed and len(reads) < 5:
+            reads.append(params)
+            return {"loaded": True, "id": "minecraft:short_grass"}
+        return dispatch(route, params)
+
+    monkeypatch.setattr(world, "dispatch", delayed)
+    monkeypatch.setattr(shelter.time, "sleep", lambda *_: None)
+    assert shelter.prepare(world, world.state, CENTER) == CENTER
+    assert len(reads) == 5 and world.trimmed == [grass]
+
+
+def test_trim_from_nearby_safe_stand_without_walking_into_grass(world, monkeypatch):
+    world.pos = (1, 64, 1)
+    world.blocks[CENTER] = "minecraft:short_grass"
+    monkeypatch.setattr(shelter.navigation, "goto", lambda *a, **kw: pytest.fail("unnecessary walk"))
+    assert shelter._trim(world, CENTER, CENTER)
+    assert world.trimmed == [CENTER]

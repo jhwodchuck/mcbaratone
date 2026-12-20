@@ -1,0 +1,183 @@
+"""Home-only equipment recovery for pearl hunts. Mining belongs to the scheduler."""
+
+from ..common import crafting_grid, crafting_workstation, inventory, pearl_recovery
+from ..common.combat import eat_until_hunger
+from ..common.combat_loadout import SHIELD, expedition_shield_status
+from ..common.food_supply import _base_anchor
+from ..common.health_recovery import recover_health
+from ..common.path_lighting import INTERRUPTS, _read
+from ..inventory_evidence import observed_free_slots
+from ..observability import emit_diagnostic
+from . import pack_upkeep, weapon_upkeep
+from .armor_upkeep import ARMOR_PLAN
+
+IRON = "minecraft:iron_ingot"
+RAW = "minecraft:raw_iron"
+KEY = "pearl_gear_resupply"
+
+
+def gaps(client):
+    """Return None on incomplete evidence. Never plan a craft from a missing snapshot."""
+    if not hasattr(client, "transport"):
+        return None
+    data = _read(client, "get_inventory")
+    armor = data.get("armor")
+    if (observed_free_slots(data) is None or not isinstance(armor, list)
+            or len(armor) != 4 or {row.get("slot") for row in armor} != set(range(36, 40))):
+        return None
+    entries = [row for row in data["inventory"] if row["count"]]
+    for tool in entries:
+        if tool["id"].endswith(("_pickaxe", "_sword", "_axe")):
+            maximum, damage = tool.get("max_damage"), tool.get("damage")
+            if type(maximum) is not int or type(damage) is not int or not 0 <= damage < maximum:
+                return None
+    missing = {}
+    for item, cost in ARMOR_PLAN:
+        piece = item.rsplit("_", 1)[1]
+        slot = 44 - inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]
+        row = next(r for r in armor if r["slot"] == slot)
+        if row["count"]:
+            identity = inventory._armor_identity(row["id"])
+            maximum, damage = row.get("max_damage"), row.get("damage")
+            if (not identity or identity[1] != piece or row["count"] != 1
+                    or type(maximum) is not int or type(damage) is not int or not 0 <= damage < maximum):
+                return None
+            uses = maximum - damage
+            if identity[2] >= inventory._ARMOR_RANK["iron"] and uses >= inventory.MIN_COMBAT_ARMOR_DURABILITY:
+                continue
+        missing[item] = cost
+    if not weapon_upkeep.has_usable(entries, "weapon"):
+        missing["minecraft:stone_sword"] = 0
+    if not weapon_upkeep._mining_pickaxe(entries):
+        missing["minecraft:stone_pickaxe"] = 0
+    shield = expedition_shield_status(client)
+    if shield is None:
+        return None
+    if not shield[0] and shield[1] is None:
+        missing[SHIELD] = 1
+    return missing
+
+
+def _craft(client, item):
+    before = inventory.count_item(client, item)
+    try:
+        if not (crafting_workstation.reuse_table(client) is True
+                and crafting_grid.craft_catalog_recipe(client, item)):
+            return False
+    finally:
+        inventory._safe_close_screen(client, "pearl equipment")
+    return inventory.count_item(client, item) == before + 1
+
+
+def _smelt(client, state, anchor, short):
+    """Tend a recorded house furnace, leaving enough boards for recovery."""
+    from ..common import escape_kit
+    from ..common.crafting_stations import run_station
+    from ..common.livestock_food import _xyz
+    from ..common.resources import PLANK_ITEMS
+
+    house = state.custom_data.get("structures", {}).get("starter_house", {})
+    pos = _xyz(house.get("furnace")) if isinstance(house, dict) else None
+    if not pos or not pack_upkeep._at_home(pos, anchor):
+        return
+    pack = escape_kit._snapshot(client)
+    amount = min(pack[RAW], 64)
+    fuel = next((f for f in ("minecraft:coal", "minecraft:charcoal") if pack[f]), None)
+    needed = (2 * amount + 2) // 3
+    if not fuel and amount:
+        target = needed + escape_kit.BOARDS
+        if not escape_kit._fetch(client, state, anchor, PLANK_ITEMS, target):
+            return False
+        pack = escape_kit._snapshot(client)
+        fuel = next((f for f in PLANK_ITEMS if pack[f] >= target), None)
+    if escape_kit._home(client, anchor):
+        visit = run_station(client, "furnace", action="tend", position=pos,
+                            load=RAW, output=IRON, fuel=fuel, fuel_budget=needed,
+                            fuel_floor=escape_kit.BOARDS)
+        emit_diagnostic("pearl_armor", reason="home_smelting", needed=short, loaded=visit.loaded,
+                        collected=visit.collected.get(IRON, 0), problem=visit.problem)
+        return visit.slots_verified
+
+
+def _replenish(client, state, anchor, missing):
+    from ..common import escape_kit
+    from ..common.resources import PLANK_ITEMS
+
+    if "minecraft:stone_pickaxe" in missing or "minecraft:stone_sword" in missing:
+        if not escape_kit.prepare(client, state):
+            return
+    if "minecraft:stone_sword" in missing:
+        if not escape_kit._home(client, anchor) or not _craft(client, "minecraft:stone_sword"):
+            return
+    needed = sum(missing.values())
+    if needed and inventory.count_item(client, IRON) < needed:
+        if not escape_kit._fetch(client, state, anchor, [IRON], needed):
+            return
+        short = needed - inventory.count_item(client, IRON)
+        if short > 0 and escape_kit._home(client, anchor):
+            if _smelt(client, state, anchor, short) is False:
+                return
+    for item, cost in missing.items():
+        if not cost or cost > inventory.count_item(client, IRON):
+            continue
+        if item == SHIELD and not escape_kit._fetch(client, state, anchor, PLANK_ITEMS, 6 + escape_kit.BOARDS):
+            return
+        if not escape_kit._home(client, anchor):
+            return
+        current = gaps(client)
+        if current is None:
+            return
+        if item in current:
+            if not _craft(client, item):
+                return
+            inventory.equip_best_armor(client)
+
+
+def _hold(reason, missing=None):
+    emit_diagnostic("pearl_armor", reason=reason, missing=missing)
+    return False
+
+
+def ready_to_hunt(client, state):
+    """Try one bounded rearm, then yield to managed replenishment if still short."""
+    from ..common import escape_kit
+    from .pearl_supplies import top_up
+    from .phases.nether_prep import NetherAndBlazeHandler
+
+    if pearl_recovery._pending(client):
+        return _hold("recovery_pending")
+    try:
+        if not eat_until_hunger(client, minimum_food=18) or not recover_health(
+                client, minimum_health=18.0, timeout=60.0):
+            return _hold("health_or_food")
+        inventory.equip_best_armor(client)
+        missing = gaps(client)
+        if missing is None:
+            return _hold("kit_unverified")
+        if missing:
+            state.custom_data[KEY] = True
+            anchor = _base_anchor(state)
+            if not anchor or not escape_kit._home(client, anchor):
+                return _hold("resupply_away_or_unsafe", missing)
+            # The ten-slot rule applies to travel. Allow a local repair with
+            # less room so the new pick can help restore a functioning base.
+            if (not pack_upkeep.prepare_departure(client, state)
+                    and (observed_free_slots(_read(client, "get_inventory")) or 0) < 3):
+                return _hold("resupply_pack_full", missing)
+            _replenish(client, state, anchor, missing)
+            missing = gaps(client)
+            if missing is None or missing:
+                return _hold("managed_resupply_needed", missing)
+        state.custom_data.pop(KEY, None)
+        top_up(client, state)
+        if not pack_upkeep.prepare_departure(client, state):
+            state.custom_data["pearl_return_for_space"] = True
+            return _hold("departure_pack_full")
+        state.custom_data.pop("pearl_return_for_space", None)
+        if gaps(client) != {} or not NetherAndBlazeHandler._nether_loadout_ready(client):
+            return _hold("departure_kit_changed")
+        return True
+    except INTERRUPTS:
+        raise
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError) as exc:
+        return _hold("kit_unverified", type(exc).__name__)

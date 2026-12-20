@@ -38,6 +38,9 @@ class Bot(FakeWorld):
 @pytest.fixture
 def bot(monkeypatch):
     w = Bot()
+    monkeypatch.setattr("baritone_client.automator.mining_departure.prepare_reserve", lambda *_: "")
+    monkeypatch.setattr("baritone_client.common.mining_reserve._select_working", lambda *_: True)
+    monkeypatch.setattr("baritone_client.common.mining_reserve.check_after_use", lambda *_: None)
     monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
                         lambda *_a: SimpleNamespace(list_containers=lambda: []))
     monkeypatch.setattr("baritone_client.common.navigation.goto", w.goto)

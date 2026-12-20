@@ -1,0 +1,130 @@
+"""End preparation must recover between attempts without hiding durable progress."""
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from baritone_client.automator import adaptive_scheduler as scheduler, mining_gates
+from baritone_client.automator import progress_control, unlock_recovery as recovery
+from baritone_client.automator.local_opportunity import LocalOpportunity, OpportunityKind as Kind
+from baritone_client.automator.state_manager import Phase
+from tests.test_adaptive_scheduler import _post_food_planner, _signals, _state
+
+
+@pytest.fixture
+def world(monkeypatch):
+    monkeypatch.setenv("MC_FLEET_ROLE", "balanced")
+    state = _state({"base_location": [0, 64, 0]})
+    planner = _post_food_planner()
+    planner.restore([*planner.completed_phases(), Phase.NETHER_AND_BLAZE])
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *a, **k: {}))
+    bot = scheduler.AdaptiveScheduler(client, None, state)
+    w = SimpleNamespace(state=state, client=client, planner=planner, scheduler=bot,
+                        executor=SimpleNamespace(interruption_reason=None),
+                        obj=planner._by_phase[Phase.WORLD_UNLOCK], events=[], now=1000, jobs={})
+    w.signals = _signals(free_pack_slots=12, inventory={"minecraft:bread": 48, "minecraft:blaze_rod": 6})
+    monkeypatch.setattr(bot, "observe", lambda: w.signals)
+    monkeypatch.setattr(bot, "run_local_opportunity", lambda j: scheduler.OpportunityResult(j, False, "blocked"))
+    monkeypatch.setattr(recovery, "time", SimpleNamespace(time=lambda: w.now))
+    monkeypatch.setattr(recovery, "emit_diagnostic", lambda event, **kw: w.events.append((event, kw)))
+    monkeypatch.setattr(scheduler.storm_rest, "defer_mining", lambda *_: False)
+    for mod, selector, job in [
+        (scheduler.pack_upkeep, "select_pack_opportunity", Kind.PACK_UPKEEP),
+        (scheduler.armor_upkeep, "select_armor_opportunity", Kind.ARMOR_UPKEEP),
+        (scheduler.iron_stockpile, "select_mining_job", Kind.IRON_REFILL),
+        (scheduler.gear_recycling, "select_gear_recycling", Kind.GEAR_RECYCLING),
+    ]:
+        monkeypatch.setattr(mod, selector, lambda *_, key=job: w.jobs.get(key))
+    w.decide = lambda: bot.next_step(planner)
+    return w
+
+
+def fail(w, n=3):
+    for _ in range(n):
+        progress_control.baseline_objective_evidence(w, w.obj)
+        progress_control.record_attempt_evidence(w, w.obj, False, False)
+
+
+def test_handler_failure_paces_rearmed_objective_and_real_progress_clears_it(world):
+    fail(world, 2)
+    assert world.decide().objective is world.obj
+    fail(world, 1)
+    assert world.decide().role_hold
+    assert world.events[-1][0] == "unlock_stall"
+    assert world.events[-1][1]["delay_s"] == 30
+    world.state.custom_data["stronghold_coords"] = [40, 40]
+    progress_control.record_attempt_evidence(world, world.obj, False, False)
+    assert world.decide().objective is world.obj
+    assert world.events[-1] == ("unlock_stall_reset", {"reason": "progress", "repeats": 3})
+
+
+def test_retries_bounded_even_after_restart(world):
+    fail(world, 20)
+    assert world.decide().role_hold
+    assert world.events[-1][1]["delay_s"] == 300
+    world.scheduler.state = _state(world.state.custom_data.copy())
+    world.now += 299
+    assert world.decide().role_hold
+    world.now += 1
+    assert world.decide().objective is world.obj
+
+
+@pytest.mark.parametrize("dimension", ["minecraft:the_end", "minecraft:the_nether"])
+def test_no_delay_outside_overworld(world, dimension):
+    fail(world)
+    world.signals = replace(world.signals, dimension=dimension)
+    assert world.decide().objective is world.obj
+
+
+def test_ascent_high_water_can_advance_but_stalled_climb_is_paced(world):
+    world.state.custom_data["pearl_ascent_pending"] = True
+    world.signals = replace(world.signals, position=(5, 12, 9))
+    assert world.decide().objective is world.obj
+    fail(world)
+    assert world.decide().role_hold
+    world.signals = replace(world.signals, position=(5, 17, 9))
+    assert world.decide().objective is world.obj
+
+
+@pytest.mark.parametrize("kind", [Kind.ARMOR_UPKEEP, Kind.IRON_REFILL, Kind.GEAR_RECYCLING])
+def test_admit_repair_before_hunting_then_let_handler_recheck(world, kind):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    world.jobs[kind] = LocalOpportunity(kind, 190, "repair")
+    fail(world, 1)
+    assert world.decide().opportunity_result.opportunity.kind is kind
+    assert world.decide().objective is world.obj
+
+
+def test_full_pack_forbids_trip_and_allows_tidy_during_backoff(world):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    world.signals = replace(world.signals, free_pack_slots=0)
+    world.jobs[Kind.ARMOR_UPKEEP] = LocalOpportunity(Kind.ARMOR_UPKEEP, 195, "kit")
+    world.jobs[Kind.IRON_REFILL] = LocalOpportunity(Kind.IRON_REFILL, 220, "trip")
+    world.jobs[Kind.PACK_UPKEEP] = LocalOpportunity(Kind.PACK_UPKEEP, 180, "tidy", target_item="pack_space")
+    fail(world)
+    assert world.decide().opportunity_result.opportunity.kind is Kind.PACK_UPKEEP
+    world.jobs.clear()
+    assert world.decide().role_hold
+
+
+def test_no_trip_away_from_home_or_with_uncertain_controls(world):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    world.jobs[Kind.IRON_REFILL] = LocalOpportunity(Kind.IRON_REFILL, 180, "trip")
+    fail(world)
+    world.client.transport._pearl_recovery_pending = True
+    assert world.decide().role_hold
+    world.client.transport._pearl_recovery_pending = False
+    world.signals = replace(world.signals, position=(100, 65, 100))
+    assert world.decide().role_hold
+
+
+def test_armor_resupply_prioritizes_iron_over_gold_and_honors_cooldowns(world, monkeypatch):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    monkeypatch.setattr(scheduler.iron_stockpile, "_gold_blocker", lambda *_a, **_k: "")
+    assert mining_gates.refill_target(world.state) == 48
+    reasons = {}
+    offer = mining_gates.mining_offer(world.client, world.state, world.now, None, 32, reasons)
+    assert offer.kind is Kind.IRON_REFILL and reasons["gold_trip"] == "armor_resupply"
+    assert mining_gates.mining_offer(world.client, world.state, world.now, lambda *_: False, 32, {}) is None
+    world.state.custom_data.pop("pearl_gear_resupply")
+    assert mining_gates.mining_offer(world.client, world.state, world.now, None, 32, {}).kind is Kind.GOLD_TRIP

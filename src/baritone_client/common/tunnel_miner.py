@@ -125,6 +125,7 @@ def free_slots(client: Any) -> int:
 
 
 class TunnelMiner:
+    reserve_escape_pick = False
     def __init__(
         self,
         client: Any,
@@ -239,7 +240,7 @@ class TunnelMiner:
 
         before = self.free_slots()
         try:
-            drop_items(self.client, sorted(DIGGING_JUNK), max_stacks=8)
+            drop_items(self.client, sorted(DIGGING_JUNK), max_stacks=8, retain_counts={"minecraft:cobblestone": 32})
         except Exception as exc:
             print(f"TUNNEL MINER: could not drop rubble ({exc})")
         return max(0, self.free_slots() - before)
@@ -349,30 +350,9 @@ class TunnelMiner:
         raise MineAbort(f"could not dig {block}")
 
     def equip(self, pickaxes: Collection[str] = MINING_PICKAXES) -> None:
-        from .resources import equip_best_pickaxe
-        from ..inventory_evidence import unwrap_inventory, valid_inventory
+        from .mining_reserve import equip_work_pick
 
-        if not equip_best_pickaxe(self.client, pickaxe_ids=sorted(pickaxes)):
-            raise MineAbort("no pickaxe")
-        try:
-            raw = self.client.transport.dispatch("get_inventory", {})
-        except Exception as exc:
-            raise MineAbort("pickaxe durability unverified") from exc
-        data = unwrap_inventory(raw)
-        if (not valid_inventory(raw) or not isinstance(data, dict) or raw.get("success") is False
-                or data.get("success") is False or data.get("snapshot_valid") is not True
-                or not isinstance(data.get("inventory"), list)):
-            raise MineAbort("pickaxe durability unverified")
-        selected = data.get("selected_slot")
-        rows = data.get("inventory", [])
-        matches = [r for r in rows if type(r.get("slot")) is int and r["slot"] == selected] if type(selected) is int and 0 <= selected < 9 else []
-        held = matches[0] if len(matches) == 1 else {}
-        maximum, damage = held.get("max_damage"), held.get("damage")
-        if (held.get("id") not in pickaxes or held.get("count", 0) <= 0
-                or type(maximum) is not int or type(damage) is not int or not 0 <= damage < maximum):
-            raise MineAbort("pickaxe durability unverified")
-        if maximum - damage <= PICKAXE_RETURN_RESERVE:
-            raise MineAbort("pickaxe return reserve")
+        equip_work_pick(self.client, pickaxes, self.reserve_escape_pick, self.metal == 'gold')
 
     def step(self, target: Cell) -> None:
         from .navigation import goto

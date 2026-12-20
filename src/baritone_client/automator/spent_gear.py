@@ -197,8 +197,16 @@ def _spare_shields(entries, worn=()):
 
 
 def _spare_gear(entries, worn=()):
-    """Slots of usable spares this screen may bank: stone picks, stone swords, worn shields."""
-    return _spare_picks(entries) | _spare_swords(entries) | _spare_shields(entries, worn)
+    """Reassess plain backup bows on each click, keeping the healthiest bow."""
+    from .weapon_upkeep import WORN_OUT_USES
+
+    bows = set()
+    if _pressed(entries):
+        candidates = sorted((e["damage"], e["slot"]) for e in entries
+                            if e.get("id") == "minecraft:bow" and e.get("plain_for_repair") is True
+                            and e.get("max_damage") == 384 and (_uses(e) or 0) > WORN_OUT_USES)
+        bows.update(slot for _, slot in candidates[1:])
+    return bows | _spare_picks(entries) | _spare_swords(entries) | _spare_shields(entries, worn)
 
 
 def _retired_pick(source, player, worn=()):
@@ -221,7 +229,7 @@ def _still_retired(source, player, worn=()):
 
 
 def _still_surplus(source, player, worn=()):
-    if source["id"] in (_STONE_PICK, _STONE_SWORD, _SHIELD):
+    if source["id"] in (_STONE_PICK, _STONE_SWORD, _SHIELD, "minecraft:bow"):
         return source["slot"] in _spare_gear(player, worn)
     return (source["id"], source["damage"]) in _surplus_armor(player)
 

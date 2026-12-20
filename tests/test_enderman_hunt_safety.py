@@ -459,3 +459,70 @@ def test_failed_rotation_recovers_previous_verified_roof():
     assert enderman_hunt._resume(state, record, (0, 40, 0), hunt) == (3, 40, 3)
     assert "alternate" not in record
     assert state.custom_data["pearl_shelter"]["complete"]
+
+
+@pytest.mark.parametrize("interruption,expected", [
+    ("defense_abort", "arrived"), ("unknown", "unsafe"), ("survival_abort", "unsafe"),
+    ("persistent", "unsafe"), ("unsafe", "unsafe"), ("aquatic", "unsafe"),
+    ("unsettled", "unsafe"), ("pending", "unsafe"), ("no_armor", "unsafe"),
+])
+def test_only_resume_a_settled_defended_approach(monkeypatch, quiet_recovery, interruption, expected):
+    client = SimpleNamespace(transport=HuntTransport())
+    events, goals = [], []
+    hunt = SimpleNamespace(record=lambda action, **fields: events.append(action))
+    goal = (7, 40, 3)
+
+    def travel(c, *point, **options):
+        goals.append(point)
+        assert not options["route_guard"]({"dimension": "minecraft:the_nether"})
+        if len(goals) == 1 or interruption == "persistent":
+            c._last_navigation_outcome = (interruption if interruption in ("unknown", "survival_abort")
+                                          else "defense_abort")
+            c._last_navigation_evidence = {"requested_outcome": "defense_abort"}
+            c._last_defense_intervention = "aquatic" if interruption == "aquatic" else "melee"
+            c.transport._pearl_recovery_pending = interruption == "pending"
+            return False
+        c.transport.position = dict(zip("xyz", point))
+        return True
+
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", travel)
+    monkeypatch.setattr(enderman_hunt.defence_walks, "_settle", lambda *_: interruption != "unsettled")
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "_safe", lambda *_: interruption != "unsafe")
+    if interruption == "no_armor":
+        monkeypatch.setattr(enderman_hunt, "get_equipped_armor", lambda c: {})
+    assert enderman_hunt._travel(client, goal, hunt, enderman_hunt.time.time() + 90) == expected
+    attempts = {"defense_abort": 2, "persistent": 3}.get(interruption, 1)
+    assert goals == [goal] * attempts
+    assert events.count("resume_approach") == attempts - 1
+
+
+@pytest.mark.parametrize("find_site", [True, False])
+def test_empty_sector_does_not_end_the_hunt(monkeypatch, quiet_recovery, find_site):
+    client = SimpleNamespace(transport=HuntTransport())
+    events = []
+    hunt = SimpleNamespace(record=lambda action, **fields: events.append(action))
+    goal = (7, 40, 3)
+    monkeypatch.setattr(enderman_hunt.pearl_sites, "sites",
+                        lambda *a, **kw: [goal] if find_site and events else [])
+    result = enderman_hunt._refuge(client, SimpleNamespace(custom_data={}), hunt,
+                                   enderman_hunt.time.time() + 90)
+    assert result == ((goal, "ready") if find_site else (None, "no_safe_site"))
+    assert events.count("survey") == (2 if find_site else 3)
+
+
+@pytest.mark.parametrize("outcome,safe,expected", [
+    ("stalled", True, "nearby"), ("timeout", False, "stalled"),
+    ("survival_abort", True, "unsafe"), ("route_guard_abort", True, "unsafe"),
+])
+def test_nearby_survey_only_on_grounded_safe_stall(monkeypatch, quiet_recovery, outcome, safe, expected):
+    client = SimpleNamespace(transport=HuntTransport())
+    hunt = SimpleNamespace(record=lambda *a, **kw: None)
+
+    def stop(c, *args, **kwargs):
+        c._last_navigation_outcome = outcome
+        return False
+
+    monkeypatch.setattr(enderman_hunt, "_supervised_goto", stop)
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "_here", lambda c: (0, 40, 0))
+    monkeypatch.setattr(enderman_hunt.pearl_shelter, "_safe", lambda *_: safe)
+    assert enderman_hunt._travel(client, (1, 40, 1), hunt, enderman_hunt.time.time() + 90) == expected

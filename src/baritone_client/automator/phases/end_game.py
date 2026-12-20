@@ -158,8 +158,6 @@ class WorldUnlockHandler(PhaseHandler):
             return self._blaze_shortfall(state, plan, queue_resupply)
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
-            from ..pearl_supplies import top_up
-            top_up(client, state)
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
             hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
@@ -213,14 +211,10 @@ class WorldUnlockHandler(PhaseHandler):
 
     @staticmethod
     def _ensure_combat_readiness(client, state: StateManager) -> bool:
-        """Restore armor, weapon, food, and health before hostile overworld work.
+        """Rearm locally and let the scheduler handle iron shortfalls."""
+        from ..pearl_armor_kit import ready_to_hunt
 
-        ``NETHER_AND_BLAZE`` already refuses to enter a fortress naked; the
-        same protection never existed for ``WORLD_UNLOCK``, so a bot that died
-        and respawned with 0/4 armor walked back into the cave hostiles that
-        had just killed it.
-        """
-        return combat_readiness.ensure_combat_readiness(client, state)
+        return ready_to_hunt(client, state)
 
     def _record_eyes_ready(
         self,

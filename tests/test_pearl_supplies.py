@@ -92,7 +92,14 @@ def test_end_unlock_top_up_immediately_precedes_hunt(kit, monkeypatch):
     from baritone_client.common import food_workstation
     monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **kw: HOME)
     handler = end_game.WorldUnlockHandler()
-    monkeypatch.setattr(handler, "_ensure_combat_readiness", lambda *_: True)
+    from baritone_client.automator import pearl_armor_kit as kit_gate
+    from baritone_client.automator.phases.nether_prep import NetherAndBlazeHandler
+    monkeypatch.setattr(kit_gate, "gaps", lambda _: {})
+    monkeypatch.setattr(kit_gate, "eat_until_hunger", lambda *a, **k: True)
+    monkeypatch.setattr(kit_gate, "recover_health", lambda *a, **k: True)
+    monkeypatch.setattr(kit_gate.inventory, "equip_best_armor", lambda _: 4)
+    monkeypatch.setattr(kit_gate.pack_upkeep, "prepare_departure", lambda *a: True, raising=False)
+    monkeypatch.setattr(NetherAndBlazeHandler, "_nether_loadout_ready", lambda _: True)
     monkeypatch.setattr(end_game, "withdraw_required_from_catalog", lambda *a, **kw: 0)
     monkeypatch.setattr(end_game, "count_item", lambda client, item: 6 if item == "minecraft:blaze_rod" else 0)
     observations = []

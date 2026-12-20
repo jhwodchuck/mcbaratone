@@ -227,6 +227,31 @@ def _descend(client, here, target, deadline, started):
                 raise
 
 
+def _walking_surface(client):
+    """Ordinary stalls on supported ground need a new route, never a pillar dig."""
+    from . import pearl_shelter
+
+    live = _read(client, "get_combat_snapshot", radius=12)
+    player = live["player"]
+    here = tuple(player["block_position"][k] for k in "xyz")
+    if (any(type(v) is not int for v in here) or live.get("radius") != 12
+            or live.get("serialization_errors") or _snapshot_failure(live, here, here, None)
+            or player.get("game_mode") != "survival" or not player["is_on_ground"]
+            or player.get("is_pathing") is not False or player.get("path_calculating") is not False):
+        raise ValueError("unverified walking stance")
+    x, y, z = here
+    if _block(client, (x, y - 1, z)) not in pearl_shelter.SOLID:
+        return None
+    for dx, dz in SIDES:
+        if (_block(client, (x + dx, y - 1, z + dz)) in pearl_shelter.SOLID
+                and _block(client, (x + dx, y, z + dz)) in AIR | pearl_shelter.TRIMMABLE
+                and _block(client, (x + dx, y + 1, z + dz)) in AIR):
+            if not pearl_shelter._safe(client, here):
+                raise ValueError("unsafe walking surface")
+            return here
+    return None
+
+
 def recover(client, *, stalled=False) -> bool | None:
     """True: ground reached; False: ineligible; None: stop all hunt movement.
 
@@ -248,10 +273,13 @@ def recover(client, *, stalled=False) -> bool | None:
     if stalled is not True:
         return result(False, "not_stalled")
     try:
-        with exclusive_combat_action(client, blocking=False) as owned:
+        with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as owned:
             if not owned:
                 return result(None, "controls_busy")
             deadline = time.monotonic() + MAX_SECONDS
+            here = _walking_surface(client)
+            if here is not None:
+                return result(False, "walking_surface")
             here, _ = _safe(client)
             target_y, surfaces = _grade(client, here, deadline)
             for _ in range(MAX_STEPS + 1):

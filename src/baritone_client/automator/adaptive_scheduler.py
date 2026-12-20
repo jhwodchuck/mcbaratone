@@ -21,7 +21,7 @@ from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
 from .expedition_observation import observed_data
-from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs, verification_backoff
+from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs, verification_backoff, unlock_recovery
 from . import animal_pen, bow_kit, gear_recycling, home_works, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
@@ -478,6 +478,7 @@ class AdaptiveScheduler:
         )
         goal_reservations.set_goal(self.state, objective.phase if objective else None)
         plan = verification_backoff.pace(self.state, objective, signals, plan)
+        plan = unlock_recovery.pace(self.state, signals, plan)
         trace.plan, trace.ward_gate, hold = plan, plan.ward_gate, plan.hold
         if allows_local_work(role):
             opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace, plan=plan)
@@ -575,6 +576,9 @@ class AdaptiveScheduler:
                 return local_upkeep.rearm_work(self.state, signals, current_time, self._cooldown_ready,
                                                trace, client=self.client)
             return None
+        if preparing and plan.step == "unlock_recovery":
+            return unlock_recovery.choose(self.client, self.state, signals, current_time,
+                                          self._cooldown_ready, trace, plan)
         if preparing and plan.step in ("make_room", "blaze_supply"):
             return local_upkeep.departure_work(self.client, self.state, signals, current_time,
                                                self._cooldown_ready, trace, plan)
