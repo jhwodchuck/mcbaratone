@@ -183,3 +183,17 @@ def test_chest_inputs_verified_and_possible_player_half_excluded(case, monkeypat
     else:
         assert bot.slots[12] == piece(12, 30)
         assert len(observations) == 1 and observations[0]["slots"][:2] == [empty(0), empty(1)]
+
+
+@pytest.mark.parametrize("carried", [True, False])
+def test_departure_space_only_combines_carried_pairs(case, monkeypatch, carried):
+    bot, state = case
+    state.checkpoint_dir = "fixture"
+    state.custom_data["pearl_return_for_space"] = True
+    if not carried:
+        bot.slots[10], bot.slots[11] = empty(10), empty(11)
+    signals = NS(safe_for_local_work=True, dimension=gear.OVERWORLD, position=HOME, inventory={})
+    monkeypatch.setattr(gear, "_stores", lambda *_: pytest.fail("storage lookup"))
+    monkeypatch.setattr(gear, "_withdraw", lambda *_: pytest.fail("storage withdrawal"))
+    assert bool(gear.select_gear_recycling(bot, state, signals, True)) is carried
+    assert gear.run_gear_recycling(bot, state)[0] is carried

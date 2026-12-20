@@ -241,7 +241,10 @@ def _stand_block(client, x, y, z):
 
     try:
         raw = client.transport.dispatch("get_block", {"x": x, "y": y, "z": z})
-        return str(_data(raw).get("id") or "")
+        data = _data(raw)
+        if raw.get("loaded") is False or data.get("loaded") is False:
+            return ""
+        return str(data.get("id") or "")
     except (CommandError, TransportError, ValueError):
         return ""
 

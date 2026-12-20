@@ -11,7 +11,7 @@ AIR = {"minecraft:air", "minecraft:cave_air"}
 def _block(client, cell):
     data = client.transport.dispatch("get_block", dict(zip(("x", "y", "z"), cell)))
     while isinstance(data, dict):
-        if (data.get("success") is False or data.get("error")
+        if (data.get("loaded") is False or data.get("success") is False or data.get("error")
                 or str(data.get("status", "")).lower() in {"error", "failed", "failure"}):
             raise ValueError("mining storage block read failed")
         if "data" not in data:

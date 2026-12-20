@@ -68,14 +68,14 @@ def _counts(pack):
     return counts
 
 
-def _sources(state, anchor, only=None):
+def _sources(state, anchor, only=None, *, exclude=()):
     catalog = _Stock(state)
     feed = catalog.find_item(only) if only in FEED else None
     if feed == []:
         return {}
     allowed = {pos for pos, row, _ in _home_rows(catalog, anchor)
                if row.get("container_type") == MC + "chest" and row.get("capacity_slots") in (27, 54)
-               and _fleet_managed(row)} - unavailable(state)
+               and _fleet_managed(row)} - unavailable(state) - set(exclude)
     if only in FEED:
         # Selection uses one world-scoped lookup, never a chest tour.
         eligible = allowed - reserved_home_cells(catalog, [only])

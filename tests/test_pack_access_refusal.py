@@ -63,3 +63,51 @@ def test_one_access_refusal_requires_independent_capacity_and_a_safe_stand(home,
         blocks.pop(refused)
         assert not bank(home)
         assert sum(a[0] == "place" for a in actions) == 1
+
+
+@pytest.mark.parametrize("case", ["safe", "uncertain", "abort", "same", "partial"])
+def test_only_clean_approach_refusal_uses_another_plank_source(monkeypatch, case):
+    from baritone_client.automator import machine_materials, pack_supplies
+    from baritone_client.common import chest_pairs
+    from tests.test_pack_departure import client, pack, state, HOME
+
+    raw = pack(8)
+    oak, birch = "minecraft:oak_planks", "minecraft:birch_planks"
+    raw["inventory"][0].update(id=oak, count=8, plain_for_feed=True)
+    a, b = (2, HOME[1], 0), (3, HOME[1], 0)
+    calls = []
+
+    def stock(*args, exclude=()):
+        return {oak: (50, a)} if not exclude else {birch: (7, a if case == "same" else b)}
+
+    def withdraw(c, pos, items, **kwargs):
+        calls.append(pos)
+        if pos == a:
+            c._storage_survival_abort = case == "abort"
+            outcome = "open_refused" if case == "uncertain" else "approach_refused"
+            container_reads._access_attempt.get().append((a, outcome))
+            if case == "partial":
+                raw["inventory"][0]["count"] += 1
+            return -1
+        assert items == [birch] and kwargs["target_total"] == 4
+        raw["inventory"][1].update(id=birch, count=4, plain_for_feed=True)
+        return 4
+
+    monkeypatch.setattr(machine_materials, "_sources", stock)
+    monkeypatch.setattr(pack_supplies, "withdraw_bounded_items", withdraw)
+    monkeypatch.setattr(pack_supplies, "_near", lambda *_: True)
+    monkeypatch.setattr(chest_pairs, "chest_partner", lambda *_: None)
+    assert pack_supplies.supply_capacity(client(raw), state(), HOME) is (case == "safe")
+    assert calls == ([a, b] if case == "safe" else [a])
+
+
+@pytest.mark.parametrize("nested", [True, False])
+def test_unloaded_stand_cannot_authorize_placement_or_access(nested):
+    from types import SimpleNamespace
+
+    response = {"data": {"id": "minecraft:polished_andesite"}}
+    (response["data"] if nested else response)["loaded"] = False
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: response))
+    assert not container_reads._stand_block(client, 1, 2, 3)
+    with pytest.raises(ValueError):
+        storage._block(client, (1, 2, 3))

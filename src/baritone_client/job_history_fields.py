@@ -33,7 +33,7 @@ HISTORY_FIELDS = {
     "bed_exited": "sleeping_samples wake_requested",
     "mining_torches": "kind before after target attempted retry_at",
     "mining_capacity": "free_after required spare_picks items",
-    "pack_space": "free_before free_after required eligible attempted outcome item requested reason",
+    "pack_space": "free_before free_after required eligible attempted outcome item requested reason full refused",
     "storage_transfer": "chest outcome items direction free_before free_after capacity",
     "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
     "job_outcome": "kind outcome detail duration_ms before after",
