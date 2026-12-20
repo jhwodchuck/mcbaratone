@@ -14,7 +14,7 @@ HISTORY_FIELDS = {
     "unlock_stall_reset": "reason repeats",
     "pearl_egress": "reason position target success",
     "pearl_recovery": "success reason steps position",
-    "pearl_armor": "reason item repaired remaining chest missing",
+    "pearl_armor": "reason item repaired remaining chest missing needed loaded collected problem",
     "pearl_resupply": "reason before after target visits item",
     "pearl_shelter": ("reason position placed trimmed rejections first_rejection stage target face stand "
                       "support support_block target_block expected actual error"),

@@ -110,6 +110,13 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
                  output: Optional[str] = None, fuel: Optional[str] = None,
                  fuel_budget: int = 0, fuel_floor: int = 0) -> FurnaceVisit:
     """One visit: collect, load, fuel, close. Never waits for smelting."""
+    def safe_iron_batch(view):
+        if load != "minecraft:raw_iron" or fuel_floor < 4:
+            return True
+        return (len(view) == 39 and set(view) == set(range(39))
+                and all(s.get("plain_for_crafting") is True for s in view.values()
+                        if _count(s) and s.get("id") in (load, fuel)))
+
     from . import container_reads, harness_ops
     from ..observability import emit_diagnostic
     from ..core.exceptions import CommandError, TransportError
@@ -162,6 +169,9 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
                 visit.collected[item] = taken
             if _count(slots[2]):
                 visit.problem = "no room in the pack for all the output"
+        if not safe_iron_batch(slots):
+            visit.problem = "iron ingredients unverified"
+            return visit
         burn = FUEL_SMELTS.get(fuel or "", 0)
         wood = bool(fuel and not burn)
         if wood:
@@ -207,6 +217,9 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
                 return visit
             visit.loaded = max(0, _count(slots[0]) - before) or (1 if result.get("input_consumed") else 0)
         problem = ""
+        if can_fuel and not safe_iron_batch(slots):
+            visit.problem = "iron ingredients changed"
+            return visit
         if can_fuel:
             # Fuel for what waits in the input (none for an empty one): a lit furnace's current item is paid for.
             wanted = math.ceil(_count(slots[0]) / burn) - _count(slots[1])

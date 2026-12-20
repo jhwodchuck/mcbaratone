@@ -57,7 +57,7 @@ class Kitchen:
             if self.open is None:
                 return {"type": "InventoryMenu"}
             return {"type": "FurnaceMenu", "sync_id": self.sync, "slots": [
-                {"slot": i, "id": v[0], "count": v[1]} if v else {"slot": i, "id": "minecraft:air", "count": 0}
+                {"slot": i, "id": v[0], "count": v[1], "plain_for_crafting": True} if v else {"slot": i, "id": "minecraft:air", "count": 0}
                 for i, v in self._slots().items()]}
         if route == "close_screen":
             if self.cursor:
@@ -330,3 +330,21 @@ def test_iron_plank_budget_keeps_emergency_boards(monkeypatch):
                                           fuel_budget=4, fuel_floor=4)
     assert result.loaded == 6 and result.fuelled == 4
     assert kitchen.carried(wood) == 4
+
+
+def test_iron_restock_refuses_a_larger_custom_fuel_stack(monkeypatch):
+    wood = "minecraft:oak_planks"
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 6), (wood, 8), (wood, 20)])
+
+    def mixed(route, payload):
+        result = kitchen.dispatch(route, payload)
+        if route == "get_screen" and result.get("slots"):
+            result["slots"][5]["plain_for_crafting"] = False
+        return result
+
+    kitchen.client.transport.dispatch = mixed
+    result = furnace_tending.tend_furnace(kitchen.client, POS, load=RAW, output=INGOT, fuel=wood,
+                                          fuel_budget=4, fuel_floor=4)
+    assert result.problem == "iron ingredients unverified"
+    assert not result.loaded and not result.fuelled
+    assert kitchen.carried(wood) == 28 and kitchen.carried(RAW) == 6
