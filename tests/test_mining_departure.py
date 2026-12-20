@@ -38,7 +38,7 @@ def test_dig_preserves_one_full_ascent(monkeypatch, uses, spare, allowed):
     client.slots[:2] = [stack(IRON, uses=uses), stack(IRON, uses=spare)]
     raw = dict(client.dispatch("get_inventory", {}), selected_slot=0)
     monkeypatch.setattr(client, "dispatch", lambda *_: raw)
-    monkeypatch.setattr("baritone_client.common.resources.equip_best_pickaxe", lambda *a, **kw: True)
+    monkeypatch.setattr("baritone_client.common.inventory.select_item", lambda *a, **kw: True)
     miner = tunnel_miner.TunnelMiner(client, surface_y=80, deadline=1)
     miner.reserve_escape_pick = True
     if allowed:
@@ -49,3 +49,21 @@ def test_dig_preserves_one_full_ascent(monkeypatch, uses, spare, allowed):
     raw["inventory"].pop()
     with pytest.raises(tunnel_miner.MineAbort):
         mining_reserve.check_after_use(raw, 0)
+
+
+@pytest.mark.parametrize("remaining", [33, 95])
+def test_spend_weaker_pick_when_best_is_exactly_the_reserve(monkeypatch, remaining):
+    client = Client()
+    client.slots[:2] = [stack(IRON, uses=96), stack(IRON, uses=remaining)]
+    raw = dict(client.dispatch("get_inventory", {}), selected_slot=0)
+
+    def select(_client, item, *, slot, allow_swap):
+        raw["selected_slot"] = slot
+        return True
+
+    monkeypatch.setattr(client, "dispatch", lambda *_: raw)
+    monkeypatch.setattr("baritone_client.common.inventory.select_item", select)
+    miner = tunnel_miner.TunnelMiner(client, surface_y=80, deadline=1)
+    miner.reserve_escape_pick = True
+    miner.equip()
+    assert raw["selected_slot"] == 1
