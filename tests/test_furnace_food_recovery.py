@@ -63,7 +63,7 @@ def test_ordinary_stall_uses_freshly_safe_alternate_once(monkeypatch):
     def walk(client, *pos, **kwargs):
         calls.append(pos)
         client._last_navigation_outcome = "stalled"
-        return pos == (x, y, z + 1)
+        return pos == (x, y, z + 1) and kitchen.walk(client, *pos)
 
     monkeypatch.setattr(navigation, "goto", walk)
     monkeypatch.setattr(container_reads, "_safe_stand", lambda _, cell: cell != (x - 1, y, z))
@@ -80,7 +80,7 @@ def test_unsafe_stop_ends_pass_then_next_visit_avoids_old_goal(monkeypatch, reas
     def walk(client, *pos, **kwargs):
         client._last_navigation_outcome = reason
         calls.append(pos)
-        return len(calls) > 1
+        return len(calls) > 1 and kitchen.walk(client, *pos)
 
     monkeypatch.setattr(navigation, "goto", walk)
     monkeypatch.setattr(container_reads, "_safe_stand", lambda *_: True)
@@ -177,3 +177,75 @@ def test_repair_withdrawal_interrupt_stops_before_table(monkeypatch):
     monkeypatch.setattr(bank, "_withdraw", stop)
     assert bank.supply_furnaces(kitchen.client, _built_state(), bank.FURNACE, 1) == 0
     assert kitchen.client._storage_survival_abort and not kitchen.walked
+
+
+def test_raised_apron_loads_and_collects_at_original_furnace_cells(monkeypatch):
+    from baritone_client import observability
+
+    approach = container_reads.approach_container
+    kitchen = Bank(monkeypatch, pack=[(PORK, 3), (COAL, 1)])
+    monkeypatch.setattr(container_reads, "approach_container", approach)
+    x, y, z = bank.stand(BANK_ORIGIN)
+    state = _built_state(failed_stand=[x, y, z])
+    cells = bank.furnaces(BANK_ORIGIN)
+    events = []
+
+    def block(_, *pos):
+        if pos in cells:
+            return bank.FURNACE
+        return "minecraft:polished_andesite" if pos[1] <= y else "minecraft:air"
+
+    monkeypatch.setattr(container_reads, "_stand_block", block)
+    monkeypatch.setattr(observability, "emit_diagnostic", lambda name, **kw: events.append((name, kw)))
+    assert bank.tend_bank(kitchen.client, state, now=1000)[0]
+    assert kitchen.walked[0] == (x, y + 1, z)
+    assert all(cell[1] == y + 1 for cell in kitchen.walked)
+    assert set(kitchen.client._container_access) == set(cells)
+    assert kitchen.furnaces[cells[0]][0] == [PORK, 3]
+    assert ("furnace_station", dict(station=(x, y + 1, z), status="alternate_arrived")) in events
+    assert "failed_stand" not in state.custom_data[bank.KEY]
+    kitchen.smelt(30)
+    assert bank.tend_bank(kitchen.client, state, now=1060)[0]
+    assert kitchen.carried(COOKED) == 3 and state.custom_data[bank.KEY]["origin"] == list(BANK_ORIGIN)
+
+
+@pytest.mark.parametrize("fault", ["unreadable", "buried", "liquid", "low_ceiling"])
+def test_unsafe_bank_has_no_navigation_or_menu_actions(monkeypatch, fault):
+    kitchen = Bank(monkeypatch, pack=[(PORK, 1), (COAL, 1)])
+    _, y, _ = bank.stand(BANK_ORIGIN)
+
+    def block(_, *pos):
+        if fault == "unreadable":
+            return ""
+        if fault == "liquid" and pos[1] == y + 1:
+            return "minecraft:water"
+        if fault == "buried" or pos[1] <= y or (fault == "low_ceiling" and pos[1] == y + 2):
+            return "minecraft:stone"
+        return "minecraft:air"
+
+    monkeypatch.setattr(container_reads, "_stand_block", block)
+    assert not bank.tend_bank(kitchen.client, _built_state())[0]
+    assert not kitchen.walked and not kitchen.calls
+
+
+@pytest.mark.parametrize("fault", ["wrong_height", "moving", "changed_support", "survival_abort"])
+def test_reported_arrival_needs_fresh_safe_stand_before_tending(monkeypatch, fault):
+    kitchen = Bank(monkeypatch, pack=[(PORK, 1), (COAL, 1)])
+
+    def walk(client, x, y, z, **kwargs):
+        assert client._protected_surface_work and callable(kwargs["route_guard"])
+        kitchen.walk(client, x, y, z)
+        if fault == "wrong_height":
+            kitchen.position = x, y + 1, z
+        if fault == "moving":
+            client.transport.dispatch = lambda *a: dict(kitchen.dispatch("get_state"), is_pathing=True)
+        if fault == "changed_support":
+            monkeypatch.setattr(container_reads, "_stand_block", lambda *_: "minecraft:air")
+        if fault == "survival_abort":
+            client._last_navigation_survival_abort = True
+        return True
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    assert not bank.tend_bank(kitchen.client, _built_state())[0]
+    assert len(kitchen.walked) == 1 and not kitchen.calls
+    assert kitchen.client._protected_surface_work is None

@@ -317,33 +317,43 @@ def _replace_missing(client, cell):
 
 
 def _approach(client, origin, record):
-    """Prefer the original stand. Retry only a verified ordinary stop."""
-    from ..common.container_reads import _safe_stand
-    from ..common.navigation import goto
+    """Resolve feet height from live support without moving the saved furnace row."""
+    from ..common.container_reads import _safe_stand, _walk_to_stand
+    from ..common.food_workstation import _fresh_safe_position
     from ..observability import emit_diagnostic
 
-    x, y, z = stand(origin)
-    primary = (x, y, z)
-    options = [primary, (x - 1, y, z), (x, y, z + 1), (x + 1, y, z + 1)]
-    previous = record.get("failed_stand")
-    if previous == list(primary):
-        options.append(options.pop(0))
+    x, y, z = primary = stand(origin)
+    # A paved apron can be level with the furnace tops. The old feet cells
+    # are then solid blocks, even when every furnace is still in place.
+    columns = ((x, z), (x - 1, z), (x, z + 1), (x + 1, z + 1))
+    options = [(cx, level, cz) for level in (y, y + 1) for cx, cz in columns]
+    options.sort(key=lambda cell: list(cell) == record.get("failed_stand"))
     attempts = 0
     for target in options:
-        if target != primary and not _safe_stand(client, target):
+        if not _safe_stand(client, target):
             continue
-        client._last_navigation_outcome = None
+        here = _fresh_safe_position(client, require_grounded=True)
+        if here is None or getattr(client, "_storage_survival_abort", False):
+            return False
         attempts += 1
-        if goto(client, *target, timeout=60 if attempts == 1 else 15, check_interval=0.25, tolerance=0.5):
-            record.pop("failed_stand", None)
-            if target != primary:
-                emit_diagnostic("furnace_station", station=target, status="alternate_arrived")
-            return True
+        arrived = _walk_to_stand(client, target, math.dist(here, target))
         reason = getattr(client, "_last_navigation_outcome", None)
+        if (getattr(client, "_storage_survival_abort", False)
+                or getattr(client, "_last_navigation_survival_abort", False)):
+            reason = "survival_abort"
+        elif arrived:
+            if _fresh_safe_position(client, require_grounded=True) == target and _safe_stand(client, target):
+                record.pop("failed_stand", None)
+                if target != primary:
+                    emit_diagnostic("furnace_station", station=target, status="alternate_arrived")
+                return True
+            reason = "arrival_unverified"
         record["failed_stand"] = list(target)
         emit_diagnostic("furnace_station", station=target, status="bank_unreachable", detail=reason or "unknown")
         if attempts >= 2 or reason not in ("stalled", "timeout"):
             break
+    if not attempts:
+        emit_diagnostic("furnace_station", station=primary, status="bank_unreachable", detail="no_safe_stand")
     return False
 
 
