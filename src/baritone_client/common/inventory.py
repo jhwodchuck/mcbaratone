@@ -1456,7 +1456,17 @@ def withdraw_required_from_catalog(
     # all day. The tier is preserved so containers known to hold a requested
     # item still outrank speculative unscanned ones.
     candidates.sort(key=lambda candidate: (candidate[0], candidate[1]))
-    candidates = [position for _tier, _distance, position in candidates]
+    if "minecraft:ender_pearl" in requirements and requirements.keys() <= {
+        "minecraft:ender_pearl", "minecraft:blaze_rod",
+    }:
+        from .storage_discovery import eye_material_targets
+
+        candidates = eye_material_targets(
+            client, state, catalog, live_state, candidates, max_containers,
+            max_travel_distance, max_vertical_distance,
+        )
+    else:
+        candidates = [position for _tier, _distance, position in candidates]
 
     moved_total = 0
     opened_any = False

@@ -535,6 +535,26 @@ def _gather_seeds(client, needed: int, timeout: int = 180) -> bool:
     return count_item(client, "minecraft:wheat_seeds") >= needed
 
 
+def _seed_bed(client, state, middle, tiles):
+    from ..automator.farm_plot import built, is_plot_center
+
+    if state is not None and built(state) and is_plot_center(state, middle):
+        from .farm_seed_bootstrap import starter_seeds
+
+        if not starter_seeds(client, state, middle):
+            print(f"  Farm plot at {middle}: no verified starter seeds available.")
+            return False
+        # Make the first plants visible to the food worker's 5x5 scan.
+        x, _, z = middle
+        tiles.sort(key=lambda p: max(abs(p[0] - x), abs(p[2] - z)))
+        return True
+    carried = count_item(client, "minecraft:wheat_seeds")
+    target = len(tiles) if carried < min(8, len(tiles)) else min(carried, len(tiles))
+    if not _gather_seeds(client, target):
+        print("  Could not gather enough wheat seeds to plant the farm.")
+    return True  # Allow partial planting. Each tile checks the remaining seeds.
+
+
 @protect_home_route(surface_work=True)
 def establish_wheat_farm(
     client, x: int, y: int, z: int, size: int = 5, state=None
@@ -569,19 +589,8 @@ def establish_wheat_farm(
     if not ensure_farm_water(client, x, y, z, state=state, size=size):
         return None
 
-    carried_seeds = count_item(client, "minecraft:wheat_seeds")
-    # A partial first planting is intentionally productive: those crops yield
-    # more seeds on the next harvest. Once a useful starter batch is carried,
-    # do not spend the full gathering timeout chasing a perfect 24/24 plot.
-    seed_target = (
-        len(tiles)
-        if carried_seeds < min(8, len(tiles))
-        else min(carried_seeds, len(tiles))
-    )
-    if not _gather_seeds(client, seed_target):
-        print("  Could not gather enough wheat seeds to plant the farm.")
-        # Continue anyway -- partial planting with whatever seeds exist is
-        # still better than nothing, and count_item is rechecked per tile.
+    if not _seed_bed(client, state, (x, y, z), tiles):
+        return None
 
     planted = plant_farm_tiles(client, tiles)
 
@@ -641,14 +650,8 @@ def reestablish_wheat_farm(
     if not ensure_farm_water(client, x, y, z, state=state, size=size):
         return None
 
-    carried_seeds = count_item(client, "minecraft:wheat_seeds")
-    seed_target = (
-        len(tiles)
-        if carried_seeds < min(8, len(tiles))
-        else min(carried_seeds, len(tiles))
-    )
-    if not _gather_seeds(client, seed_target):
-        print("  Could not gather enough wheat seeds to replant the recovered farm.")
+    if not _seed_bed(client, state, (x, y, z), tiles):
+        return None
 
     if gaps and count_item(client, "minecraft:wheat_seeds") > 0:
         repair_plot_gap(client, (x, y, z), gaps)

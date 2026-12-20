@@ -11,6 +11,7 @@ from .inventory import count_item, get_equipped_armor
 from .navigation import goto as _supervised_goto
 from .nether import _world_difficulty
 from .pearl_telemetry import Hunt
+from .pearl_rotation import note_watch, rested_sites
 from .tasks import (PlayerDeathDetected, SurvivalRecoveryRequired, ProgressRecoveryRequired,
                     IncrementalProgressRequired, PacingHoldRequired)
 
@@ -151,10 +152,12 @@ def _resume(state, record, anchor, hunt):
     if (saved and alternate == saved and record.get("deferred", 0) >= 2
             and state.custom_data["pearl_shelter"].get("complete") is not True):
         record["dry"] = 2
-    if alternate == saved or not record.get("alternate_complete"):
+    if alternate == saved or not record.get("alternate_complete") or alternate in rested_sites(record):
         alternate = None
         record.pop("alternate", None)
         record.pop("alternate_complete", None)
+    if saved and saved in rested_sites(record):
+        record["dry"] = 2
     if not saved or math.dist(anchor, saved) > 96:
         if alternate and math.dist(anchor, alternate) <= 96:
             # A previous rotation could not build a replacement. Recheck the
@@ -215,8 +218,10 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
             blocks = get_inventory(client)
             available = sum(blocks.get(item, 0) for item in pearl_shelter.MATERIALS)
             if available < 29:
+                state.custom_data["pearl_build_shortage"] = True
                 hunt.record("shortage", reason=f"need 29 shelter blocks, have {available}")
                 return None, "shelter_materials"
+            state.custom_data.pop("pearl_build_shortage", None)
             seen = pearl_combat.targets(client)
             if seen is None:
                 return None, "scan_unavailable"
@@ -278,6 +283,7 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
             center = (pearl_shelter.prepare(client, state, goal, fixed_site=True) if local_only
                       else pearl_shelter.prepare(client, state, goal))
             if center:
+                state.custom_data.pop("pearl_build_shortage", None)
                 record["misses"] = [p for p in record.get("misses", []) if p != list(center)]
                 if saved != center:
                     record["dry"] = 0
@@ -405,6 +411,7 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
     if initial >= target_count:
         return initial
     hunt = Hunt(client, target_count, initial)
+    center = None
     deadline = time.time() + timeout
     try:
         live = _live(client)
@@ -412,12 +419,16 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
             reason = "pending_dig_stop_unverified"
         elif _world_difficulty(client, live) == "peaceful":
             reason = "peaceful"
+        elif live.get("is_raining") is True:
+            reason = "weather"
         elif not _enderman_safety_tick(client):
             reason = "safety_stop"
         else:
             center, reason = _refuge(client, state, hunt, deadline, local_only=local_only)
             if center:
-                reason = _watch(client, center, hunt, target_count, deadline)
+                from .pearl_watch_guard import guard_watch
+                with guard_watch(client, center, pearl_shelter.covered):
+                    reason = _watch(client, center, hunt, target_count, deadline)
         final = count_item(client, PEARL)
     except (PlayerDeathDetected, SurvivalRecoveryRequired, ProgressRecoveryRequired,
             IncrementalProgressRequired, PacingHoldRequired) as exc:
@@ -432,6 +443,7 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
         record["dry"] = 0
     elif reason in ("barren", "dawn", "timeout"):
         record["dry"] = record.get("dry", 0) + 1
+    note_watch(record, center, reason, hunt, final > initial)
     hunt.finish(final, reason)
     if reason == "construction_progress" and final < target_count:
         raise PacingHoldRequired("pearl shelter advanced, recheck partial cover")

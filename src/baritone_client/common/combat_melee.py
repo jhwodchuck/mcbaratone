@@ -322,12 +322,7 @@ def execute_safe_combat(
     """Fight one target while preserving survival and truthful outcomes."""
     intervention = {"reason": None}
     shielding = {"active": False}
-    shield = {
-        "checked": False,
-        "ready": False,
-        "blocked_until": 0.0,
-        "refresh_at": 0.0,
-    }
+    shield = {"checked": False, "ready": False, "blocked_until": 0.0, "refresh_at": 0.0}
 
     def finish(reason: str, result: bool = False) -> bool:
         api.combat_telemetry.get_combat_telemetry(
@@ -434,6 +429,11 @@ def execute_safe_combat(
                 time.sleep(0.05)
                 continue
 
+        if distance >= 4.5 and api.pearl_watch_guard.incidental(client, snapshot, target=target):
+            from .combat_intent import current_combat_intent
+            intent = current_combat_intent(client)
+            if intent and intent.purpose == "hostile_defense" and intent.authorizes(target):
+                return finish("pearl_watch_hold")
         if stationary_pursuit_refused(client, distance, target, state):
             client.transport.dispatch("cancel", {})
             return finish("cornered_pursuit_refused")

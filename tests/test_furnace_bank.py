@@ -252,11 +252,31 @@ class Bank(Kitchen):
         self.stored = dict(stored or {})
         self.walked = []
         self.banked = []
+        self.position = ANCHOR
+        from baritone_client.common import container_reads
+
+        def block(_, x, y, z):
+            if (x, y, z) in self.furnaces:
+                return FURNACE
+            return COBBLE if y == BANK_ORIGIN[1] else AIR
+
+        monkeypatch.setattr(container_reads, "_stand_block", block)
         monkeypatch.setattr(inventory, "count_item", lambda _c, item: self.carried(item))
-        monkeypatch.setattr(navigation, "goto", lambda _c, x, y, z, **_k: self.walked.append((x, y, z)) or True)
+        monkeypatch.setattr(navigation, "goto", self.walk)
         monkeypatch.setattr(furnace_bank, "_stored", lambda _s, item: self.stored.get(item, 0))
         monkeypatch.setattr(furnace_bank, "_withdraw", self.withdraw)
         monkeypatch.setattr(iron_stockpile, "_bank", lambda _c, _s: self.banked.append(self.carried(INGOT)) or 0)
+
+    def walk(self, client, x, y, z, **kwargs):
+        self.position = (x, y, z)
+        self.walked.append(self.position)
+        return True
+
+    def dispatch(self, route, payload=None):
+        if route == "get_state":
+            return dict(block_position=dict(zip("xyz", self.position)), dimension="minecraft:overworld",
+                        is_dead=False, health=20, food_level=20, is_on_ground=True, is_pathing=False)
+        return super().dispatch(route, payload)
 
     def withdraw(self, _client, _state, item, wanted):
         taken = min(self.stored.get(item, 0), wanted)
@@ -417,6 +437,8 @@ def _damaged_bank(monkeypatch):
     bank = Bank(monkeypatch, pack=[(FURNACE, 2), ("minecraft:porkchop", 3), (COAL, 6)])
     cells = furnace_bank.furnaces(BANK_ORIGIN)
     blocks = dict(zip(cells, [FURNACE, "minecraft:torch", AIR, AIR]))
+    x, y, z = furnace_bank.stand(BANK_ORIGIN)
+    blocks.update({(x, y-1, z): COBBLE, (x, y, z): AIR, (x, y+1, z): AIR})
     blocks.update({(x, y-1, z): "minecraft:stone" for x, y, z in cells})
     monkeypatch.setattr(container_reads, "_stand_block", lambda _, *p: blocks.get(p, ""))
     monkeypatch.setattr(inventory, "select_item", lambda *a, **kw: True)

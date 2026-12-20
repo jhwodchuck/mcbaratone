@@ -230,10 +230,17 @@ def prepare_home_armor(client, state):
             return False
         state.custom_data.pop("pearl_ascent_pending", None)
     from .pearl_armor_kit import gaps
-    if not (needs_resupply(state) or state.custom_data.get("pearl_return_for_space")
+    restock = state.custom_data.get("pearl_build_shortage") is True
+    if not (restock or needs_resupply(state) or state.custom_data.get("pearl_return_for_space")
             or worn_out_pieces(client) or gaps(client)):
         return True
     if not _at_home(here, anchor):
+        if restock:
+            from ..common.pearl_shelter import build_window
+            from ..common.path_lighting import _read
+
+            if not build_window(_read(client, "get_state"), starting=True):
+                raise PacingHoldRequired("shelter restock needs clear daylight")
         emit_diagnostic("pearl_armor", reason="return_for_repairs")
         if not recovery_goto(client, *anchor, radius=3, tolerance=3, timeout=90,
                              route_guard=lambda s: s.get("dimension") == gear.OVERWORLD):
