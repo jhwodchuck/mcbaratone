@@ -40,6 +40,8 @@ def _near(client, anchor):
 def supply_capacity(client, state, anchor):
     """Take one small managed withdrawal or harvest one trunk in daylight."""
     from .machine_materials import _sources
+    from ..common.container_reads import observe_access
+    from ..common.chest_pairs import chest_partner
 
     if not getattr(state, "checkpoint_dir", None) or not _near(client, anchor):
         return False
@@ -60,9 +62,28 @@ def supply_capacity(client, state, anchor):
         count, pos = stock.get(item, (0, None))
         if amount <= 0 or count < amount or abs(pos[1] - anchor[1]) > MAX_STORAGE_TOUR_VERTICAL:
             continue
-        moved = withdraw_bounded_items(client, pos, [item], target_total=plain[item] + amount,
-                                       open_attempts=1, allow_recovery_access=False, require_plain_feed=True)
-        current, free = _pack(client)
+        for attempt in range(2):
+            with observe_access() as evidence:
+                moved = withdraw_bounded_items(client, pos, [item], target_total=plain[item] + amount,
+                                               open_attempts=1, allow_recovery_access=False, require_plain_feed=True)
+            current, free = _pack(client)
+            if (attempt or moved != -1 or evidence != [(pos, "approach_refused")] or current != plain
+                    or getattr(client, "_storage_survival_abort", False)
+                    or getattr(client, "_last_navigation_survival_abort", False)
+                    or not _near(client, anchor)):
+                break
+            # Replan from a different inventory only before any chest interaction.
+            skip = {pos, chest_partner(client, pos)}
+            stock = _sources(state, anchor, exclude=skip)
+            alternate = next(((other, place) for other, n in options if n == amount
+                              and (other == item or (item in PLANK_ITEMS and other in PLANK_ITEMS))
+                              for total, place in [stock.get(other, (0, None))]
+                              if total >= amount and place not in skip
+                              and abs(place[1] - anchor[1]) <= MAX_STORAGE_TOUR_VERTICAL), None)
+            if not alternate:
+                break
+            item, pos = alternate
+            emit_diagnostic("pack_space", outcome="alternate_supply", item=item, requested=amount)
         ok = moved == amount and current[item] == plain[item] + amount
         emit_diagnostic("pack_space", outcome="supply_verified" if ok else "supply_unverified",
                         item=item, requested=amount, free_after=free)

@@ -139,7 +139,8 @@ def select_gear_recycling(client, state, signals, cooldown_ready):
             return None
         slots, selected = _read_pack(client)
         pair = _candidate(slots, selected, state)
-        if pair or (sum(not s["count"] for s in slots[9:45]) >= 3 and _stores(client, state, anchor)):
+        if pair or (not state.custom_data.get("pearl_return_for_space")
+                    and sum(not s["count"] for s in slots[9:45]) >= 3 and _stores(client, state, anchor)):
             return LocalOpportunity(OpportunityKind.GEAR_RECYCLING, SCORE,
                                     "combine retired matching gear at home", location=anchor)
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -304,6 +305,7 @@ def run_gear_recycling(client, state):
         _safe(client, anchor)
         slots, selected = _read_pack(client)
         if not _candidate(slots, selected, state):
+            _require(not state.custom_data.get("pearl_return_for_space"), "departure_space_reserved")
             _withdraw(client, state, anchor, slots)
         with exclusive_combat_action(client, blocking=False) as acquired:
             _require(acquired, "controls_busy")

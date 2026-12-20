@@ -23,10 +23,26 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Optional, Tuple
 
 
 _UNREADABLE_BLOCK_IDS = frozenset({"", "minecraft:void_air"})
+
+
+_access_attempt = ContextVar("storage_access_attempt", default=None)
+
+
+@contextmanager
+def observe_access():
+    """Scope container outcomes to one synchronous attempt, never stale history."""
+    observations = []
+    token = _access_attempt.set(observations)
+    try:
+        yield observations
+    finally:
+        _access_attempt.reset(token)
 
 # Every block the storage catalog is allowed to register. Testing for "chest"
 # alone rejected the barrels the catalog happily stores, so a bot would walk to
@@ -214,7 +230,7 @@ _OPEN_AIR = {"minecraft:air", "minecraft:cave_air"}
 _FULL_SUPPORT = {
     "furnace", "blast_furnace", "smoker", "crafting_table", "stone", "smooth_stone",
     "cobblestone", "mossy_cobblestone", "stone_bricks", "bricks", "dirt", "grass_block",
-    "coarse_dirt", "andesite", "diorite", "granite", "deepslate", "cobbled_deepslate",
+    "coarse_dirt", "andesite", "polished_andesite", "diorite", "granite", "deepslate", "cobbled_deepslate",
     "deepslate_bricks", "sandstone", "sand", "gravel", "netherrack", "tuff", "obsidian",
 }
 
@@ -225,7 +241,10 @@ def _stand_block(client, x, y, z):
 
     try:
         raw = client.transport.dispatch("get_block", {"x": x, "y": y, "z": z})
-        return str(_data(raw).get("id") or "")
+        data = _data(raw)
+        if raw.get("loaded") is False or data.get("loaded") is False:
+            return ""
+        return str(data.get("id") or "")
     except (CommandError, TransportError, ValueError):
         return ""
 
@@ -376,6 +395,9 @@ def open_verified_container(
     started = time.monotonic()
 
     def report(outcome):
+        observations = _access_attempt.get()
+        if observations is not None:
+            observations.append((original, outcome))
         selected = getattr(client, "_container_stand", None)
         if outcome in ("open_refused", "screen_not_verified", "screen_verified", "partner_verified"):
             remember_access(client, target, outcome in ("screen_verified", "partner_verified"))
