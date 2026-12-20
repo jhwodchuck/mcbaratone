@@ -9,7 +9,7 @@ from .pearl_shelter import _point
 
 def rested_sites(scout):
     now = time.time()
-    rows = scout.get("resting", [])
+    rows = scout.get("resting", []) if isinstance(scout, dict) else []
     if not isinstance(rows, list):
         return []
     return [point for row in rows[-4:] if isinstance(row, dict)
@@ -22,13 +22,17 @@ def note_watch(scout, center, reason, hunt, gained):
     if gained:
         scout["empty_watches"] = 0
         scout.pop("resting", None)
+        scout.pop("last_empty_site", None)
         return
     if not center or reason not in ("barren", "dawn") or hunt.counts["encounter"]:
         return
     prior = scout.get("empty_watches", 0)
     scout["empty_watches"] = min(99, prior + 1) if type(prior) is int and prior >= 0 else 1
-    if scout["dry"] < 2:
+    previous = _point(scout.get("last_empty_site"))
+    scout["last_empty_site"] = list(center)
+    if scout["dry"] < 2 or previous != center:
         return
+    scout.pop("last_empty_site", None)
     rows = scout.get("resting")
     active = rested_sites(scout)
     keep = [r for r in rows if isinstance(r, dict) and _point(r.get("center")) in active

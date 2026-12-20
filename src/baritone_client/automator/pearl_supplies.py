@@ -57,7 +57,8 @@ def top_up(client, state):
         rested = rested_sites(scout)
         if alternate in rested:
             alternate = None
-        if (saved and saved not in rested and dist(here, saved) <= 96
+        if (state.custom_data.get("pearl_build_shortage") is not True
+                and saved and saved not in rested and dist(here, saved) <= 96
                 and state.custom_data["pearl_shelter"].get("complete") is True
                 and (scout.get("dry", 0) < 2 or (alternate and alternate != saved
                      and scout.get("alternate_complete") is True and dist(here, alternate) <= 96))):

@@ -218,8 +218,10 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
             blocks = get_inventory(client)
             available = sum(blocks.get(item, 0) for item in pearl_shelter.MATERIALS)
             if available < 29:
+                state.custom_data["pearl_build_shortage"] = True
                 hunt.record("shortage", reason=f"need 29 shelter blocks, have {available}")
                 return None, "shelter_materials"
+            state.custom_data.pop("pearl_build_shortage", None)
             seen = pearl_combat.targets(client)
             if seen is None:
                 return None, "scan_unavailable"
@@ -281,6 +283,7 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
             center = (pearl_shelter.prepare(client, state, goal, fixed_site=True) if local_only
                       else pearl_shelter.prepare(client, state, goal))
             if center:
+                state.custom_data.pop("pearl_build_shortage", None)
                 record["misses"] = [p for p in record.get("misses", []) if p != list(center)]
                 if saved != center:
                     record["dry"] = 0

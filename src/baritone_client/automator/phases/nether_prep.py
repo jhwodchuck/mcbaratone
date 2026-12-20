@@ -749,6 +749,9 @@ class NetherAndBlazeHandler(PhaseHandler):
             dimension="the_nether",
             tags=["active", "return"],
         )
+        from ..warped_expedition import observe_portal
+
+        observe_portal(client, state, nether_portal)
         return True
 
     def _locate_fortress(self, client, state: StateManager) -> bool:

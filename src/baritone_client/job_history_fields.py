@@ -16,7 +16,9 @@ HISTORY_FIELDS = {
     "pearl_recovery": "success reason steps position",
     "pearl_armor": "reason item repaired remaining chest missing needed loaded collected problem recheck_at",
     "pearl_resupply": "reason before after target visits item",
-    "pearl_shelter": ("reason position placed trimmed rejections first_rejection stage target face stand "
+    "storage_plan": "direction purpose reason candidates reachable_hits local_probes targets discovery_retry_s",
+    "warped_expedition": "stage reason position portal target before after returned retry_at",
+    "pearl_shelter": ("dimension reason position placed trimmed rejections first_rejection stage target face stand "
                       "support support_block target_block expected actual error detail attempt"),
     "pearl_hunt_start": "hunt_id target initial",
     "pearl_hunt_action": "hunt_id action elapsed_s reason distance mob_id position pearls health success",

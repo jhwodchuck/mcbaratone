@@ -19,8 +19,8 @@ def test_rotate_past_two_empty_roofs_and_reconsider_later(monkeypatch):
     monkeypatch.setattr(rotation.time, "time", lambda: 1000)
     scout = {"dry": 2, "alternate": list(B), "alternate_complete": True}
     state = SimpleNamespace(custom_data={"pearl_shelter": dict(center=list(A), complete=True)})
-    rotation.note_watch(scout, B, "barren", hunt(), False)
-    rotation.note_watch(scout, A, "dawn", hunt(), False)
+    for point in (B, B, A, A):
+        rotation.note_watch(scout, point, "dawn", hunt(), False)
     assert rotation.rested_sites(scout) == [B, A]
     assert enderman_hunt._resume(state, scout, A, hunt()) is None
     assert enderman_hunt._resume(state, scout, A, hunt()) is None
@@ -43,6 +43,8 @@ def test_sighting_and_pickup():
     rotation.note_watch(scout, A, "dawn", log, False)
     assert "empty_watches" not in scout
     rotation.note_watch(scout, B, "dawn", hunt(), False)
+    assert not rotation.rested_sites(scout)
+    rotation.note_watch(scout, B, "dawn", hunt(), False)
     assert rotation.rested_sites(scout) == [B]
     rotation.note_watch(scout, A, "safety_stop", log, True)
     assert not rotation.rested_sites(scout) and scout["empty_watches"] == 0
@@ -52,6 +54,7 @@ def test_loaded_plains_hint_is_surveyed_not_used_as_a_walk_order(monkeypatch):
     client = World()
     client._protected_home_anchor = ANCHOR
     scout = {"dry": 2}
+    rotation.note_watch(scout, ANCHOR, "dawn", hunt(), False)
     rotation.note_watch(scout, ANCHOR, "dawn", hunt(), False)
     client._automation_state = SimpleNamespace(custom_data={"pearl_scout": scout})
     point = (ANCHOR[0] + 80, ANCHOR[1] - 1, ANCHOR[2])

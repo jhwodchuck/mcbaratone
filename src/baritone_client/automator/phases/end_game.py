@@ -6,6 +6,7 @@ from math import dist, hypot, isfinite
 
 from ..blaze_resupply import clear_resupply, pending, request_resupply, service_resupply
 from ..gameplay_plan import GATEWAY_PEARLS, EyeNeeds, eye_needs
+from .. import warped_expedition
 from ..expedition_observation import expedition_identity, observed_data, verified_active_portal
 from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
@@ -49,6 +50,7 @@ class WorldUnlockHandler(PhaseHandler):
         if snapshot is None:
             return TaskResult.fail("Player dimension unavailable for End Unlock")
         ensure_alive(client, snapshot)
+        warped_expedition.resume(client, state)
         active_portal = verified_active_portal(client, state, snapshot)
         if active_portal:
             clear_resupply(state)
@@ -197,7 +199,7 @@ class WorldUnlockHandler(PhaseHandler):
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
             if resume:
                 hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state, local_only=True)
-            else:
+            elif under_cover or not warped_expedition.attempt(client, state, resources, pearl_target):
                 hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
             if plan.rods_missing:
