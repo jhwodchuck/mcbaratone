@@ -28,7 +28,7 @@ def _source(client, state, home, middle):
     data = _successful_data(client.transport.dispatch("find_blocks", {
         "blocks": [WHEAT, GRASS], "radius": int(HOME_RADIUS), "limit": 128, "center": dict(zip("xyz", home)),
     }))
-    candidates = []
+    candidates = {WHEAT: [], GRASS: []}
     for row in (data or {}).get("found", []):
         pos = x, y, z = tuple(row[k] for k in "xyz")
         if (not all(type(v) is int for v in pos) or dist(home, pos) > HOME_RADIUS
@@ -37,10 +37,26 @@ def _source(client, state, home, middle):
         crop = row.get("block")
         if crop == WHEAT and any(py + 1 == y and max(abs(px - x), abs(pz - z)) <= 2
                                  for px, py, pz in plots):
-            candidates.append((0, dist(home, pos), pos, crop))
+            candidates[WHEAT].append(pos)
         elif crop == GRASS:
-            candidates.append((1, dist(home, pos), pos, crop))
-    for _, _, pos, crop in sorted(candidates)[:8]:
+            candidates[GRASS].append(pos)
+    # Alternate the two sources and advance before travel. An unreachable
+    # mature plant must not win every pass, even if it is the only wheat.
+    cursors = getattr(client, "_farm_seed_cursors", {})
+    client._farm_seed_cursors = cursors
+    for cells in candidates.values():
+        cells.sort(key=lambda pos: (dist(home, pos), pos))
+    remaining = {crop: len(cells) for crop, cells in candidates.items()}
+    for _ in range(min(8, sum(remaining.values()))):
+        crop = cursors.get("next", WHEAT)
+        if not remaining[crop]:
+            crop = GRASS if crop == WHEAT else WHEAT
+        cursors["next"] = GRASS if crop == WHEAT else WHEAT
+        cells = candidates[crop]
+        index = cursors.get(crop, 0) % len(cells)
+        cursors[crop] = index + 1
+        remaining[crop] -= 1
+        pos = cells[index]
         if _confirmed(client, pos, crop):
             return pos, crop
 
@@ -49,7 +65,7 @@ def _confirmed(client, pos, crop):
     x, y, z = pos
     soil = _block_data(client, (x, y - 1, z)) or {}
     plant = _block_data(client, pos) or {}
-    if plant.get("id") != crop:
+    if soil.get("loaded") is not True or plant.get("loaded") is not True or plant.get("id") != crop:
         return False
     if crop == WHEAT:
         return soil.get("id") == "minecraft:farmland" and _age(plant) == 7

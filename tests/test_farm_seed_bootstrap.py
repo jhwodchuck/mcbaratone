@@ -16,6 +16,7 @@ def garden(monkeypatch):
     world = SimpleNamespace(
         age="7", slots=2, held=0, drop=2, walked=[], attacked=[], hostile=False,
         ground="minecraft:farmland", day=2000, crop=seed.WHEAT, here=HOME,
+        soil_loaded=True, plant_loaded=True,
     )
     state = SimpleNamespace(custom_data={
         "base_location": HOME,
@@ -31,9 +32,9 @@ def garden(monkeypatch):
         pos = tuple(args[k] for k in "xyz")
         if cmd == "get_block":
             if pos == SOURCE:
-                return {"id": world.crop, "state": {"age": world.age}}
+                return {"id": world.crop, "state": {"age": world.age}, "loaded": world.plant_loaded}
             assert pos == (2, 64, 18)
-            return {"id": world.ground}
+            return {"id": world.ground, "loaded": world.soil_loaded}
         assert cmd == "attack_block"
         world.attacked.append(pos)
         world.held = world.drop
@@ -132,3 +133,47 @@ def test_uncertain_storage_transfer_stops_recovery(garden, monkeypatch):
     monkeypatch.setattr(seed, "stock_home_seeds", lambda *_: False)
     assert not seed.starter_seeds(client, state, MIDDLE)
     assert not world.attacked and not world.walked
+
+
+@pytest.mark.parametrize("field", ["soil_loaded", "plant_loaded"])
+@pytest.mark.parametrize("loaded", [None, False, 1])
+def test_unverified_block_after_walk_prevents_attack(garden, monkeypatch, field, loaded):
+    client, state, world = garden
+    world.here = SOURCE
+    monkeypatch.setattr(seed, "farm_goto", lambda *a, **k: setattr(world, field, loaded) or True)
+    assert not seed.starter_seeds(client, state, MIDDLE)
+    assert not world.attacked
+
+
+def test_grass_gets_a_turn_despite_many_unripe_plants(garden, monkeypatch):
+    client, state, world = garden
+    wheat = [dict(x=x, y=65, z=z, block=seed.WHEAT) for x in range(-2, 3) for z in (17, 18)]
+    grass = (0, 68, 9)
+    rows = wheat + [dict(zip("xyz", grass), block=seed.GRASS)]
+    monkeypatch.setattr(client.transport, "dispatch", lambda *_: {"found": rows})
+    seen = []
+    monkeypatch.setattr(seed, "_confirmed", lambda _, pos, crop: seen.append(crop) or crop == seed.GRASS)
+    assert seed._source(client, state, HOME, MIDDLE) == (grass, seed.GRASS)
+    assert seen == [seed.WHEAT, seed.GRASS]
+
+
+def test_failed_walk_to_only_wheat_yields_to_grass(garden, monkeypatch):
+    client, state, world = garden
+    grass = (1, 68, 0)
+    rows = [dict(zip("xyz", SOURCE), block=seed.WHEAT), dict(zip("xyz", grass), block=seed.GRASS)]
+    monkeypatch.setattr(client.transport, "dispatch", lambda *_: {"found": rows})
+    monkeypatch.setattr(seed, "_confirmed", lambda *_: True)
+    assert seed._source(client, state, HOME, MIDDLE) == (SOURCE, seed.WHEAT)
+    assert seed._source(client, state, HOME, MIDDLE) == (grass, seed.GRASS)
+
+
+def test_rotate_failed_walk_and_bounded_search(garden, monkeypatch):
+    client, state, world = garden
+    rows = [dict(x=x, y=68, z=1, block=seed.GRASS) for x in range(12)]
+    monkeypatch.setattr(client.transport, "dispatch", lambda *_: {"found": rows})
+    seen = []
+    monkeypatch.setattr(seed, "_confirmed", lambda _, pos, crop: seen.append(pos) or pos[0] >= 8)
+    assert seed._source(client, state, HOME, MIDDLE) is None
+    assert len(set(seen)) == 8
+    assert seed._source(client, state, HOME, MIDDLE) == ((8, 68, 1), seed.GRASS)
+    assert seed._source(client, state, HOME, MIDDLE) == ((9, 68, 1), seed.GRASS)
