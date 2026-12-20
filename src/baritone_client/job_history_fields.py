@@ -14,7 +14,7 @@ HISTORY_FIELDS = {
     "unlock_stall_reset": "reason repeats",
     "pearl_egress": "reason position target success",
     "pearl_recovery": "success reason steps position",
-    "pearl_armor": "reason item repaired remaining chest",
+    "pearl_armor": "reason item repaired remaining chest missing",
     "pearl_resupply": "reason before after target visits item",
     "pearl_shelter": ("reason position placed trimmed rejections first_rejection stage target face stand "
                       "support support_block target_block expected actual error"),
@@ -33,7 +33,7 @@ HISTORY_FIELDS = {
     "bed_exited": "sleeping_samples wake_requested",
     "mining_torches": "kind before after target attempted retry_at",
     "mining_capacity": "free_after required spare_picks items",
-    "pack_space": "free_before free_after required eligible attempted outcome",
+    "pack_space": "free_before free_after required eligible attempted outcome item requested reason",
     "storage_transfer": "chest outcome items direction free_before free_after capacity",
     "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
     "job_outcome": "kind outcome detail duration_ms before after",
