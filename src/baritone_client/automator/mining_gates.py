@@ -67,7 +67,16 @@ def refill_target(state):
     from ..common.material_needs import iron_goal
     from .iron_stockpile import LOW_STOCK, TARGET_STOCK
 
-    return max(LOW_STOCK, min(iron_goal(state), TARGET_STOCK))
+    from .armor_upkeep import FULL_SET_IRON
+    floor = 2 * FULL_SET_IRON if _repairing(state) else LOW_STOCK
+    return max(floor, min(iron_goal(state), TARGET_STOCK))
+
+
+def _repairing(state):
+    from .pearl_armor import needs_resupply
+    from .blaze_resupply import pending
+
+    return needs_resupply(state) and not pending(state)
 
 
 def pending_iron(state, now):
@@ -118,6 +127,9 @@ def mining_offer(client, state, current, cooldown_ready, stock, reasons):
     target = refill_target(state)
     if iron_ready and stock >= target:
         reasons[iron.value] = "stock_met"
+    if gold_ready and _repairing(state):
+        reasons[gold.value] = "armor_resupply"
+        gold_ready = False
     if gold_ready:
         blocker = ("iron_refill_required" if stock < trips.IRON_PICKAXE_MIN_INGOTS else
                    trips._gold_blocker(client, state, reserve=stock < trips.LOW_STOCK))

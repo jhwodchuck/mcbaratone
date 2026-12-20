@@ -1,0 +1,115 @@
+"""Recover from unproductive End preparation across planner rearming and reloads."""
+
+from dataclasses import replace
+from math import ceil
+import time
+
+from ..common.food_supply import _base_anchor
+from ..common.pearl_recovery import _pending
+from ..observability import emit_diagnostic
+from . import gameplay_plan, pack_upkeep, pearl_armor
+from .local_opportunity import OpportunityKind as Kind, scheduler_runtime
+from .state_manager import Phase
+
+KEY = "unlock_recovery"
+MAX_DELAY = 300
+
+
+def _count(row):
+    n = row.get("repeats")
+    return min(9999, n) if type(n) is int and n > 0 else 0
+
+
+def record(state, success, progress, interruption):
+    """Only completed attempts count. Never penalize a survival interruption."""
+    runtime = scheduler_runtime(state)
+    row = runtime.get(KEY)
+    repeats = _count(row) if isinstance(row, dict) else 0
+    if success or progress:
+        runtime.pop(KEY, None)
+        if repeats:
+            emit_diagnostic("unlock_stall_reset", reason="verified" if success else "progress",
+                            repeats=repeats)
+        return
+    if interruption:
+        return
+    repeats += 1
+    delay = 0 if repeats < 3 else min(MAX_DELAY, 30 * 2 ** min(4, repeats - 3))
+    runtime[KEY] = dict(repeats=repeats, delay=delay, retry_at=time.time() + delay)
+
+
+def pace(state, signals, plan):
+    """Run corrective work only at home. Never pace a successful climb waypoint."""
+    if (plan.phase is not Phase.WORLD_UNLOCK or plan.hold or not signals.observed
+            or not signals.inventory_observed or signals.dimension not in ("minecraft:overworld", "overworld")
+            or plan.step == "blaze_supply"):
+        return plan
+    runtime = scheduler_runtime(state)
+    row = runtime.get(KEY)
+    if not isinstance(row, dict):
+        row = {}
+    repairing = pearl_armor.needs_resupply(state)
+    count = _count(row)
+    anchor = _base_anchor(state)
+    home = bool(anchor and pack_upkeep._at_home(signals.position, anchor))
+    climbing = not home and state.custom_data.get("pearl_ascent_pending") is True
+    if climbing:
+        y = signals.position[1]
+        previous = runtime.get("ascent_high")
+        if type(previous) is not int or previous < y:
+            runtime["ascent_high"] = y
+            runtime.pop(KEY, None)
+            return plan
+    else:
+        runtime.pop("ascent_high", None)
+    if not repairing and count < 3:
+        return plan
+    strategy = ("resume_ascent" if climbing else "return_for_repair" if not home else
+                "replenish_kit" if repairing else "check_home_supplies")
+    now = time.time()
+    until = row.get("retry_at")
+    remaining = ceil(until - now) if type(until) in (float, int) and now < until <= now + MAX_DELAY else 0
+    if count >= 3 and not row.get("reported"):
+        row["reported"] = True
+        emit_diagnostic("unlock_stall", repeats=count, delay_s=remaining, strategy=strategy,
+                        position=signals.position, free_slots=signals.free_pack_slots,
+                        pearls=signals.count("minecraft:ender_pearl"),
+                        iron_ingots=signals.count("minecraft:iron_ingot"))
+    # Always offer the handler another turn, including after a failed cleanup.
+    if not remaining and (not home or row.get("offered") or not repairing):
+        return plan
+    row["offered"] = True
+    runtime[KEY] = row
+    hold = (f"WORLD_UNLOCK stalled after {count} attempts, {strategy}, retry in {remaining}s"
+            if remaining else "")
+    jobs = {Kind.PACK_UPKEEP, Kind.GEAR_RECYCLING, Kind.FURNACE_BANK}
+    if repairing:
+        jobs.update((Kind.IRON_REFILL, Kind.ARMOR_UPKEEP))
+    return replace(plan, step="unlock_recovery", hold=hold, allowed=frozenset(jobs))
+
+
+def choose(client, state, signals, now, ready, trace, plan):
+    """Recheck the normal job gates. Never use a gold or ad-hoc mining fallback."""
+    from . import armor_upkeep, furnace_bank, gear_recycling, iron_stockpile
+
+    anchor = _base_anchor(state)
+    if (not anchor or not pack_upkeep._at_home(signals.position, anchor)
+            or not signals.safe_for_local_work or _pending(client)):
+        return None
+    offers = trace.offers if trace is not None else []
+    candidates = [
+        pack_upkeep.select_pack_opportunity(client, state, signals, ready(Kind.PACK_UPKEEP, now)),
+        gear_recycling.select_gear_recycling(client, state, signals, ready(Kind.GEAR_RECYCLING, now)),
+    ]
+    if furnace_bank.built(state):
+        candidates.append(furnace_bank.select_furnace_bank(state, signals, ready(Kind.FURNACE_BANK, now), now=now))
+    if Kind.IRON_REFILL in plan.allowed:
+        free = signals.free_pack_slots
+        if type(free) is int and iron_stockpile.ROOM_WANTED <= free <= 36:
+            candidates.append(armor_upkeep.select_armor_opportunity(
+                client, signals, ready(Kind.ARMOR_UPKEEP, now), state))
+            candidates.append(iron_stockpile.select_mining_job(client, state, signals, now, ready, trace))
+        elif trace is not None:
+            trace.mining_reasons[Kind.IRON_REFILL.value] = "pack_space"
+    offers.extend(job for job in candidates if job and plan.allows(job))
+    return gameplay_plan.select_provider(plan, offers, scheduler_runtime(state))
