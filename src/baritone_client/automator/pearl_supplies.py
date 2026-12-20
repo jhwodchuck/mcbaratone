@@ -19,13 +19,13 @@ BUILD = len(tuple(pearl_shelter._build_plan((0, 0, 0))))
 TARGET = BUILD + 8  # best effort, never require extra blocks for an existing roof
 
 
-def _sources(state, anchor, here, counts):
+def _sources(state, anchor, here, counts, items=pearl_shelter.MATERIALS):
     catalog = _Stock(state)
     eligible = {p for p, row, _ in _home_rows(catalog, anchor)
                 if _fleet_managed(row) and row.get("capacity_slots") in (27, 54)}
     eligible -= unavailable(state)
     choices = []
-    for item in pearl_shelter.MATERIALS:
+    for item in items:
         allowed = eligible - reserved_home_cells(catalog, [item])
         for row in catalog.find_item(item):
             pos = tuple(row[k] for k in "xyz")

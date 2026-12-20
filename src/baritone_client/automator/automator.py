@@ -22,7 +22,7 @@ from .systems import SafetySystem, HungerSystem, MappingSystem
 from .telemetry import TelemetrySystem
 from .strategic_state import StrategicState, strategy_for
 from ..common.nether import find_nearest_portal
-from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired, TaskResult
+from ..common.tasks import PacingHoldRequired, PlayerDeathDetected, SurvivalRecoveryRequired, TaskResult
 from ..actions.death_recovery_action import DeathRecoveryAction
 from ..core.interfaces import ActionContext, ActionResult
 from ..actions.base import BaseAction
@@ -335,16 +335,8 @@ class EndGameAutomator:
 
 
     def run(self, resume: bool = True, *, max_postgame_iterations: Optional[int] = None) -> bool:
-        """
-        Run the automation loop.
-        
-        Args:
-            resume: Whether to attempt checkpoint resumption
-            
-        Returns:
-            True if the terminal city objective is verified, False if stopped/failed.
-            ``max_postgame_iterations`` is a test/one-shot seam; normal runs
-            remain in postgame until ``stop()`` is called externally.
+        """Resume if requested and run until stopped or terminal city verification.
+        Only tests or one-shot runs should bound postgame iterations.
         """
         self._running = True
         
@@ -412,8 +404,15 @@ class EndGameAutomator:
                     continue
 
                 try:
+                    # A return in progress owns travel before meal gates, backoff and local work.
+                    from . import village_trading
+                    village_trading.resume(self.client, self.state)
                     decision = self.scheduler.next_step(self.planner)
                 except PlayerDeathDetected:
+                    continue
+                except PacingHoldRequired:
+                    self._save_checkpoint()
+                    hold_between_turns(self.client, duration=5.0)
                     continue
                 except SurvivalRecoveryRequired:
                     hold_between_turns(self.client, duration=5.0)

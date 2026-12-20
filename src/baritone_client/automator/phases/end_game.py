@@ -6,7 +6,7 @@ from math import dist, hypot, isfinite
 
 from ..blaze_resupply import clear_resupply, pending, request_resupply, service_resupply
 from ..gameplay_plan import GATEWAY_PEARLS, EyeNeeds, eye_needs
-from .. import warped_expedition
+from .. import village_trading, warped_expedition
 from ..expedition_observation import expedition_identity, observed_data, verified_active_portal
 from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
@@ -51,6 +51,7 @@ class WorldUnlockHandler(PhaseHandler):
             return TaskResult.fail("Player dimension unavailable for End Unlock")
         ensure_alive(client, snapshot)
         warped_expedition.resume(client, state)
+        village_trading.resume(client, state)
         active_portal = verified_active_portal(client, state, snapshot)
         if active_portal:
             clear_resupply(state)
@@ -197,15 +198,20 @@ class WorldUnlockHandler(PhaseHandler):
             if under_cover and not self._continue_under_cover(client, state):
                 return False
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
+            village_result = False
             if resume:
                 hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state, local_only=True)
-            elif under_cover or not warped_expedition.attempt(client, state, resources, pearl_target):
-                hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
+            else:
+                village_result = village_trading.attempt(client, state, pearl_target)
+                if not village_result and (under_cover or not warped_expedition.attempt(client, state, resources, pearl_target)):
+                    hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
             if plan.rods_missing:
                 return self._blaze_shortfall(state, plan, queue_resupply)
             pearl_target = plan.eyes_needed + GATEWAY_PEARLS
             if pearls < pearl_target:
+                if village_result == village_trading.PRODUCTIVE:
+                    raise PacingHoldRequired("verified village trades returned, recheck pearl needs")
                 print(f"  Eye crafting blocked: Ender pearls remain {pearls}/{pearl_target}.")
                 return False
         if plan.eyes_needed and not ensure_supplies(
