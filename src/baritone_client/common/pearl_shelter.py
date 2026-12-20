@@ -112,6 +112,14 @@ def _grass(blocks, center):
             and blocks.get((p[0], p[1] - 1, p[2])) == "minecraft:grass_block"]
 
 
+def build_window(live, *, starting=False):
+    """Reserve 75 seconds for the approach. Only verified dry daylight permits new work."""
+    tick = live.get("world_time")
+    return (live.get("dimension") == "minecraft:overworld" and type(tick) is int and tick >= 0
+            and tick % 24000 < (10500 if starting else 12000)
+            and live.get("is_raining") is False and live.get("is_thundering") is False)
+
+
 def _trim(client, center, target):
     x, y, z = target
 
@@ -141,6 +149,8 @@ def _trim(client, center, target):
             return refuse("trim_geometry_changed")
         # One swing, never a held dig. A delayed tick needs another read,
         # never another attack on a potentially different block.
+        if not build_window(_read(client, "get_state")):
+            return refuse("await_daylight")
         client.transport.dispatch("attack_block", {"x": x, "y": y, "z": z})
         for _ in range(10):
             time.sleep(.07)
@@ -222,6 +232,8 @@ def _place(client, target, face, stand, item):
         support_block, target_block = _block(client, support), _block(client, target)
         if support_block not in GROUND or target_block not in AIR:
             return refuse("placement_geometry_changed", support_block=support_block, target_block=target_block)
+        if not build_window(_read(client, "get_state")):
+            return refuse("await_daylight")
         _read(client, "place_block", x=x, y=y, z=z, block=item, expected_item=item, support_face=face)
         actual = _block(client, target)
         return actual == item or refuse("placement_postcondition_missing", expected=item, actual=actual)
@@ -322,6 +334,8 @@ def prepare(client, state, center):
         if not center:
             return stop("no_clear_site")
         if plan or grass:
+            if not build_window(_read(client, "get_state")):
+                return stop("await_daylight")
             counts = inventory.get_inventory(client)
             if sum(counts.get(item, 0) for item in MATERIALS) < len(plan):
                 return stop("insufficient_blocks")
@@ -332,6 +346,8 @@ def prepare(client, state, center):
             with movement_guard(client):
                 for cell in grass:
                     step = dict(target=cell, stage="trim")
+                    if not build_window(_read(client, "get_state")):
+                        return stop("await_daylight")
                     if not _trim(client, center, cell):
                         return stop("grass_unverified")
                     trimmed += 1
@@ -339,6 +355,8 @@ def prepare(client, state, center):
                 for target, face, stand in plan:
                     step = dict(target=target, face=face, stand=stand, stage="place")
                     item = next(i for i in MATERIALS if counts.get(i, 0) > 0)
+                    if not build_window(_read(client, "get_state")):
+                        return stop("await_daylight")
                     if not _stand(client, stand):
                         return stop("stand_unreachable")
                     if not _place(client, target, face, stand, item):
