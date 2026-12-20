@@ -68,7 +68,7 @@ def _flats(client, center, dim):
     requested = FLOORS[dim] + OBSTRUCTIONS + (TREES if dim == OVERWORLD else ())
     scan = _read(client, "find_blocks", blocks=list(requested), radius=RADIUS, center=origin, limit=LIMIT)
     if scan.get("center") != origin or scan.get("dimension") != dim or scan.get("complete") is not True:
-        return []
+        return [], set()
     found = scan["found"]
     if not isinstance(found, list) or len(found) >= LIMIT:
         raise ValueError("invalid surface scan")
@@ -123,7 +123,35 @@ def _flats(client, center, dim):
                                     for dx, dz in BEARINGS):
             continue
         options.append(((x, y + 1, z), cost))
-    return options
+    return options, {cell for cell, block in obstacles.items() if block in TREES}
+
+
+def _screening(feet, trees, centers):
+    """Prefer open views through the sides of the shelter. This never verifies visibility."""
+    x, y, z = feet
+    score = 0
+    for dx, dz in BEARINGS:
+        if any((x + dx * step, h, z + dz * step) in trees
+               for step in range(3, 10) for h in (y + 1, y + 2)):
+            score += 2
+        elif not any(abs(x + dx * 9 - cx) <= RADIUS and abs(z + dz * 9 - cz) <= RADIUS
+                     and abs(x - cx) <= RADIUS and abs(z - cz) <= RADIUS
+                     and cy - RADIUS <= y + 1 <= y + 2 <= cy + RADIUS for cx, cy, cz in centers):
+            # The edge of the survey is unknown, not a clear line of sight.
+            score += 1
+    return score
+
+
+def _rotated_roof(client, visited):
+    from .pearl_shelter import _point
+
+    data = getattr(getattr(client, "_automation_state", None), "custom_data", None)
+    scout = data.get("pearl_scout") if isinstance(data, dict) else None
+    if isinstance(scout, dict) and scout.get("alternate_complete") is True:
+        roof = _point(scout.get("alternate"))
+        if roof and roof in visited:
+            return roof
+    return None
 
 
 def _clear(client, feet, dim, pad):
@@ -203,13 +231,22 @@ def sites(client, anchor, visited, *, target=None):
         else:
             cursor = 0
         options = {}
+        trees, surveyed = set(), []
+        roof = None if nether else _rotated_roof(client, visited)
         for center in centers[:MAX_SCANS]:
             try:
-                flats = _flats(client, center, dim)
+                flats, canopy = _flats(client, center, dim)
             except ValueError:
                 # _read rejects incomplete snapshots, including unloaded edge chunks.
                 continue
+            trees.update(canopy)
+            if flats or canopy:
+                surveyed.append(center)
             for feet, cost in flats:
+                # Two 5x5 roofs overlap within four blocks. The builder can
+                # shift up to three more in either axis to find a clear pad.
+                if roof and max(abs(feet[0] - roof[0]), abs(feet[2] - roof[2])) <= 7:
+                    continue
                 if area and area[0] <= feet[0] <= area[2] and area[1] <= feet[2] <= area[3]:
                     continue
                 if home and _near(feet, home, HOME_RADIUS + 4):
@@ -222,6 +259,12 @@ def sites(client, anchor, visited, *, target=None):
                 rank = (cost is None, gap, cost or 0, distance, _distance(feet, center))
                 if feet not in options or rank < options[feet]:
                     options[feet] = rank
+        if trees:
+            # Merge overlapping surveys before scoring, so an edge view cannot
+            # hide trees that were visible from a neighbouring scan.
+            for feet, rank in options.items():
+                if not rank[0]:
+                    options[feet] = (*rank[:2], _screening(feet, trees, surveyed), *rank[2:])
         probes = 0
         for feet in _spread(options):
             if probes >= MAX_PROBES or len(selected) >= MAX_SITES:
