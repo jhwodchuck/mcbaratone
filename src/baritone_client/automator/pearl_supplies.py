@@ -1,5 +1,6 @@
 """Top up one canopy and a small travel margin from managed home stock."""
 
+import json
 from math import dist, floor
 import sqlite3
 
@@ -19,19 +20,37 @@ BUILD = len(tuple(pearl_shelter._build_plan((0, 0, 0))))
 TARGET = BUILD + 8  # best effort, never require extra blocks for an existing roof
 
 
-def _sources(state, anchor, here, counts, items=pearl_shelter.MATERIALS):
+def _sources(state, anchor, here, counts, items=pearl_shelter.MATERIALS, *, trade=False):
     catalog = _Stock(state)
-    eligible = {p for p, row, _ in _home_rows(catalog, anchor)
-                if _fleet_managed(row) and row.get("capacity_slots") in (27, 54)}
-    eligible -= unavailable(state)
+    eligible, overflow = set(), set()
+    for pos, row, _ in _home_rows(catalog, anchor):
+        if trade and row.get("purpose") == "mining_overflow":
+            meta = row.get("metadata_json")
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except ValueError:
+                    continue
+            if not isinstance(meta, dict):
+                continue
+            if (row.get("container_type") == "minecraft:chest" and row.get("capacity_slots") == 27
+                    and meta.get("player_owned", False) is False and meta.get("fleet_managed", True) is True
+                    and meta.get("canonical_coordinate", pos) in (pos, list(pos))):
+                overflow.add(pos)
+        elif _fleet_managed(row) and row.get("capacity_slots") in (27, 54):
+            eligible.add(pos)
     choices = []
     for item in items:
-        allowed = eligible - reserved_home_cells(catalog, [item])
+        pool = eligible | overflow if item == "minecraft:rotten_flesh" else eligible
+        allowed = pool - reserved_home_cells(catalog, [item]) - unavailable(state)
         for row in catalog.find_item(item):
             pos = tuple(row[k] for k in "xyz")
             if pos in allowed and row["dimension"] == "minecraft:overworld" and row["count"] > 0:
-                choices.append((not counts.get(item), dist(pos, here), pos, item))
-    return [(pos, item) for _, _, pos, item in sorted(choices)]
+                rank = -row["count"] if trade else not counts.get(item)
+                choices.append((rank, dist(pos, here), pos, item, pos in overflow))
+    if trade:
+        return [(pos, item, single) for _, _, pos, item, single in sorted(choices)]
+    return [(pos, item) for _, _, pos, item, _ in sorted(choices)]
 
 
 def _total(counts):

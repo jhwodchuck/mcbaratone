@@ -216,7 +216,8 @@ def run(monkeypatch):
     monkeypatch.setattr(trading.inventory, "equip_best_weapon", lambda _: True)
     monkeypatch.setattr(trading.pearl_armor_kit, "gaps", lambda _: {})
     monkeypatch.setattr(trading.navigation, "goto_xz", walk)
-    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_: [])
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_, **kw: [])
+    monkeypatch.setattr(trading, "_accessible", lambda *_: True)
     for module in (merchant, trading):
         monkeypatch.setattr(module, "emit_diagnostic", lambda event, **kw: events.append(dict(event=event, **kw)))
     return client, state, bridge, events
@@ -307,9 +308,10 @@ def test_first_visit_earns_from_flesh_then_levels_cleric_on_next_visit(run, monk
     bridge.screen = menu(offer(market.FLESH, 32, GEM), level=1, xp=0)
     chest = (2, 70, 1)
 
-    def sources(state, home, here, counts, items):
+    def sources(state, home, here, counts, items, *, trade):
+        assert trade
         assert market.FLESH in items
-        return [(chest, market.FLESH)]
+        return [(chest, market.FLESH, False)]
 
     def withdraw(client, point, items, **args):
         assert point == chest and items == [market.FLESH] and args["target_total"] == 128
@@ -326,7 +328,7 @@ def test_first_visit_earns_from_flesh_then_levels_cleric_on_next_visit(run, monk
     assert book["merchants"]["adult"]["buys"] == [market.FLESH]
     assert not trading._destination([location(DEST)], HOME, book, Counter(), trading.time.time() + 500)
     book.update(retry_at=0, visits=[])
-    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_: [])
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_, **kw: [])
     bridge.screen = menu(offer(GEM, 1, "minecraft:redstone", quantity=2), level=1, xp=8)
     assert trading.attempt(client, state, 10)
     assert bridge.counts["minecraft:redstone"] == 2 and bridge.counts[GEM] == 1
@@ -346,7 +348,7 @@ def test_farmer_only_takes_surplus(run):
 
 def test_unverified_home_withdrawal_stops_before_travel(run, monkeypatch):
     client, state, bridge, events = run
-    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_: [(HOME, market.FLESH)])
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_, **kw: [(HOME, market.FLESH, False)])
     monkeypatch.setattr(trading, "withdraw_bounded_items", lambda *a, **kw: 64)
     assert trading.attempt(client, state, 1)
     assert bridge.loc == HOME and not bridge.trades and "get_entities" not in bridge.calls
@@ -513,3 +515,123 @@ def test_first_purchase_vacates_hotbar_for_subsequent_swaps(run, monkeypatch):
     monkeypatch.setattr(merchant, "pack", lambda _: (Counter({GEM: 1}), 10, {}))
     merchant._stack_output(client, SimpleNamespace(result=GEM, quantity=1), 1, Counter({GEM: 1}))
     assert calls[-1] == ("inventory_click", dict(slot=37, type="QUICK_MOVE", button=0, sync_id=0))
+
+
+def test_trade_load_uses_accessible_overflow_and_skips_blocked_and_small_sources(run, monkeypatch):
+    client, state, bridge, events = run
+    blocked, good, small = (1, 70, 0), (2, 70, 0), (3, 70, 0)
+    bridge.counts[GEM] = 0
+    bridge.entity["level"] = 1
+    bridge.screen = menu(offer(market.FLESH, 32, GEM), level=1, xp=0)
+    rows = [(blocked, market.FLESH, False), (good, market.FLESH, True),
+            (small, market.FLESH, True), (small, CARROT, False)]
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *a, **kw: rows)
+    monkeypatch.setattr(trading, "_accessible", lambda _, p, single: p != blocked)
+    opened = []
+
+    def take(client, pos, items, **kwargs):
+        opened.append(pos)
+        assert kwargs["require_single_chest"] and kwargs["require_plain_feed"]
+        bridge.counts[market.FLESH] += 64
+        return 64
+
+    monkeypatch.setattr(trading, "withdraw_bounded_items", take)
+    assert trading.attempt(client, state, 5)
+    assert opened == [good]
+    assert events[-1]["trades"] == 2 and events[-1]["emeralds"] == 2
+    assert any(e.get("chest") == blocked and e["reason"] == "no_verified_access" for e in events)
+    assert any(e.get("chest") == good and e["quantity"] == 64 for e in events)
+
+
+def test_overflow_only_for_flesh_in_unreserved_single_home_chests(monkeypatch):
+    supplies = trading.pearl_supplies
+    rows = [dict(x=x, y=70, z=0, dimension=trading.OVERWORLD, purpose="mining_overflow",
+                 container_type="minecraft:chest", capacity_slots=27, count=x,
+                 metadata_json={"player_owned": x == 1}) for x in range(1, 12)]
+    rows[3]["capacity_slots"] = 54
+    rows[4]["metadata_json"] = {"canonical_coordinate": [4, 70, 0]}
+    rows[5]["purpose"] = "general_storage"
+    rows[6]["metadata_json"] = {"fleet_managed": False}
+    rows[7]["metadata_json"] = "{}"
+    rows[9]["metadata_json"] = "{"
+    rows[10]["metadata_json"] = "[]"
+    catalog = SimpleNamespace(list_containers=lambda: rows, machine_cells={(3, 70, 0)},
+                              find_item=lambda item: rows)
+    monkeypatch.setattr(supplies, "_Stock", lambda _: catalog)
+    state = SimpleNamespace()
+    assert supplies._sources(state, HOME, HOME, {}, [CARROT], trade=True) == [((6, 70, 0), CARROT, False)]
+    assert supplies._sources(state, HOME, HOME, {}, [market.FLESH]) == [((6, 70, 0), market.FLESH)]
+    assert supplies._sources(state, HOME, HOME, {}, [market.FLESH], trade=True) == [
+        ((9, 70, 0), market.FLESH, True), ((8, 70, 0), market.FLESH, True), ((6, 70, 0), market.FLESH, False)]
+
+
+def test_enclosed_chest_is_skipped_before_any_interaction():
+    blocks = {HOME: "chest", (1, 70, 0): "chest", (-1, 70, 0): "chest",
+              (0, 70, 1): "chest", (0, 70, -1): "oak_planks", (0, 71, -1): "oak_planks"}
+
+    def read(route, params):
+        assert route == "get_block"
+        point = tuple(params[k] for k in "xyz")
+        block = blocks.get(point, "stone" if point[1] == 69 else "air")
+        return dict(id="minecraft:" + block, loaded=True, state=dict(type="single"))
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=read))
+    assert not trading._accessible(client, HOME, True)
+    blocks[(1, 70, 0)] = "air"
+    assert trading._accessible(client, HOME, True)
+
+
+@pytest.mark.parametrize("size,side", [(54, "single"), (27, "left"), (27, None)])
+def test_changed_overflow_refuses_before_any_transfer(monkeypatch, size, side):
+    from baritone_client.common import container_transfer as transfer
+
+    calls = []
+
+    def dispatch(route, params):
+        calls.append(route)
+        return dict(id="minecraft:chest", state=dict(type=side))
+
+    monkeypatch.setattr(transfer, "count_item", lambda *_: 0)
+    monkeypatch.setattr(transfer, "open_verified_container", lambda *a, **kw: {})
+    monkeypatch.setattr(transfer, "_screen_data", lambda *a, **kw: ([], size, 1))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert transfer.withdraw_bounded_items(client, HOME, [market.FLESH], target_total=64,
+                                           require_single_chest=True) == -1
+    assert "inventory_click" not in calls and calls[-1] == "close_screen"
+
+
+def test_compact_trade_records_keep_destinations_and_accepted_goods(tmp_path, monkeypatch):
+    import json
+    from baritone_client import observability
+
+    monkeypatch.setattr(observability, "_OUTPUT_DIR", tmp_path)
+    observability.emit_event("village_trip", stage="depart", destination=DEST)
+    observability.emit_event("villager_offer", buys=[market.FLESH, "untrusted data", 1])
+    trip, observed = map(json.loads, (tmp_path / "telemetry/job_history.jsonl").read_text().splitlines())
+    assert trip["destination"] == list(DEST)
+    assert observed["buys"] == [market.FLESH]
+
+
+def test_partner_stand_is_available_only_for_normal_storage(monkeypatch):
+    from baritone_client.common import chest_pairs, container_reads
+
+    partner = (1, 70, 0)
+    monkeypatch.setattr(trading, "_read", lambda *a, **kw: dict(loaded=True, id="minecraft:chest", state={"type": "left"}))
+    monkeypatch.setattr(container_reads, "_stand_candidates", lambda _, p: iter([DEST] if p == partner else []))
+    monkeypatch.setattr(chest_pairs, "chest_partner", lambda *_: partner)
+    assert trading._accessible(None, HOME, False)
+    assert not trading._accessible(None, HOME, True)
+
+
+def test_long_scout_takes_carrots_even_with_flesh(run, monkeypatch):
+    client, state, bridge, _ = run
+    bridge.counts[market.FLESH] = 64
+    book = dict(world="world", trip=dict(home=HOME, destination=(400, 70, 0)), merchants={})
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *a, **kw: [(HOME, CARROT, False)])
+
+    def take(*args, **kwargs):
+        bridge.counts[CARROT] += 10
+        return 10
+
+    monkeypatch.setattr(trading, "withdraw_bounded_items", take)
+    assert trading._load(client, state, book)[CARROT] == 64

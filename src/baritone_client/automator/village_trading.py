@@ -168,6 +168,21 @@ def _walk(client, state, book, dest, *, returning=False, approach=False):
     raise ValueError("travel_limit")
 
 
+def _accessible(client, pos, single):
+    from ..common.chest_pairs import chest_partner
+    from ..common.container_reads import _stand_candidates
+
+    block = _read(client, "get_block", **dict(zip("xyz", pos)))
+    if block.get("loaded") is not True:
+        return False
+    if single and (block.get("id") != "minecraft:chest" or block.get("state", {}).get("type") != "single"):
+        return False
+    if next(_stand_candidates(client, pos), None) is not None:
+        return True
+    partner = None if single else chest_partner(client, pos)
+    return bool(partner and next(_stand_candidates(client, partner), None))
+
+
 def _load(client, state, book):
     home, dest = book["trip"]["home"], book["trip"]["destination"]
     known = _local(book, dest)
@@ -176,24 +191,37 @@ def _load(client, state, book):
         wanted.add(market.GEM)
     here = _stop(client, state, book)
     counts, free, _ = merchant.pack(client)
-    rows = pearl_supplies._sources(state, home, here, counts, wanted | {market.CARROT})
+    rows = pearl_supplies._sources(state, home, here, counts, wanted | {market.CARROT}, trade=True)
     visits = 0
-    for pos, item in sorted(rows, key=lambda pair: list(LOAD).index(pair[1])):
+    blocked = set()
+    scout = not known and _range(home, dest) <= SHORT
+    for pos, item, single in sorted(rows, key=lambda pair: list(LOAD).index(pair[1]))[:16]:
         # Preserve six slots for purchases and for travel recovery.
+        if item == market.FLESH and counts[item] >= 64 and counts[item] % 32 == 0:
+            continue  # A full stack already pays for two offers.
+        if pos in blocked or (item == market.CARROT and market.reserve_count(counts) >= 32
+                              and (item not in wanted or (scout and counts[market.FLESH] >= 32))):
+            continue
         load = 64 if item == market.CARROT and item not in wanted else LOAD[item]
         target = min(load, counts[item] + max(0, free - 6) * 64)
         if counts[item] >= target or visits >= 4:
             continue
         if not pack_upkeep._at_home(_stop(client, state, book), home):
             raise ValueError("left_home")
+        if not _accessible(client, pos, single):
+            blocked.add(pos)
+            _record("skip", "no_verified_access", chest=pos, item=item)
+            continue
         visits += 1
         moved = withdraw_bounded_items(client, pos, [item], target_total=target, open_attempts=1,
-                                       allow_recovery_access=False, require_plain_feed=True)
+                                       allow_recovery_access=False, require_plain_feed=True,
+                                       require_single_chest=single)
         if getattr(client, "_storage_survival_abort", False):
             raise SurvivalRecoveryRequired("trade stock withdrawal interrupted")
         after, free, _ = merchant.pack(client)
         if not market.natural(moved) or after[item] - counts[item] != moved:
             raise ValueError("unverified_withdrawal")
+        _record("load", "verified" if moved else "empty", chest=pos, item=item, quantity=moved)
         counts = after
     if free < 6 or market.reserve_count(counts) < 32:
         raise ValueError("travel_reserve")
