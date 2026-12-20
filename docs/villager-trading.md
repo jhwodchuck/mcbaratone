@@ -1,0 +1,102 @@
+# Villager trading for Ender pearls
+
+The End preparation phase can earn emeralds from surplus goods and buy
+pearls from existing adult clerics. It uses the guarded trade route in
+the Fabric bridge. It does not move or breed villagers, change professions,
+break workstations or construct a trading hall.
+
+## When a trip starts
+
+The controller first checks the pearl requirement for Eyes and gateway
+travel, including available banked pearls. The normal hunt equipment check
+must pass. After at least one empty watch, a clear daylight window can
+be used for a village visit. An unfinished hunting shelter keeps priority.
+Ordinary hunts remain available when a trip is ineligible.
+
+A departure needs all of the following.
+
+- A known home, a recorded Overworld village, a verified world identity
+  and a bridge reporting `guarded_trade_v1`.
+- A safe stationary start within 96 horizontal blocks of home. Loading
+  uses managed home storage with the same exclusions as shelter supplies.
+  An inventory recount must match each withdrawal.
+- At least 18 health, 18 hunger, 32 bread-equivalent meals, a verified
+  combat kit and six free pack slots after loading trade goods.
+- Time for the outward and return walks before dusk. The initial village
+  center must be within 256 horizontal blocks of home. Reaching a nearby
+  village, observing a merchant and verifying a normal return unlocks
+  known village centers up to 768 blocks away. The time check can still
+  rule out a distant trip, especially after the first part of the morning.
+
+The controller disables digging and placement during travel. It checks
+the route and stops at intervals of about 64 blocks. A visit considers
+up to five merchants near the recorded center. Conditions are rechecked
+at each stop and before payment. The return follows verified outward
+stops in reverse when available. If interrupted, the controller only
+attempts the return on the next End preparation pass. A verified home
+arrival starts a ten-minute cooldown. Nearby village markers share a
+30-minute visit cooldown.
+
+## What the bot can pay
+
+All prices come from the current menu. These ceilings apply to a single
+trade. A second input, a sold-out offer, a modified payment stack or an
+unverified menu disqualifies the payment.
+
+| Villager | Goods sold for one emerald | Minimum left in the pack |
+| --- | --- | --- |
+| Farmer | 22 carrots | 54 carrots |
+| Farmer | 15 beetroot | 1 beetroot |
+| Farmer | 26 potatoes | 16 potatoes |
+| Farmer | 20 wheat | 24 wheat |
+| Fletcher | 32 sticks | 16 sticks |
+| Cleric | 32 rotten flesh | 0 rotten flesh |
+
+The food reserve also applies after a sale. An unknown village gets a
+first visit with available carrots, rotten flesh and emeralds. Later
+loads use recorded offers. Merchant observations expire after six hours.
+They guide packing and destinations only. Every payment needs fresh
+evidence from the villager and the current screen.
+
+An expert or master cleric can sell one pearl for up to five emeralds.
+If no affordable pearl supplier is known, a lower-level cleric can gain
+experience from sales of redstone, lapis lazuli or glowstone. The bot
+pays at most one, one or four emeralds respectively. It stops buying
+leveling goods when the next level has enough XP or the trip has spent
+12 emeralds on leveling. Each trip allows at most 16 verified trades.
+There is no guarantee that an expert cleric will offer pearls.
+
+## Reading the evidence
+
+The controller writes these events to telemetry and compact job history.
+
+| Event | What it proves |
+| --- | --- |
+| `villager_offer` | Merchant identity, profession, level, XP, accepted goods and whether a qualifying pearl offer exists. An offer can be out of stock. |
+| `villager_trade` | A one-use receipt matched the observed price and the inventory gained the result after the menu closed. The purpose is `earn`, `level` or `pearl`. |
+| `village_trip` | Departure, skipped work, stop reason, recovery or verified home arrival. The home event gives net changes in carried emeralds and pearls and the count of confirmed trades. |
+
+Use a confirmed pearl purchase and a home event with positive pearl
+change to verify collection and return. A positive pack delta on its
+own cannot explain where a pearl came from. When space is tight, the
+controller tries to bank only surplus trade cargo, preserving the
+pre-trip amounts, currency and pearls.
+
+## Interrupted purchases
+
+The checkpoint stores `custom_data.pearl_trading`, scoped to the world.
+The controller saves a `pending` order before sending one guarded
+`select_trade` request with the screen ID and exact offer. It checks the
+use counter and result, closes the matching merchant screen, then
+checks the final payment and result counts. Closing first lets the
+server return unused items from the merchant input slots.
+
+If a receipt is lost or inventory changes cannot be reconciled, the
+order remains pending across restarts. Further trading is blocked.
+Compare its recorded before-counts, price, result, timestamp and merchant
+with the actual inventory and telemetry before any operator-approved
+reconciliation. Restarting does not authorize replay. Hunting can
+continue after the return is verified.
+
+Run the offline simulations with
+`python -m pytest -q tests/test_village_trading.py`.

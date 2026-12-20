@@ -185,6 +185,13 @@ The [home machine guide](docs/home-machines.md) covers the opt-in cane
 harvester, hopper-fed crafter, charcoal XP kiln and iron farm collection.
 It includes site requirements and the evidence used to verify output.
 
+## Villager trading for Ender pearls
+
+After an empty hunting watch, the End preparation phase can visit known
+villages in daylight, sell surplus goods, level a cleric and buy missing
+pearls. The [trading guide](docs/villager-trading.md) explains the price
+limits, travel checks, trade receipts and recovery after an interruption.
+
 ## License and trademarks
 
 First-party source is available under the [MIT License](LICENSE). Bundled third-party components retain their own licenses; see [Third-party notices](THIRD_PARTY_NOTICES.md).
