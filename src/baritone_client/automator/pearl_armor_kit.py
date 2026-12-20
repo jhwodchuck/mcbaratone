@@ -192,7 +192,7 @@ def _hold(reason, missing=None):
     return False
 
 
-def ready_to_hunt(client, state):
+def ready_to_hunt(client, state, *, local_only=False):
     """Try one bounded rearm, then yield to managed replenishment if still short."""
     from ..common import escape_kit
     from .pearl_supplies import top_up
@@ -227,10 +227,20 @@ def ready_to_hunt(client, state):
                 return _hold("managed_resupply_needed", missing)
         state.custom_data.pop(KEY, None)
         state.custom_data.pop(BATCH, None)
-        top_up(client, state)
-        if not pack_upkeep.prepare_departure(client, state):
-            state.custom_data["pearl_return_for_space"] = True
-            return _hold("departure_pack_full")
+        from ..common.pearl_shelter import at_partial_site
+        if local_only:
+            if not at_partial_site(client, state):
+                return _hold("left_site")
+            # Trimming grass or litter can fill a slot after departure.
+            free = observed_free_slots(_read(client, "get_inventory"))
+            if free is None or free < 3:
+                state.custom_data["pearl_return_for_space"] = True
+                return _hold("site_pack_full")
+        else:
+            top_up(client, state)
+            if not pack_upkeep.prepare_departure(client, state):
+                state.custom_data["pearl_return_for_space"] = True
+                return _hold("departure_pack_full")
         state.custom_data.pop("pearl_return_for_space", None)
         if gaps(client) != {} or not NetherAndBlazeHandler._nether_loadout_ready(client):
             return _hold("departure_kit_changed")

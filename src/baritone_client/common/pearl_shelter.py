@@ -34,6 +34,16 @@ def saved_center(state):
     return _point(plan.get("center")) if isinstance(plan, dict) else None
 
 
+def at_partial_site(client, state):
+    """Check only for local continuation. A saved plan never proves cover."""
+    data = getattr(state, "custom_data", {})
+    row = data.get("pearl_shelter")
+    if not isinstance(row, dict) or row.get("complete") is not False:
+        return False
+    center = saved_center(state)
+    return bool(center and _here(client) in _square(center))
+
+
 def _view(client, radius):
     blocks = {}
     rows = _read(client, "get_view", radius=radius)["voxels"]
@@ -351,7 +361,7 @@ def _choose(blocks, center, saved, home, diagnostics=None):
     return best or (None, [], [])
 
 
-def prepare(client, state, center):
+def prepare(client, state, center, *, fixed_site=False):
     """Return only a physically occupied, freshly verified refuge."""
     placed = trimmed = 0
     diagnostics = {}
@@ -373,7 +383,7 @@ def prepare(client, state, center):
             return stop("outside_site")
         home = getattr(client, "_protected_home_anchor", None) or state.custom_data.get("base_location")
         center, plan, grass = _choose(_view(client, 9), center, saved_center(state), home, diagnostics)
-        if not center:
+        if not center or (fixed_site and center != saved_center(state)):
             return stop("no_clear_site")
         if plan or grass:
             if center == saved_center(state):

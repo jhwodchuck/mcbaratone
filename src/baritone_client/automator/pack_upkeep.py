@@ -31,7 +31,7 @@ WOODS = ("oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "
 #: named any of them, so every tidy ended "no_excess".
 BANKABLE_PICKUPS = frozenset({
     "minecraft:polished_andesite_stairs", "minecraft:stone_bricks", "minecraft:white_banner",
-    "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
+    "minecraft:leaf_litter", "minecraft:lead", "minecraft:leather", "minecraft:red_mushroom", "minecraft:brown_mushroom",
     "minecraft:bone_meal",  # composter output; nothing spends it from the pack
     "minecraft:ominous_bottle", "minecraft:crimson_roots", "minecraft:warped_roots",  # no consumer
     "minecraft:magma_cream",  # brewing withdraws it from home
