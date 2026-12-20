@@ -381,7 +381,9 @@ def select_armor_opportunity(
 
         if supply := restock_opportunity(client, state, signals):
             return supply
-    if gaps := kit_gaps(client):
+    from .pearl_armor import needs_resupply
+
+    if not needs_resupply(state) and (gaps := kit_gaps(client)):
         names = ", ".join(g.split(":")[1] for g in gaps)
         return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 195, f"no usable weapon/pickaxe; can craft {names}")
     # Freezing outranks the iron plan and ignores the "already dressed" exit:
@@ -411,7 +413,7 @@ def select_armor_opportunity(
     if worn >= TARGET_ARMOR_PIECES:
         from .weapon_upkeep import sword_upgrade_target
 
-        if target := sword_upgrade_target(client):
+        if not needs_resupply(state) and (target := sword_upgrade_target(client)):
             name = target.split(":")[1].replace("_", " ")
             return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 175, f"fully armoured; can craft {name}")
         return None
@@ -424,7 +426,7 @@ def select_armor_opportunity(
         # bounded mining) when one of its stages has something to try.
         from .armor_recovery import recovery_ready
 
-        if state is None or not recovery_ready(client, state):
+        if state is None or needs_resupply(state) or not recovery_ready(client, state):
             return None
     # An unarmoured bot with iron is the single cheapest survival win
     # available, so it outscores routine farming without displacing recovery.
@@ -448,6 +450,10 @@ def run_armor_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     """Restore a usable weapon and pickaxe, then do the armour work below."""
     from .weapon_upkeep import kit_gaps, restore_kit, upgrade_sword
 
+    from .pearl_armor import needs_resupply
+
+    if needs_resupply(state):
+        return _run_armor(client, state)
     restoring_sword = any(item.endswith("_sword") for item in kit_gaps(client))
     made = restore_kit(client)
     if (not restoring_sword
@@ -521,8 +527,11 @@ def _run_armor(client: Any, state: Any) -> Tuple[bool, str, int, int]:
     # Nothing carried to finish the set: fetch armour or iron from home
     # storage, smelt raw iron, and as a bounded last step mine some.
     from .armor_recovery import recover_armor_materials
+    from .pearl_armor import needs_resupply
 
-    recovered = recover_armor_materials(client, state)
+    # Pearl rearming handles home stock itself. Only the managed iron job
+    # should take a bot hunting for replacement armor underground.
+    recovered = "" if needs_resupply(state) else recover_armor_materials(client, state)
     if recovered:
         try:
             equip_best_armor(client)

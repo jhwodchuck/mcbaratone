@@ -321,3 +321,12 @@ def test_unverified_transfer_gets_no_loading_credit(monkeypatch):
     kitchen._change = reject
     visit = _tend(kitchen)
     assert not visit.loaded and not visit.fuelled and "not verified" in visit.problem
+
+
+def test_iron_plank_budget_keeps_emergency_boards(monkeypatch):
+    wood = "minecraft:oak_planks"
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 6), (wood, 8)])
+    result = furnace_tending.tend_furnace(kitchen.client, POS, load=RAW, output=INGOT, fuel=wood,
+                                          fuel_budget=4, fuel_floor=4)
+    assert result.loaded == 6 and result.fuelled == 4
+    assert kitchen.carried(wood) == 4

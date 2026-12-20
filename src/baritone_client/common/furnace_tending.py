@@ -168,10 +168,12 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
             from .resources import PLANK_ITEMS, FURNACE_FUEL_SMELTS
 
             active = slots[0].get("id") if _count(slots[0]) else load
-            if fuel in PLANK_ITEMS and active in {
+            armor_iron = (active == load == "minecraft:raw_iron" and output == "minecraft:iron_ingot"
+                          and fuel_floor >= 4 and fuel_budget > 0)
+            if fuel in PLANK_ITEMS and (armor_iron or active in {
                 "minecraft:porkchop", "minecraft:beef", "minecraft:chicken", "minecraft:mutton",
                 "minecraft:potato",
-            }:
+            }):
                 burn = FURNACE_FUEL_SMELTS[fuel]
         fuel_free = not _count(slots[1]) or slots[1].get("id") == fuel
         can_fuel = bool(burn) and fuel_free and _source(slots, fuel) is not None

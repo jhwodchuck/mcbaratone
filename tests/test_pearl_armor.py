@@ -153,3 +153,37 @@ def test_home_respawn_clears_interrupted_ascent(monkeypatch):
     monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **kw: HOME)
     assert armor.prepare_home_armor(SimpleNamespace(), state)
     assert "pearl_ascent_pending" not in state.custom_data
+
+
+def test_separate_chests_rechecked_before_combining(kit, monkeypatch):
+    client, state, stock = kit
+    second = (3, 70, 0)
+    stock[:3] = [piece(0, 163, LEGS), empty(1), empty(2)]
+    spare = [empty(i) for i in range(27)]
+    spare[1] = piece(1, 218, LEGS)
+    visits = []
+
+    def open_chest(c, pos, **kwargs):
+        visits.append(pos)
+        c.chest = stock if pos == POS else spare
+        return c.dispatch("get_screen", {})
+
+    monkeypatch.setattr(armor, "_candidates", lambda *_: [POS, second])
+    monkeypatch.setattr(armor.gear, "open_verified_container", open_chest)
+    assert armor.equip_home_spares(client, state) == 1
+    assert visits == [POS, second, POS]
+    assert not stock[0]["count"] and not spare[1]["count"]
+
+
+def test_missing_armor_returns_even_when_remaining_pieces_fresh(monkeypatch):
+    from baritone_client.automator import armor_upkeep, pearl_armor_kit
+    from baritone_client.common import food_workstation, navigation
+
+    state = SimpleNamespace(custom_data={"base_location": HOME})
+    monkeypatch.setattr(armor_upkeep, "worn_out_pieces", lambda _: [])
+    monkeypatch.setattr(pearl_armor_kit, "gaps", lambda _: {CHEST: 8})
+    monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **k: (55, 70, 0))
+    visits = []
+    monkeypatch.setattr(navigation, "recovery_goto", lambda c, *a, **k: visits.append(a))
+    assert not armor.prepare_home_armor(SimpleNamespace(), state)
+    assert visits == [HOME]

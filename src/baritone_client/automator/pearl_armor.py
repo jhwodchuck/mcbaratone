@@ -17,6 +17,10 @@ from .station_supplies import _Stock
 MINIMUM = inventory.MIN_COMBAT_ARMOR_DURABILITY
 
 
+def needs_resupply(state):
+    return getattr(state, "custom_data", {}).get("pearl_gear_resupply") is True
+
+
 def _candidates(state, anchor, item):
     catalog = _Stock(state)
     excluded = gear.reserved_home_cells(catalog, [item]) | unavailable(state)
@@ -37,9 +41,10 @@ def _candidates(state, anchor, item):
                 if row.get("dimension") == gear.OVERWORLD}
 
     fresh = sources(max_damage_taken=gear.DURABILITY[item] - MINIMUM)
+    promising = sources(max_damage_taken=gear.DURABILITY[item] - MINIMUM // 2)
     stock = sources()
     return sorted(allowed.intersection(stock), key=lambda pos: (
-        pos not in fresh, -stock[pos], dist(pos, anchor)))[:2]
+        pos not in fresh, pos not in promising, -stock[pos], dist(pos, anchor)))[:2]
 
 
 def _uses(stack):
@@ -56,7 +61,8 @@ def _choose(stacks, item):
     return []
 
 
-def _fetch(client, state, anchor, pos, item):
+def _fetch(client, state, anchor, pos, item, *, observed=None, partner=None):
+    """Recheck every candidate under its current menu before withdrawing."""
     raw = gear.open_verified_container(client, pos, attempts=1, allow_recovery_access=False)
     if raw is None:
         if getattr(client, "_storage_survival_abort", False):
@@ -71,6 +77,17 @@ def _fetch(client, state, anchor, pos, item):
         stored = [s for s in data["slots"] if s["slot"] < size]
         carried = [s for s in data["slots"] if s["slot"] >= size]
         chosen = _choose(stored, item)
+        if not chosen:
+            plain = [s for s in stored if s["id"] == item and gear._plain(s)]
+            other = [s for s in carried if s["id"] == item and gear._plain(s)]
+            if partner:
+                other.append(partner)
+            if plain:
+                best = max(plain, key=_uses)
+                if other and len(_choose([best, max(other, key=_uses)], item)) == 2:
+                    chosen = [best]
+                elif observed is not None:
+                    observed.append((pos, best))
         if not chosen or sum(not s["count"] for s in carried) <= len(chosen):
             emit_diagnostic("pearl_armor", item=item, chest=pos,
                             reason="no_plain_durable_spare_or_pair" if not chosen else "pack_full")
@@ -100,9 +117,16 @@ def _replace(client, state, anchor, piece, item, prior):
     slots, selected = gear._read_pack(client)
     candidates = _choose([s for s in slots[9:45] if s["slot"] != selected], item)
     if not candidates:
+        observed = []
         for pos in _candidates(state, anchor, item):
             gear._safe(client, anchor)
-            if _fetch(client, state, anchor, pos, item):
+            partner = observed[0][1] if observed else None
+            if _fetch(client, state, anchor, pos, item, observed=observed, partner=partner):
+                slots, selected = gear._read_pack(client)
+                if partner and not _choose([s for s in slots[9:45] if s["slot"] != selected], item):
+                    gear._safe(client, anchor)
+                    if not _fetch(client, state, anchor, observed[0][0], item):
+                        return False
                 break
         else:
             emit_diagnostic("pearl_armor", item=item, reason="no_eligible_source")
@@ -205,7 +229,9 @@ def prepare_home_armor(client, state):
         if here is None or anchor[1] - here[1] >= 16:
             return False
         state.custom_data.pop("pearl_ascent_pending", None)
-    if not worn_out_pieces(client):
+    from .pearl_armor_kit import gaps
+    if not (needs_resupply(state) or state.custom_data.get("pearl_return_for_space")
+            or worn_out_pieces(client) or gaps(client)):
         return True
     if not _at_home(here, anchor):
         emit_diagnostic("pearl_armor", reason="return_for_repairs")
