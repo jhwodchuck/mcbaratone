@@ -112,6 +112,10 @@ def _grass(blocks, center):
             and blocks.get((p[0], p[1] - 1, p[2])) == "minecraft:grass_block"]
 
 
+class _BuildWindowClosed(Exception):
+    """Pause a partially completed roof without treating it as a failed site."""
+
+
 def build_window(live, *, starting=False):
     """Reserve 75 seconds for the approach. Only verified dry daylight permits new work."""
     tick = live.get("world_time")
@@ -150,7 +154,7 @@ def _trim(client, center, target):
         # One swing, never a held dig. A delayed tick needs another read,
         # never another attack on a potentially different block.
         if not build_window(_read(client, "get_state")):
-            return refuse("await_daylight")
+            raise _BuildWindowClosed
         client.transport.dispatch("attack_block", {"x": x, "y": y, "z": z})
         for _ in range(10):
             time.sleep(.07)
@@ -233,7 +237,7 @@ def _place(client, target, face, stand, item):
         if support_block not in GROUND or target_block not in AIR:
             return refuse("placement_geometry_changed", support_block=support_block, target_block=target_block)
         if not build_window(_read(client, "get_state")):
-            return refuse("await_daylight")
+            raise _BuildWindowClosed
         _read(client, "place_block", x=x, y=y, z=z, block=item, expected_item=item, support_face=face)
         actual = _block(client, target)
         return actual == item or refuse("placement_postcondition_missing", expected=item, actual=actual)
@@ -334,6 +338,8 @@ def prepare(client, state, center):
         if not center:
             return stop("no_clear_site")
         if plan or grass:
+            if center == saved_center(state):
+                state.custom_data["pearl_shelter"]["complete"] = False
             if not build_window(_read(client, "get_state")):
                 return stop("await_daylight")
             counts = inventory.get_inventory(client)
@@ -372,6 +378,8 @@ def prepare(client, state, center):
         client._pearl_build_stop = "built" if placed else "reused"
         emit_diagnostic("pearl_shelter", reason="built" if placed else "reused", position=center, placed=placed, trimmed=trimmed)
         return center
+    except _BuildWindowClosed:
+        return stop("await_daylight")
     except INTERRUPTS:
         stop("survival_interrupted")
         raise
