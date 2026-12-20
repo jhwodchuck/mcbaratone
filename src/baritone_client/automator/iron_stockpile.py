@@ -46,9 +46,6 @@ DARK_TRIP_SECONDS = 600
 DARK_PATIENCE = 5.0
 TORCH_RETRY_SECONDS = 3600.0
 ROOM_WANTED = 10
-# A gold trip carries back a few ingots' worth of raw gold, not a pack of iron,
-# and 101 of 130 live refusals came at 7-9 free slots.
-GOLD_ROOM_WANTED = 6
 STORAGE_FOOD_RESERVE = 64
 #: Clutter worth banking before a trip. Never tools, food, torches or armour.
 CLUTTER = frozenset("minecraft:" + name for name in (
@@ -645,8 +642,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     _make_room(client, state)
     from .iron_preparation import prepare_iron_inventory
 
-    room = (GOLD_ROOM_WANTED,) if trip.kind == "gold" else ()
-    if reason := prepare_iron_inventory(client, state, *room):
+    if reason := prepare_iron_inventory(client, state):
         return done(False, reason, retry_after=600.0)
     if trip.kind == "gold" and _gold_pickaxe_ready(client) is None:
         return done(False, "gold trip pickaxe durability unverified", retry_after=600.0)
@@ -687,6 +683,9 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         return done(False, "deep saved mine needs torches before descent; route preserved", retry_after=600.0)
     if not lit:
         print("IRON SUPPLY: no torches; running a shorter dark trip")
+    from .mining_departure import prepare_reserve
+    if reason := prepare_reserve(client, state, trip.kind, early_gold):
+        return done(False, reason, retry_after=180.0)
     entrance = rec.get("entrance")
     entrance = tuple(entrance) if isinstance(entrance, (list, tuple)) and len(entrance) == 3 else choose_entrance(client, state)
     if entrance is None:
@@ -742,6 +741,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         on_progress=lambda trail: save(route.complete(trail)),
         gold_trip=gold_trip, extra_ores=(GOLD_ORES if incidental else frozenset()) | wanted_ores(client, state, iron_tier=iron_tier),
     )
+    miner.reserve_escape_pick = True
     miner.protect_floors(spine)
     trip.stats = miner.stats
     raw_start = count_item(client, RAW_IRON)

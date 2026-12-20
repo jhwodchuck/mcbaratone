@@ -914,6 +914,7 @@ def test_rubble_is_thrown_away_when_the_pack_runs_low_and_the_trip_goes_on(world
     thrown = []
 
     def drop(_client, items, max_stacks=None, retain_counts=None):
+        assert retain_counts == {"minecraft:cobblestone": 32}
         thrown.append(set(items))
         world.used_slots = 20
         return 8

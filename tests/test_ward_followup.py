@@ -268,25 +268,24 @@ def _compaction(monkeypatch, setup, free_after):
                         SimpleNamespace(compact_home_stacks=compact))
 
 
-def test_seven_free_slots_admit_a_gold_trip_but_not_an_iron_trip(setup, monkeypatch):
+def test_seven_free_slots_cannot_admit_a_mining_trip(setup, monkeypatch):
     from baritone_client.automator import iron_preparation as prep
 
     setup.tool, setup.free = True, 7
     _compaction(monkeypatch, setup, 7)
-    assert mine.GOLD_ROOM_WANTED <= 7 < mine.ROOM_WANTED
-    assert prep.prepare_iron_inventory(object(), object(), mine.GOLD_ROOM_WANTED) == ""
+    assert mine.ROOM_WANTED == 10
     assert "inventory space" in prep.prepare_iron_inventory(object(), object())
 
 
-def test_gold_room_still_demands_its_own_minimum(setup, monkeypatch):
+def test_room_still_demands_its_minimum(setup, monkeypatch):
     from baritone_client.automator import iron_preparation as prep
 
-    setup.tool, setup.free = True, mine.GOLD_ROOM_WANTED - 1
+    setup.tool, setup.free = True, mine.ROOM_WANTED - 1
     _compaction(monkeypatch, setup, setup.free)
-    assert "inventory space" in prep.prepare_iron_inventory(object(), object(), mine.GOLD_ROOM_WANTED)
+    assert "inventory space" in prep.prepare_iron_inventory(object(), object(), mine.ROOM_WANTED)
 
 
-@pytest.mark.parametrize("kind,expected", [("gold", (mine.GOLD_ROOM_WANTED,)), ("iron", ())])
+@pytest.mark.parametrize("kind,expected", [("gold", ()), ("iron", ())])
 def test_supply_trip_passes_the_room_for_its_kind(monkeypatch, kind, expected):
     from baritone_client.automator import iron_preparation
 
@@ -340,10 +339,10 @@ def test_new_fields_are_retained_in_job_history():
     assert {"gold_ingots", "gold_total", "charged"} <= set(fields["nether_departure_deferred"].split())
 
 
-# --- repeated space refusals respect the gold trip's smaller room ----------
+# --- repeated space refusals favor cleanup for either expedition ----------
 
 
-def test_space_refusals_let_a_gold_trip_run_at_seven_free_slots():
+def test_space_refusals_prioritize_cleanup_at_seven_free_slots():
     from baritone_client.automator import work_retry
 
     gold = LocalOpportunity(Kind.GOLD_TRIP, 175, "gold")
@@ -351,7 +350,7 @@ def test_space_refusals_let_a_gold_trip_run_at_seven_free_slots():
     signals = SimpleNamespace(free_pack_slots=7, safe_for_local_work=True)
     offers = [gold, tidy]
     work_retry.prioritize_recovery({"space_refusals": 3}, offers, signals)
-    assert offers[0].score >= 193 and offers[1].score == 189  # the trip is boosted, not the tidy
+    assert offers[0].score == 175 and offers[1].score >= 193
     iron = LocalOpportunity(Kind.IRON_REFILL, 170, "iron")
     offers = [iron, tidy]
     work_retry.prioritize_recovery({"space_refusals": 3}, offers, signals)
