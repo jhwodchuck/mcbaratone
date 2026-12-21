@@ -218,6 +218,7 @@ def run(monkeypatch):
     monkeypatch.setattr(trading.navigation, "goto_xz", walk)
     monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_, **kw: [])
     monkeypatch.setattr(trading, "_accessible", lambda *_: True)
+    monkeypatch.setattr(trading.trading_hall, "tend", lambda *_: False)
     for module in (merchant, trading):
         monkeypatch.setattr(module, "emit_diagnostic", lambda event, **kw: events.append(dict(event=event, **kw)))
     return client, state, bridge, events

@@ -3,9 +3,10 @@
 import math
 import time
 
-from ..common import inventory, merchant_visit as merchant, navigation, pearl_market as market
+from ..common import crafting, inventory, merchant_visit as merchant, navigation, pearl_market as market
 from ..common import pearl_recovery, pearl_shelter, surface_recovery, water_hazards
 from ..common.combat import eat_until_hunger, ensure_alive
+from ..common.combat_action import exclusive_combat_action
 from ..common.container_reads import observe_access
 from ..common.container_transfer import withdraw_bounded_items
 from ..common.food_supply import _base_anchor
@@ -14,7 +15,7 @@ from ..common.path_lighting import INTERRUPTS, _read
 from ..common.tasks import PacingHoldRequired, SurvivalRecoveryRequired
 from ..common.tunnel_travel_defense import _finite_vector
 from ..observability import emit_diagnostic
-from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies
+from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, trading_hall
 from .expedition_observation import expedition_identity
 
 KEY = "pearl_trading"
@@ -25,6 +26,9 @@ LONG = 768
 STALE = 6 * 3600
 LOAD = {market.GEM: 64, market.FLESH: 128, market.CARROT: 256, market.BEET: 128,
         "minecraft:potato": 128, "minecraft:wheat": 128, "minecraft:stick": 128}
+COBBLE, TORCH = "minecraft:cobblestone", "minecraft:torch"
+HALL_LOAD = {COBBLE: trading_hall.COBBLE_KEEP + trading_hall.COBBLE_NEEDED,
+             TORCH: trading_hall.TORCH_KEEP + trading_hall.TORCH_NEEDED}
 CARGO = (set(LOAD) - {market.GEM}) | {item for item, _ in market.LEVEL_GOODS.values()}
 
 
@@ -140,16 +144,22 @@ def _stop(client, state, book, returning=False):
 
 
 @water_hazards.avoiding_water
-def _walk(client, state, book, dest, *, returning=False, approach=False):
+def _walk(client, state, book, dest, *, returning=False, approach=False, aisle=False):
     def guard(live):
         return _route(state, book, live, returning, here)
 
     here = _stop(client, state, book, returning)
     if approach:
-        if math.dist(here, dest) > 1.5 and not navigation.goto(
-                client, *dest, timeout=48, radius=1, tolerance=1.8, check_interval=.5, route_guard=guard):
+        if math.dist(here, dest) > (0 if aisle else 1.5) and not navigation.goto(
+                client, *dest, timeout=48, radius=0 if aisle else 1,
+                tolerance=.1 if aisle else 1.8, check_interval=.5, route_guard=guard):
+            if getattr(client, "_last_navigation_survival_abort", False):
+                raise SurvivalRecoveryRequired("merchant approach interrupted")
             raise ValueError("approach_blocked")
-        return _stop(client, state, book, returning)
+        reached = _stop(client, state, book, returning)
+        if aisle and reached != dest:
+            raise ValueError("approach_blocked")
+        return reached
     for _ in range(17):
         distance = _range(here, dest)
         if distance <= 8:
@@ -188,6 +198,50 @@ def _accessible(client, pos, single):
     return bool(partner and next(_stand_candidates(client, partner), None))
 
 
+def _hall_due(book, uid, role):
+    stall = book.get("halls", {}).get(uid, {})
+    return role in ("farmer", "cleric") and not (
+        stall.get("complete") is True and 0 <= time.time() - stall.get("checked", 0) < 1800)
+
+
+def _can_build(client, state, book):
+    data = state.custom_data
+    return ("pending" not in book and not pearl_recovery._pending(client)
+            and not data.get("warped_expedition", {}).get("active")
+            and not data.get("pearl_ascent_pending") and not data.get("pearl_build_shortage"))
+
+
+def _torch_batch(client, state, book, counts, free, wanted):
+    """One player-grid batch, never at the expense of fletcher cargo or the last fuel."""
+    stick, coal, charcoal = "minecraft:stick", "minecraft:coal", "minecraft:charcoal"
+    if (stick in wanted or counts[stick] < 5 or max(counts[coal], counts[charcoal]) < 5
+            or counts[TORCH] >= HALL_LOAD[TORCH] or counts[COBBLE] < HALL_LOAD[COBBLE] or free < 7):
+        return counts, free
+    before, slots, raw = merchant.pack(client)
+    if before != counts or slots != free:
+        raise ValueError("hall_pack_changed")
+    if (any(row.get("plain_for_feed") is not True for row in raw["inventory"]
+            if row["id"] in {stick, coal, charcoal, TORCH})
+            or not pack_upkeep._at_home(_stop(client, state, book), book["trip"]["home"])):
+        return counts, free
+    goal = counts[TORCH] + 4
+    with exclusive_combat_action(client, blocking=False, wait_seconds=.2) as owned:
+        if not owned:
+            raise ValueError("controls_busy")
+        menu = _read(client, "get_screen")
+        if menu.get("sync_id") != 0 or menu.get("cursor_empty") is not True:
+            raise ValueError("busy_screen")
+        if not crafting.ensure(client, TORCH, goal, reserves={stick: 4, coal: 4, charcoal: 4}):
+            raise ValueError("hall_craft_unverified")
+    after, free, _ = merchant.pack(client)
+    if (after[TORCH] != goal or counts[stick] - after[stick] != 1
+            or counts[coal] + counts[charcoal] - after[coal] - after[charcoal] != 1):
+        raise ValueError("hall_craft_unverified")
+    _stop(client, state, book)
+    _record("hall", "torch_batch", quantity=4)
+    return after, free
+
+
 def _load(client, state, book):
     home, dest = book["trip"]["home"], book["trip"]["destination"]
     known = _local(book, dest)
@@ -196,18 +250,27 @@ def _load(client, state, book):
         wanted.add(market.GEM)
     here = _stop(client, state, book)
     counts, free, _ = merchant.pack(client)
-    rows = pearl_supplies._sources(state, home, here, counts, wanted | {market.CARROT}, trade=True)
+    hall = _can_build(client, state, book) and any(
+        _hall_due(book, uid, v["profession"]) for uid, v in book["merchants"].items() if v in known)
+    supplies = wanted | {market.CARROT}
+    if hall:
+        supplies.update(HALL_LOAD)
+    rows = pearl_supplies._sources(state, home, here, counts, supplies, trade=True)
     visits = 0
     blocked = set()
     scout = not known and _range(home, dest) <= SHORT
-    for pos, item, single in sorted(rows, key=lambda pair: list(LOAD).index(pair[1]))[:16]:
+    limits = {**LOAD, **HALL_LOAD}
+    for pos, item, single in sorted(rows, key=lambda pair: list(limits).index(pair[1]))[:16]:
         # Preserve six slots for purchases and for travel recovery.
+        if item in HALL_LOAD and (not hall or single or not any(
+                counts[k] > market.KEEP.get(k, 0) for k in wanted)):
+            continue
         if item == market.FLESH and counts[item] >= 64 and counts[item] % 32 == 0:
             continue  # A full stack already pays for two offers.
         if pos in blocked or (item == market.CARROT and market.reserve_count(counts) >= 32
                               and (item not in wanted or (scout and counts[market.FLESH] >= 32))):
             continue
-        load = 64 if item == market.CARROT and item not in wanted else LOAD[item]
+        load = 64 if item == market.CARROT and item not in wanted else limits[item]
         target = min(load, counts[item] + max(0, free - 6) * 64)
         if counts[item] >= target or visits >= 4:
             continue
@@ -245,7 +308,64 @@ def _load(client, state, book):
         raise ValueError("travel_reserve")
     if known and not any(counts[k] > market.KEEP.get(k, 0) for k in wanted):
         raise ValueError("no_trade_goods")
+    if hall:
+        counts, free = _torch_batch(client, state, book, counts, free, wanted)
+        if free < 6 or market.reserve_count(counts) < 32:
+            raise ValueError("travel_reserve")
     return counts
+
+
+@water_hazards.avoiding_water
+def _tend_hall(client, state, book, villager):
+    trip = book["trip"]
+    uid = villager["uuid"]
+    if (trip.get("hall_attempted") or uid not in book["merchants"] or not _can_build(client, state, book)
+            or not _hall_due(book, uid, merchant.profession(villager))):
+        return
+    # A fresh menu observation is more precise than a pre-approach village scan.
+    origin = book["merchants"][uid]["position"]
+    live = _read(client, "get_state")
+    if (not _day(live, _range(trip["home"], _here(live)) + 200)
+            or live["health"] < 18 or live["food_level"] < 18):
+        return  # Keep one extra minute for optional work, plus the entire journey home.
+
+    def guard(live=None):
+        if live is None:
+            _stop(client, state, book)
+            if not guard(_read(client, "get_state")):
+                raise ValueError("hall_visit_ended")
+            return True
+        return (_can_build(client, state, book) and _route(state, book, live, False)
+                and live["health"] >= 18 and live["food_level"] >= 18
+                and math.dist(_here(live), trip["destination"]) <= 104
+                and math.dist(_here(live), origin) <= 7)
+
+    guard()
+    if trading_hall.tend(client, state, book, villager, guard, lambda: _save(client, state)):
+        trip["hall_attempted"] = True
+        _stop(client, state, book)
+        if not inventory.equip_best_weapon(client):
+            raise ValueError("weapon_unavailable")
+
+
+def _approach(client, state, book, villager, point):
+    uid = villager["uuid"]
+    if book.get("halls", {}).get(uid, {}).get("complete") is True and villager["distance"] > 8:
+        # The aisle survey is local. Reach the neighborhood first, then check
+        # that the same vendor is still standing near the original observation.
+        _walk(client, state, book, point)
+        current = next((v for v in merchant.nearby(client) if v["uuid"] == uid), None)
+        if (not current or current["id"] != villager["id"]
+                or merchant.profession(current) != merchant.profession(villager)
+                or math.dist(point, _finite_vector(current["position"])) > 4):
+            raise ValueError("approach_blocked")
+        villager = current
+        point = tuple(map(math.floor, _finite_vector(current["position"])))
+    stand = trading_hall.aisle(client, book, villager)
+    if stand is None:
+        _walk(client, state, book, point, approach=True)
+    else:
+        _walk(client, state, book, stand, approach=True, aisle=True)
 
 
 def _visit(client, state, book, target):
@@ -281,7 +401,7 @@ def _visit(client, state, book, target):
         if not inventory.equip_best_weapon(client):
             raise ValueError("weapon_unavailable")
         try:
-            _walk(client, state, book, point, approach=True)
+            _approach(client, state, book, villager, point)
         except ValueError as exc:
             if str(exc) != "approach_blocked":
                 raise
@@ -298,6 +418,7 @@ def _visit(client, state, book, target):
                 _record("skip", str(exc))
                 break
             if not order:
+                _tend_hall(client, state, book, villager)
                 break
             if order.result == market.PEARL and merchant.pack(client)[0][market.PEARL] >= target:
                 return
