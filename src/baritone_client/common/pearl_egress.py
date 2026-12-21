@@ -217,11 +217,12 @@ def _mine_exit(client, run, anchor, here):
         return _supported_open_cell(cell, lambda p: pearl_recovery._block(client, p))
 
     rec = run.custom_data["iron_stockpile"]
-    if not home_surface.restore_owed_home_route_settings(client) or not supported(here):
-        emit_diagnostic("pearl_egress", reason="tunnel_unverified", position=here, success=False)
-        return False
+
+    def ready(cell):
+        return cell == here and home_surface.restore_owed_home_route_settings(client) and supported(cell)
+
     try:
-        detail = resume_return(client, run)
+        detail = resume_return(client, run, ready=ready)
     except MineAbort as exc:
         detail = exc.reason
     if detail is None:

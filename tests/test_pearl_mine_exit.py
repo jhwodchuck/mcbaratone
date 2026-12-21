@@ -114,3 +114,17 @@ def test_home_respawn_clears_both_return_flags_without_travel(recovery):
     assert not recovery.record.get("return_pending")
     assert not recovery.run.custom_data.get("pearl_ascent_pending")
     assert not recovery.moves
+
+
+@pytest.mark.parametrize("invalid", [True, False])
+def test_clear_inapplicable_route_before_testing_tunnel_floor(recovery, monkeypatch, invalid):
+    if invalid:
+        recovery.record["spine"] = []
+    else:
+        recovery.client.pos = (18, 52, 15)
+    monkeypatch.setattr(pearl_egress.pearl_recovery, "_block",
+                        lambda *_: pytest.fail("irrelevant tunnel floor check"))
+    monkeypatch.setattr(pearl_egress, "_landing", lambda *_: None)
+    assert not recovery.go()
+    assert not recovery.record.get("return_pending") and not recovery.moves
+    assert recovery.events[-1]["reason"] == ("tunnel_exhausted" if invalid else "no_loaded_landing")

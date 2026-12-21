@@ -59,7 +59,7 @@ def _walk(miner, here, targets, deadline):
 RETURNED = "tunnel return verified before local work"
 
 
-def resume_return(client, state):
+def resume_return(client, state, *, ready=None):
     """Before starting surface jobs, retry an interrupted return near its deep route."""
     from .tunnel_miner import TunnelMiner, MineAbort, MAX_TRAIL
     from .combat import ensure_alive
@@ -86,6 +86,8 @@ def resume_return(client, state):
             or not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine)):
         rec.pop("return_pending")
         return None
+    if ready is not None and not ready(here):
+        return "tunnel return start unverified"
     if miner.retreat():
         rec.pop("return_pending")
         rec["return_attempts"] = 0
