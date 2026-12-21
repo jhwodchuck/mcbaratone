@@ -6,6 +6,7 @@ import time
 from ..common import inventory, merchant_visit as merchant, navigation, pearl_market as market
 from ..common import pearl_recovery, pearl_shelter, surface_recovery, water_hazards
 from ..common.combat import eat_until_hunger, ensure_alive
+from ..common.container_reads import observe_access
 from ..common.container_transfer import withdraw_bounded_items
 from ..common.food_supply import _base_anchor
 from ..common.health_recovery import recover_health
@@ -217,12 +218,24 @@ def _load(client, state, book):
             _record("skip", "no_verified_access", chest=pos, item=item)
             continue
         visits += 1
-        moved = withdraw_bounded_items(client, pos, [item], target_total=target, open_attempts=1,
-                                       allow_recovery_access=False, require_plain_feed=True,
-                                       require_single_chest=single)
+        with observe_access() as access:
+            moved = withdraw_bounded_items(client, pos, [item], target_total=target, open_attempts=1,
+                                           allow_recovery_access=False, require_plain_feed=True,
+                                           require_single_chest=single)
         if getattr(client, "_storage_survival_abort", False):
             raise SurvivalRecoveryRequired("trade stock withdrawal interrupted")
-        after, free, _ = merchant.pack(client)
+        after, free_after, _ = merchant.pack(client)
+        # Only a refused approach proves the chest was never clicked.
+        # Never retry an uncertain click, including a missing receipt.
+        if (moved == -1 and access == [(tuple(pos), "approach_refused")]
+                and after == counts and free_after == free):
+            menu = _read(client, "get_screen")
+            if (menu.get("sync_id") == 0 and menu.get("cursor_empty") is True
+                    and pack_upkeep._at_home(_stop(client, state, book), home)):
+                blocked.add(pos)
+                _record("skip", "approach_refused", chest=pos, item=item)
+                continue
+        free = free_after
         if not market.natural(moved) or after[item] - counts[item] != moved:
             raise ValueError("unverified_withdrawal")
         _record("load", "verified" if moved else "empty", chest=pos, item=item, quantity=moved)

@@ -151,7 +151,8 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
                                "smelting", "mining", "external_supply")}
         elif event == "villager_offer" and key == "buys" and isinstance(value, list):
             value = [item for item in value[:16] if isinstance(item, str) and re.fullmatch(r"minecraft:[a-z_]{1,64}", item)]
-        elif key in ("destination", "station", "access_stand", "chest", "position", "origin", "target", "beyond") and isinstance(value, list):
+        elif key in ("destination", "station", "aisle", "first_dark", "access_stand", "chest",
+                    "position", "origin", "target", "beyond") and isinstance(value, list):
             if len(value) != 3 or any(type(n) not in (int, float) for n in value):
                 continue
         elif value is not None and not isinstance(value, (bool, int, float)):
