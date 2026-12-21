@@ -14,8 +14,11 @@ the workstation, the aisle and the merchant's position. A roaming merchant
 can still be approached outside the hall.
 
 If the site needs cover, the controller looks for bare ground near the
-workstation. One open bay takes 16 cobblestone and a torch. The controller
-keeps eight blocks and four torches for travel, loads trade goods first,
+workstation. One open bay takes 16 cobblestone and a torch. A raised farm
+with a clear log walkway can instead use a narrow awning supported on the
+lower verge. This needs ten cobblestone and one torch and leaves the logs,
+crops, composter and irrigation untouched. The controller keeps eight
+blocks and four torches for travel, loads trade goods first,
 and can craft one batch of torches at home. Construction uses a separate
 daylight allowance and a saved plan so a partial bay can resume. It never
 starts a separate building expedition. An outstanding payment blocks work.
