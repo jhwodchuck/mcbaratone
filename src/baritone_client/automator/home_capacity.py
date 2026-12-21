@@ -59,6 +59,25 @@ def _single(client, cell):
             and props.get("type") == "single" and props.get("waterlogged") == "false")
 
 
+def _floor_fallback(client, plan):
+    """An impossible shelf must not starve ordinary storage expansion.
+
+    Stand selection treats failed reads as blocked. Check the entire small
+    footprint for loaded blocks before treating a refusal as conclusive.
+    A chest already above the lower one may have lost its receipt.
+    """
+    lower, target, _, peers = plan
+    if not _single(client, lower) or shelter._block(client, target) not in shelter.AIR:
+        return False
+    for x, y, z in (lower, *peers):
+        for dx, dz in _FACING.values():
+            for dy in range(-1, 4):
+                block = shelter._block(client, (x+dx, y+dy, z+dz))
+                if not block.startswith("minecraft:") or block == "minecraft:void_air":
+                    return False
+    return True
+
+
 def _site(client, plan):
     lower, target, wall, _ = plan
     x, y, z = target
@@ -196,6 +215,12 @@ def expand_if_needed(client, state, anchor, required):
         if not plan:
             return False
         evidence["attempted"] = [plan[1]]
+        if mining_storage._at_home(client, anchor) and _safe(client, state, anchor, catalog):
+            # Only yield before any movement, chest visit or funding attempt.
+            if (not _site(client, plan) or not any(next(container_reads._stand_candidates(client, p), None)
+                                                  for p in plan[3])) and _floor_fallback(client, plan):
+                emit_diagnostic("pack_space", outcome="shelf_deferred", reason="no_shelf_access", **evidence)
+                return False
         bind_home_surface(client, state)
         with shelter.movement_guard(client):
             reason = _expand(client, state, anchor, catalog, plan, evidence)

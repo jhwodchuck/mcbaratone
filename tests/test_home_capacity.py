@@ -156,7 +156,21 @@ def test_unsafe_or_uncertain_evidence_never_credits_capacity(house, cause, monke
         monkeypatch.setattr(machine_materials, "_sources", lambda *_: {})
     if cause == "world":
         house.here.live = "other"
-    assert house.run()
+    if cause in ("wall", "no_stand", "no_lid", "merge"):
+        assert not house.run() and not house.visits
+    else:
+        assert house.run()
     assert house.events[-1]["outcome"] == "shelf_deferred"
     assert house.record["chest"] == list(LOWER) and not house.stored
     assert house.actions.count("place") == int(cause in ("unchanged", "occupied"))
+
+
+@pytest.mark.parametrize("cause", ["no_peer", "lost_receipt", "unloaded"])
+def test_only_proven_inaccessibility_yields_to_floor_storage(house, cause):
+    house.blocks[1, 64, 2] = AIR
+    if cause == "lost_receipt":
+        house.blocks[UPPER] = CHEST
+    if cause == "unloaded":
+        house.blocks[1, 64, 2] = "minecraft:void_air"
+    assert house.run() is (cause != "no_peer")
+    assert not house.visits and not house.actions
