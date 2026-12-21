@@ -140,11 +140,13 @@ class TunnelMiner:
         on_progress: Optional[Callable[[Sequence[Cell]], None]] = None,
         extra_ores: FrozenSet[str] = frozenset(),
         gold_trip: bool = False,
+        prefer_stone: bool = False,
     ) -> None:
         self.client = client
         # Iron refills may collect incidental gold. Dedicated gold trips
         # must not divert to nearby iron or fill the long-range scan with it.
         self.metal = "gold" if gold_trip else "iron"
+        self.prefer_stone = prefer_stone and not gold_trip
         self.targets = GOLD_ORES if gold_trip else IRON_ORES
         self.ores = self.targets | frozenset(extra_ores)
         self.surface_y = int(surface_y)
@@ -352,7 +354,7 @@ class TunnelMiner:
     def equip(self, pickaxes: Collection[str] = MINING_PICKAXES) -> None:
         from .mining_reserve import equip_work_pick
 
-        equip_work_pick(self.client, pickaxes, self.reserve_escape_pick, self.metal == 'gold')
+        equip_work_pick(self.client, pickaxes, self.reserve_escape_pick, self.metal == 'gold', self.prefer_stone)
 
     def step(self, target: Cell) -> None:
         from .navigation import goto
