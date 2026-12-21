@@ -89,7 +89,11 @@ def production_due(state, signals, now, ready, trace):
         bank = furnace_bank.select_furnace_bank(state, signals, ready(Kind.FURNACE_BANK, now), now=now)
         if bank:
             offers.append(bank)
-    pen = custom.get("animal_pen")
+    from .pearl_armor import needs_resupply
+
+    # A lure can take an underequipped player outside the walls. Keep
+    # furnace collection and the yard audit available during rearming.
+    pen = None if needs_resupply(state) else custom.get("animal_pen")
     structures = custom.get("structures")
     registered = structures.get("animal_pen") if isinstance(structures, dict) else None
     if (isinstance(pen, dict) and animal_pen.origin_of(state) is not None

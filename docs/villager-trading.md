@@ -155,5 +155,21 @@ same verification for that one order by setting
 `custom_data.pearl_trading.pending.at` for that controller. Remove the
 setting after use. A restart alone never authorizes a replay.
 
+## Recovering between trips
+
+A crowded pack can stall iron collection and delay the next merchant
+visit. At home during End preparation, plain diamonds, prismarine crystals
+and cleric leveling goods can go to storage after a completed return.
+An active trip, unresolved receipt or custom stack protects that cargo.
+The controller checks the pack again after storage work. Mining still
+requires ten empty slots. A local armor repair can start with three.
+
+Copper can fill empty armor slots during resupply and temporarily cover
+a worn iron piece during repair. It does not satisfy the hunt requirement.
+Look for missing equipment in `pearl_armor` and chest attempts and free
+slot counts in `pack_space`. After a defense interruption, a verified
+`tunnel_waypoint` with reason `earlier_waypoint` records a single retry
+from a previous safe step. The miner rechecks each intervening step.
+
 Run the offline simulations with
 `python -m pytest -q tests/test_village_trading.py`.

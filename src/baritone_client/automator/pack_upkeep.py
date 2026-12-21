@@ -241,7 +241,29 @@ def _room_limits():
     return {**CARRY_LIMITS, "minecraft:raw_copper": 0}
 
 
-def _room_items(raw):
+def _end_cargo(state, slots):
+    """Bank loose gems and cleric purchases only after a completed return.
+
+    These stacks have no field use during End preparation. Leave ore for
+    replacement gear, trade currency and every outstanding receipt intact.
+    The transfer works by item ID, so one custom stack protects all its twins.
+    """
+    from ..common.pearl_market import LEVEL_GOODS
+    from .goal_reservations import _GOAL
+    from .state_manager import Phase
+
+    goal = getattr(state, _GOAL, None) or getattr(state, "current_phase", None)
+    if goal is not Phase.WORLD_UNLOCK:
+        return set()
+    data = getattr(state, "custom_data", None)
+    book = data.get("pearl_trading", {}) if isinstance(data, dict) else None
+    if not isinstance(book, dict) or "trip" in book or "pending" in book:
+        return set()
+    cargo = {"minecraft:diamond", "minecraft:prismarine_crystals"} | {item for item, _ in LEVEL_GOODS.values()}
+    return cargo - {row["id"] for row in slots if row.get("plain_for_feed") is not True}
+
+
+def _room_items(raw, state=None):
     """Bank spare building materials while keeping one wood and replanting supply."""
     from ..inventory_evidence import unwrap_inventory
     from ..common.tunnel_miner import DIGGING_JUNK
@@ -250,9 +272,11 @@ def _room_items(raw):
 
     items = set(CLUTTER | DIGGING_JUNK | BANKABLE_PICKUPS) | set(PLANK_ITEMS) | {"minecraft:raw_copper"}
     totals = {}
-    for slot in unwrap_inventory(raw)["inventory"]:
+    slots = unwrap_inventory(raw)["inventory"]
+    for slot in slots:
         item = slot["id"]
         totals[item] = totals.get(item, 0) + slot["count"]
+    items.update(_end_cargo(state, slots).intersection(totals))
     for family in (PLANK_ITEMS, [item for item in CLUTTER if item.endswith("_sapling")]):
         carried = [item for item in family if totals.get(item)]
         if carried:
@@ -291,7 +315,7 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
     totals = Counter()
     for row in stacks:
         totals[row["id"]] += row["count"]
-    eligible = {item for item in _room_items(raw) if totals[item] > retains.get(item, 0)}
+    eligible = {item for item in _room_items(raw, state) if totals[item] > retains.get(item, 0)}
     if not eligible:
         from .spent_gear import _carried_spent
 
@@ -355,7 +379,7 @@ def make_pack_space(client, state, *, now=None):
         raw = client.transport.dispatch("get_inventory", {})
         if observed_free_slots(raw) is None:
             return False, "pack after repair unverified", 0, 0
-    ready = bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw), _room_limits())
+    ready = bank_home_excess(client, state, anchor, ROOM_WANTED, _room_items(raw, state), _room_limits())
     after = read()
     if (after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
@@ -367,8 +391,17 @@ def make_pack_space(client, state, *, now=None):
             # A partial cobblestone deposit can leave two stacks totaling 64.
             if compact_home_stacks(client, anchor, ROOM_WANTED):
                 after = read()
+    from .home_capacity import expand_if_needed
+
+    expanded = False
+    if after is not None and _overflow_chest(state) == previous_chest:
+        expanded = expand_if_needed(client, state, anchor, ROOM_WANTED)
+        if expanded:
+            after = read()
     reason = "primary_reported_ready" if ready else "away_or_unsafe"
-    if (not ready and after is not None and after < ROOM_WANTED
+    if expanded:
+        reason = "shelf_attempted"
+    if (not expanded and not ready and after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
         raw = client.transport.dispatch("get_inventory", {})
         after = observed_free_slots(raw)

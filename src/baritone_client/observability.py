@@ -137,6 +137,22 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
             value = _mining_gates(value) if isinstance(value, dict) else {}
             if not value:
                 continue
+        elif event == "pack_space" and key in ("attempted", "full", "refused"):
+            if not isinstance(value, list):
+                continue
+            value = [pos for pos in value[:12] if isinstance(pos, list) and len(pos) == 3
+                     and all(type(n) is int for n in pos)]
+        elif event == "pack_space" and key == "eligible":
+            if not isinstance(value, list):
+                continue
+            value = [item for item in value[:24] if isinstance(item, str)
+                     and re.fullmatch(r"minecraft:[a-z_]{1,64}", item)
+                     and not any(token in item for token in _SECRET_TOKENS)]
+        elif key == "missing" and event in ("pearl_armor", "escape_kit") and isinstance(value, dict):
+            value = {item: n for item, n in list(value.items())[:16]
+                     if re.fullmatch(r"(?:minecraft:[a-z_]{1,64}|picks|planks)", item)
+                     and not any(token in item for token in _SECRET_TOKENS)
+                     and type(n) is int and 0 <= n <= 64}
         elif isinstance(value, str):
             if re.search(r"(?i)authorization|password|secret|token|api[_-]?key|bearer ", value):
                 value = "<redacted>"
