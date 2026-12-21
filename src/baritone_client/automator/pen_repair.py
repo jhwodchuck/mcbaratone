@@ -2,7 +2,7 @@
 
 from math import dist, hypot
 
-from ..common import inventory, navigation, pearl_shelter
+from ..common import home_surface, inventory, navigation, pearl_shelter
 from ..common.combat_action import exclusive_combat_action
 from ..common.path_lighting import AIR, INTERRUPTS, _read
 from ..common.site_selection import _NATURAL_GROUND
@@ -68,6 +68,7 @@ def _rim(blocks, origin):
 def _exit(client, gate, grade):
     """Verify a landing and reversible steps all the way back to street height."""
     x, feet, z = gate
+    steps = []
     level = feet - 1
     if abs(level - grade) > pen.MAX_RISE:
         raise ValueError("pen outside expected grade")
@@ -93,15 +94,16 @@ def _exit(client, gate, grade):
             raise ValueError(f"missing pen step near {(x, previous, j)}")
         if any(_at(client, (x, h, j))["id"] not in AIR for h in range(level + 1, level + 4)):
             raise ValueError(f"blocked pen headroom near {(x, level, j)}")
+        steps.append(((x, level + 1, j), stairs))
         if offset >= 2 and not stairs and level == grade:
-            return
+            return tuple(steps)
     raise ValueError("pen return does not reach street")
 
 
 def _inspect(client, origin, grade):
     blocks = _survey(client, origin)
     gate = pen.gate_cell(origin)
-    _exit(client, gate, grade)
+    steps = _exit(client, gate, grade)
     _rim(blocks, origin)
     holes = [cell for cell, role in pen.pen_plan(origin)
              if role == "floor" and blocks.get(cell) not in GROUND]
@@ -114,10 +116,10 @@ def _inspect(client, origin, grade):
             raise ValueError(f"unsupported or obstructed pen floor at {holes[0]}")
     block = _at(client, gate)
     if block["id"] in AIR:
-        return holes[0] if holes else gate
+        return (holes[0] if holes else gate), steps
     if not block["id"].endswith("_fence_gate") or block.get("state", {}).get("facing") not in ("north", "south"):
         raise ValueError(f"unexpected pen gate at {gate}")
-    return holes[0] if holes else None
+    return (holes[0] if holes else None), steps
 
 
 def _clear(client, stand, cell):
@@ -143,8 +145,55 @@ def _place(client, stand, cell, item, gate):
                 or not _clear(client, stand, cell) or not pearl_shelter._safe(client, stand)):
             return False
         _read(client, "place_block", x=x, y=y, z=z, block=item, expected_item=item, support_face="up")
-        return _at(client, cell)["id"] == item and (not gate or (
-            pen._gate_hung(client, cell) and pen_herd._gate_open(client, cell) is False))
+        placed = _at(client, cell)
+        return placed["id"] == item and (not gate or (
+            placed["state"].get("facing") in ("north", "south")
+            and placed["state"].get("open") in (False, "false")))
+
+
+def _approach(client, steps):
+    """Enter a recessed yard only via the verified stairhead, never over the rim."""
+    landing, street = steps[0][0], steps[-1][0]
+    lane = {cell for cell, _ in steps}
+    # A bottom stair's lower half puts the feet in the stair block.
+    lane.update((x, y - 1, z) for (x, y, z), stairs in steps if stairs)
+
+    def walk(goal, accepts):
+        def guard(live):
+            p = live.get("block_position", {})
+            return (live.get("dimension") == "minecraft:overworld"
+                    and accepts(tuple(p[k] for k in "xyz")))
+
+        if (not navigation.goto(client, *goal, timeout=40, tolerance=.1, check_interval=.15, route_guard=guard)
+                or pearl_shelter._here(client) != goal or not pearl_shelter._safe(client, goal)):
+            raise ValueError(f"could not verify pen approach at {goal}")
+
+    here = pearl_shelter._here(client)
+    if here is None:
+        raise ValueError("unverified pen approach start")
+    grade = street[1]
+    if here[1] < grade and here not in lane:
+        raise ValueError("below street outside pen approach")
+    if landing[1] >= grade:
+        walk(landing, lambda cell: cell[1] >= grade)
+        return
+    if here not in lane:
+        walk(street, lambda cell: cell[1] >= grade)
+    # The normal home guard only protects goals near street height.
+    restore = {}
+    try:
+        for key, value in home_surface._SAFE_ROUTE_SETTINGS.items():
+            previous = home_surface._read_route_setting(client, key)
+            if previous != value:
+                restore[key] = previous
+                home_surface._write_route_setting(client, key, value)
+        walk(landing, lane.__contains__)
+    finally:
+        if restore:
+            home_surface._owe(client, restore)
+            home_surface.restore_owed_home_route_settings(client)
+    if getattr(client, "_home_route_owed", None):
+        raise ValueError("pen movement settings restoration pending")
 
 
 def secure(client, state, origin, grade):
@@ -155,18 +204,16 @@ def secure(client, state, origin, grade):
         here = pearl_shelter._here(client)
         if here is None or not pearl_shelter._safe(client, here):
             raise ValueError("unsafe before pen inspection")
-        target = _inspect(client, origin, grade)
+        target, steps = _inspect(client, origin, grade)
         if target:
             if dist(stand, target) > 3:
                 raise ValueError(f"pen floor out of reach from entry at {target}")
             item = pen._gate_item(client, state) if target == gate else next(iter(pen._carried_fill(client)), None)
-            if not item or _inspect(client, origin, grade) != target:
+            if not item or _inspect(client, origin, grade) != (target, steps):
                 raise ValueError(f"pen repair materials or target changed at {target}")
         with pearl_shelter.movement_guard(client):
-            if (not navigation.goto(client, *stand, timeout=40, tolerance=.1, check_interval=.25)
-                    or pearl_shelter._here(client) != stand or not pearl_shelter._safe(client, stand)):
-                raise ValueError(f"could not verify pen landing at {stand}")
-        if _inspect(client, origin, grade) != target:
+            _approach(client, steps)
+        if _inspect(client, origin, grade) != (target, steps):
             raise ValueError("pen changed during approach")
         if target:
             if not _place(client, stand, target, item, target == gate):

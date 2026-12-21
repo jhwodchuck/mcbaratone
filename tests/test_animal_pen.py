@@ -235,7 +235,7 @@ class Yard:
             props = {"facing": self.gate_facing, "open": "false"} if block.endswith("_gate") else {}
             return {"id": block, "state": self.states.get(cell, props), "loaded": True}
         if route == "settings":
-            return {"key": payload["get"], "value": "false"}
+            return {"key": payload["get"], "value": "1" if payload["get"] == "maxFallHeightNoWater" else "false"}
         if route == "find_blocks":
             cx, cy, cz = (payload["center"][key] for key in "xyz")
             r = payload["radius"]
@@ -651,6 +651,7 @@ def test_return_to_fenced_street_above_pen(monkeypatch, finished_pen, issue):
 
     yard, state, (x, y, z) = finished_pen
     state.custom_data["structures"]["starter_house"]["origin"][1] += 2
+    yard.stood = (x - 1, y + 2, z - 6)
     for offset in (2, 3):
         step = (x, y + offset - 2, z - offset)
         yard.blocks[step] = "minecraft:polished_andesite_stairs"
@@ -669,6 +670,8 @@ def test_return_to_fenced_street_above_pen(monkeypatch, finished_pen, issue):
     ok, detail, *_ = animal_pen.run_animal_pen(yard.client, state, now=7000)
     assert ok is (issue == "intact")
     assert bool(yard.walks) is ok
+    if ok:
+        assert yard.walks == [(x, y + 2, z - 4), (x, y, z - 1)]
     if issue == "missing_corner":
         assert "open elevated pen rim" in detail
 
@@ -701,3 +704,45 @@ def test_new_hole_during_approach_prevents_tending(monkeypatch, finished_pen):
     monkeypatch.setattr(navigation, "goto", move)
     ok, detail, *_ = animal_pen.run_animal_pen(yard.client, state, now=7000)
     assert not ok and "changed during approach" in detail
+
+
+def test_descent_stops_on_shortcut_or_under_deck_start(monkeypatch, finished_pen):
+    yard, _, _ = finished_pen
+    steps = (((3, 64, 5), False), ((3, 65, 4), True), ((3, 65, 3), False))
+    yard.stood = (0, 65, 3)
+
+    def walk(_client, *cell, route_guard, **kwargs):
+        def accepts(x, y, z):
+            return route_guard(dict(dimension="minecraft:overworld", block_position=dict(x=x, y=y, z=z)))
+
+        assert accepts(*yard.stood) and accepts(*cell)
+        if cell == (3, 65, 3):
+            assert not accepts(0, 64, 3)
+            return yard._walk(cell)
+        assert accepts(3, 64, 4) and accepts(3, 65, 4)
+        return accepts(4, 64, 4)
+
+    monkeypatch.setattr(navigation, "goto", walk)
+    with pytest.raises(ValueError, match="could not verify"):
+        pen_repair._approach(yard.client, steps)
+    assert yard.walks == [(3, 65, 3)]
+    yard.stood = (2, 64, 5)
+    with pytest.raises(ValueError, match="below street"):
+        pen_repair._approach(yard.client, steps)
+    assert yard.walks == [(3, 65, 3)]
+
+
+def test_replacement_gate_must_have_verified_facing(monkeypatch, finished_pen):
+    yard, state, gate = finished_pen
+    yard.blocks[gate] = AIR
+    monkeypatch.setattr(pen_repair, "_clear", lambda *a: True)
+
+    def dispatch(route, params):
+        result = yard.dispatch(route, params)
+        if route == "place_block":
+            yard.gate_facing = None
+        return result
+
+    yard.client.transport.dispatch = dispatch
+    ok, detail, *_ = animal_pen.run_animal_pen(yard.client, state, now=7000)
+    assert not ok and "repair unverified" in detail
