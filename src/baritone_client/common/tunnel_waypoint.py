@@ -118,10 +118,6 @@ def rewind_step(miner, cells, index, guard, prior_cancel, returning, return_dead
     The original hop remains refused. Only accept a previous waypoint after
     a verified stop and a newer, quiet combat frame. Never issue a shortcut.
     """
-    from .combat_action import exclusive_combat_action
-    from .defense import assess_threats
-    from .path_lighting import INTERRUPTS, _read
-
     client = miner.client
     cancel = getattr(client, "_last_navigation_cancel", None)
     deadline = return_deadline if returning else miner.deadline
@@ -155,6 +151,45 @@ def rewind_step(miner, cells, index, guard, prior_cancel, returning, return_dead
     at = start + previous.index(stop)
     if abs(at - origin) > 1:
         return None
+    return _verified_landing(miner, cells, at, old["tick"], returning, deadline, "earlier_waypoint")
+
+
+def return_landing(miner, cells, index, observed, prior_cancel, deadline):
+    """Never send an escape back toward the threat when already farther home.
+
+    Accept only a stopped player on a unique upcoming return cell with
+    another verified step ahead. This never authorizes travel over skipped
+    terrain or changes the saved route or deadline.
+    """
+    from .tunnel_miner import MineAbort
+
+    if observed not in cells[index + 1:]:
+        return None
+    client = miner.client
+    cancel = getattr(client, "_last_navigation_cancel", None)
+    at = cells.index(observed)
+    stopped = cancel.get("stop_state") if isinstance(cancel, dict) else None
+    if (cells.count(observed) != 1 or at - index >= 40 or at + 1 >= len(cells)
+            or not isinstance(stopped, dict) or cancel is prior_cancel or cancel.get("cancel_error")
+            or cancel.get("cancel_status") != "stopped" or stopped.get("is_pathing") is not False
+            or _finite_vector(stopped.get("block_position")) != observed
+            or type(stopped.get("snapshot_tick")) is not int or stopped["snapshot_tick"] < 0
+            or getattr(client, "_last_navigation_outcome", None) != "defense_abort"
+            or getattr(client, "_last_navigation_survival_abort", False) or deadline is None):
+        raise MineAbort("tunnel escape landing stop unverified")
+    result = _verified_landing(miner, cells, at, stopped["snapshot_tick"], True, deadline, "return_waypoint")
+    if result is None:
+        raise MineAbort("tunnel escape landing unsafe")
+    return result
+
+
+def _verified_landing(miner, cells, at, tick, returning, deadline, reason):
+    from .combat_action import exclusive_combat_action
+    from .defense import assess_threats
+    from .tunnel_travel_defense import corridor_snapshot
+    from .path_lighting import INTERRUPTS, _read
+
+    client = miner.client
     here, target = cells[at], cells[at + 1]
     for attempt in range(4):
         if attempt:
@@ -175,6 +210,11 @@ def rewind_step(miner, cells, index, guard, prior_cancel, returning, return_dead
             if (frame.get("radius") != 16 or frame.get("serialization_errors")
                     or _snapshot_failure(frame, here, target, None)):
                 return None
+            if reason == "return_waypoint":
+                # Use the ordinary guarded hop's exact occlusion checks.
+                frame = corridor_snapshot(frame, here, target)
+                if frame is None:
+                    return None
             player = frame["player"]
             if (_finite_vector(player.get("block_position")) != here
                     or player.get("game_mode") != "survival" or player["health"] < 16
@@ -182,8 +222,8 @@ def rewind_step(miner, cells, index, guard, prior_cancel, returning, return_dead
                     or assess_threats(frame["entities"], player)
                     or any(mob["type"] == "minecraft:player" for mob in frame["entities"])):
                 return None
-            if (frame["tick"] > old["tick"] and _settled(dict(player, cell=here), here, target)
+            if (frame["tick"] > tick and _settled(dict(player, cell=here), here, target)
                     and time.monotonic() < deadline):
-                _report(player, target, cells[at + 2], returning, "earlier_waypoint", "verified")
+                _report(player, target, cells[at + 2] if at + 2 < len(cells) else None, returning, reason, "verified")
                 return at
     return None
