@@ -259,7 +259,7 @@ def _end_cargo(state, slots):
     book = data.get("pearl_trading", {}) if isinstance(data, dict) else None
     if not isinstance(book, dict) or "trip" in book or "pending" in book:
         return set()
-    cargo = {"minecraft:diamond"} | {item for item, _ in LEVEL_GOODS.values()}
+    cargo = {"minecraft:diamond", "minecraft:prismarine_crystals"} | {item for item, _ in LEVEL_GOODS.values()}
     return cargo - {row["id"] for row in slots if row.get("plain_for_feed") is not True}
 
 
@@ -391,8 +391,17 @@ def make_pack_space(client, state, *, now=None):
             # A partial cobblestone deposit can leave two stacks totaling 64.
             if compact_home_stacks(client, anchor, ROOM_WANTED):
                 after = read()
+    from .home_capacity import expand_if_needed
+
+    expanded = False
+    if after is not None and _overflow_chest(state) == previous_chest:
+        expanded = expand_if_needed(client, state, anchor, ROOM_WANTED)
+        if expanded:
+            after = read()
     reason = "primary_reported_ready" if ready else "away_or_unsafe"
-    if (not ready and after is not None and after < ROOM_WANTED
+    if expanded:
+        reason = "shelf_attempted"
+    if (not expanded and not ready and after is not None and after < ROOM_WANTED
             and _at_home(_fresh_safe_position(client, require_grounded=True), anchor)):
         raw = client.transport.dispatch("get_inventory", {})
         after = observed_free_slots(raw)

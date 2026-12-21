@@ -109,3 +109,42 @@ def test_overflow_sees_only_remaining_eligible_cargo(monkeypatch):
                         lambda *args: calls.append(args[4]) or False)
     assert pack_upkeep._try_pack_overflow(None, state, HOME, raw, 8, ()) == "overflow_insufficient"
     assert calls == [TRADE]
+
+
+def test_plain_crystals_are_cargo_after_return():
+    raw = supplies()
+    state = _state()
+    goal_reservations.set_goal(state, Phase.WORLD_UNLOCK)
+    item = "minecraft:prismarine_crystals"
+    raw["inventory"][25].update(id=item, plain_for_feed=True)
+    assert item in pack_upkeep._room_items(raw, state)
+    raw["inventory"][25]["plain_for_feed"] = False
+    assert item not in pack_upkeep._room_items(raw, state)
+
+
+@pytest.mark.parametrize("deposited", [True, False])
+def test_one_capacity_attempt_even_after_success_and_verify_departure(monkeypatch, deposited):
+    from baritone_client.automator import home_capacity, spent_gear
+
+    raw = supplies()
+    state = _state(mining_storage=dict(chest=list(RIGHT)))
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: raw))
+    attempts = []
+
+    def bank(*args):
+        if deposited:
+            raw.update(pack(10))
+        return deposited
+
+    def grow(*args):
+        attempts.append(observed_free_slots(raw))
+        raw.update(pack(9))
+        return True
+
+    monkeypatch.setattr(food_workstation, "_fresh_safe_position", lambda *a, **kw: HOME)
+    monkeypatch.setattr(mining_storage, "bank_home_excess", bank)
+    monkeypatch.setattr(spent_gear, "bank_spent_gear_at_home", lambda *_: 0)
+    monkeypatch.setattr(home_capacity, "expand_if_needed", grow)
+    monkeypatch.setattr(pack_upkeep, "_try_pack_overflow", lambda *_: pytest.fail("second placement"))
+    assert not pack_upkeep.prepare_departure(client, state)
+    assert attempts == [10 if deposited else 8]
