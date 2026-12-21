@@ -184,6 +184,12 @@ def select_house_upkeep_opportunity(
     )
 
 
+def job_options(target):
+    if target == "yard_light":
+        return {"yard_light": True}
+    return {"lighting": True} if target == "minecraft:torch" else {}
+
+
 def run_house_upkeep(
     client: Any, state: Any, *, lighting: bool = False, yard_light: bool = False
 ) -> Tuple[bool, str, int, int]:

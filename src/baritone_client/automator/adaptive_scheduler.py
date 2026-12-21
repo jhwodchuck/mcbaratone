@@ -731,9 +731,7 @@ class AdaptiveScheduler:
             elif opportunity.kind is OpportunityKind.GEAR_RECYCLING:
                 result = OpportunityResult(opportunity, *gear_recycling.run_gear_recycling(self.client, self.state))
             elif opportunity.kind is OpportunityKind.HOUSE_UPKEEP:
-                options = {"lighting": True} if opportunity.target_item == "minecraft:torch" else {}
-                if opportunity.target_item == "yard_light":
-                    options = {"yard_light": True}
+                options = house_upkeep.job_options(opportunity.target_item)
                 result = OpportunityResult(opportunity, *house_upkeep.run_house_upkeep(self.client, self.state, **options))
             elif opportunity.kind is OpportunityKind.PACK_UPKEEP:
                 tidy = (pack_upkeep.make_pack_space if opportunity.target_item == "pack_space"
