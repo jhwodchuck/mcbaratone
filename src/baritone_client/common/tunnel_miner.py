@@ -420,7 +420,7 @@ class TunnelMiner:
     ) -> None:
         from .navigation import goto
         from .home_surface import _read_break_setting, _write_break_setting
-        from .tunnel_waypoint import recover_lip
+        from .tunnel_waypoint import recover_lip, rewind_step
 
         if not cells:
             return
@@ -434,6 +434,7 @@ class TunnelMiner:
             raise MineAbort(f"cannot verify digging is disabled for tunnel travel: {exc}") from exc
         try:
             here = self.cell()
+            rewound = False
             index = 0
             while index < len(cells):
                 target = cells[index]
@@ -444,6 +445,7 @@ class TunnelMiner:
                 if abs(dx) + abs(dz) != 1 or abs(dy) > 1:
                     raise MineAbort("recorded tunnel contains a non-adjacent waypoint")
                 arrived = False
+                rewind = None
                 observed = here
                 for _attempt in range(2):
                     self.check(returning=returning)
@@ -463,6 +465,7 @@ class TunnelMiner:
                             raise RouteBroken(reason, index)
                         raise MineAbort(reason)
                     arrival = None
+                    prior_cancel = getattr(self.client, "_last_navigation_cancel", None)
                     try:
                         goto(
                             self.client, *target,
@@ -472,6 +475,11 @@ class TunnelMiner:
                             on_defense=on_defense,
                         )
                         if on_defense.abort_reason is not None:
+                            if not rewound and on_defense.displaced is not None:
+                                rewind = rewind_step(self, cells, index, on_defense, prior_cancel,
+                                                     returning, return_deadline)
+                                if rewind is not None:
+                                    break
                             raise MineAbort(on_defense.abort_reason)
                         arrival = self.state()
                         observed = arrival["cell"]
@@ -493,6 +501,9 @@ class TunnelMiner:
                             index += 1
                         arrived = True
                         break
+                if rewind is not None:
+                    here, index, rewound = cells[rewind], rewind + 1, True
+                    continue
                 if not arrived:
                     raise MineAbort("blocked while following the tunnel")
                 here = arrival["cell"]

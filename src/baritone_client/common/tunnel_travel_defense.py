@@ -338,6 +338,7 @@ class CorridorStepDefense:
         self.abort_reason: Optional[str] = None
         self.frame = self.read_error = None
         self.pending = self.prior_cancel = None
+        self.displaced = None
 
     def report(self, event, player=None, **details):
         """Publish only bounded fields from the current step, never the full frame."""
@@ -437,6 +438,8 @@ class CorridorStepDefense:
                 else:
                     reason = _snapshot_failure(frame, self.origin, self.target, self.beyond, self.landing)
                 player = frame.get("player") if isinstance(frame, dict) else None
+                if reason == "off route" and snapshot is not None:
+                    self.displaced = snapshot
                 self.report("tunnel_corridor_refused", player, reason=reason or "snapshot unavailable")
                 return True
             return combat.defend_or_flee(self.client, observed_snapshot=filtered)
