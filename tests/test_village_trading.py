@@ -218,6 +218,7 @@ def run(monkeypatch):
     monkeypatch.setattr(trading.navigation, "goto_xz", walk)
     monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *_, **kw: [])
     monkeypatch.setattr(trading, "_accessible", lambda *_: True)
+    monkeypatch.setattr(trading.trading_hall, "tend", lambda *_: False)
     for module in (merchant, trading):
         monkeypatch.setattr(module, "emit_diagnostic", lambda event, **kw: events.append(dict(event=event, **kw)))
     return client, state, bridge, events
@@ -685,3 +686,58 @@ def test_path_edge_still_rejects_unsafe_frames(monkeypatch, fault):
     assert len(events) == 1
     assert events[0]["stage"] == "stop_check" and events[0]["position"] == HOME
     assert events[0]["returning"] and events[0]["reason"] != "off route"
+
+
+@pytest.mark.parametrize("outcome", ["approach_refused", "open_refused", "missing", "changed", "cursor", "interrupted", "bad_sync"])
+def test_only_skip_proven_untouched_trade_chest(run, monkeypatch, outcome):
+    from baritone_client.common import container_reads
+
+    client, state, bridge, events = run
+    first, second = (1, 70, 0), (2, 70, 0)
+    rows = [(p, market.FLESH, True) for p in (first, second)]
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *a, **kw: rows)
+    book = dict(world="world", trip=dict(home=HOME, destination=DEST), merchants={})
+    opened = []
+
+    def take(client, pos, items, **kwargs):
+        opened.append(pos)
+        if pos == second:
+            bridge.counts[market.FLESH] += 32
+            return 32
+        if outcome != "missing":
+            reason = "open_refused" if outcome == "open_refused" else "approach_refused"
+            container_reads._access_attempt.get().append((first, reason))
+        if outcome == "changed":
+            bridge.counts[GEM] -= 1
+        if outcome == "interrupted":
+            client._last_navigation_survival_abort = True
+        if outcome in ("cursor", "bad_sync"):
+            menu = dict(sync_id=False if outcome == "bad_sync" else 0, cursor_empty=outcome != "cursor")
+            monkeypatch.setattr(trading, "_read", lambda *a, **kw: menu)
+        return -1
+
+    monkeypatch.setattr(trading, "withdraw_bounded_items", take)
+    if outcome == "approach_refused":
+        assert trading._load(client, state, book)[market.FLESH] == 32
+        assert opened == [first, second]
+        assert any(e.get("reason") == "approach_refused" for e in events)
+    elif outcome == "interrupted":
+        with pytest.raises(trading.SurvivalRecoveryRequired):
+            trading._load(client, state, book)
+        assert opened == [first]
+    else:
+        with pytest.raises(ValueError, match="unverified_withdrawal"):
+            trading._load(client, state, book)
+        assert opened == [first]
+
+
+def test_compact_history_preserves_hall_and_light_locations(tmp_path, monkeypatch):
+    import json
+    from baritone_client import observability
+
+    monkeypatch.setattr(observability, "_OUTPUT_DIR", tmp_path)
+    observability.emit_event("trading_hall", station=HOME, aisle=DEST, outcome="verified")
+    observability.emit_event("yard_light", first_dark=DEST, checked=3, pen_dark=1)
+    hall, light = map(json.loads, (tmp_path / "telemetry/job_history.jsonl").read_text().splitlines())
+    assert hall["aisle"] == list(DEST) and hall["station"] == list(HOME)
+    assert light["first_dark"] == list(DEST) and light["pen_dark"] == 1

@@ -93,6 +93,8 @@ def pace(state, signals, plan):
     hold = (f"WORLD_UNLOCK stalled after {count} attempts, {strategy}, retry in {remaining}s"
             if remaining else "")
     jobs = {Kind.PACK_UPKEEP, Kind.GEAR_RECYCLING, Kind.FURNACE_BANK}
+    if remaining:
+        jobs.add(Kind.HOUSE_UPKEEP)
     if repairing:
         jobs.update((Kind.IRON_REFILL, Kind.ARMOR_UPKEEP))
     return replace(plan, step="unlock_recovery", hold=hold, allowed=frozenset(jobs))
@@ -122,4 +124,11 @@ def choose(client, state, signals, now, ready, trace, plan):
         elif trace is not None:
             trace.mining_reasons[Kind.IRON_REFILL.value] = "pack_space"
     offers.extend(job for job in candidates if job and plan.allows(job))
+    # Only fill an otherwise idle retry delay. Never displace kit recovery.
+    if not offers and plan.hold and Kind.HOUSE_UPKEEP in plan.allowed:
+        from .local_upkeep import yard_audit
+
+        audit = yard_audit(state, signals, now, ready, anchor)
+        if audit:
+            offers.append(audit)
     return gameplay_plan.select_provider(plan, offers, scheduler_runtime(state))
