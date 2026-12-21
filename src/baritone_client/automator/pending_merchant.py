@@ -88,9 +88,13 @@ def _verify(screen, order, known):
         raise ValueError("pending_offer_mismatch")
     # Restocks reset uses, but cannot erase villager XP. Never accept extra uses.
     evidence = order.get("earn_evidence")
-    if evidence and (row["index"] != evidence["index"] or row["xp"] != evidence["xp"]
-                     or evidence["uses"] >= row["max_uses"] or row["uses"] not in (0, evidence["uses"] + 1)):
-        raise ValueError("pending_offer_changed")
+    if evidence:
+        reset_before_sale = (row["uses"] == 1 and market.natural(evidence.get("max_uses"))
+                             and evidence["max_uses"] == row["max_uses"] and merchant._restocked(evidence, row))
+        if (row["index"] != evidence["index"] or row["xp"] != evidence["xp"]
+                or evidence["uses"] >= row["max_uses"]
+                or (row["uses"] not in (0, evidence["uses"] + 1) and not reset_before_sale)):
+            raise ValueError("pending_offer_changed")
     return observed
 
 

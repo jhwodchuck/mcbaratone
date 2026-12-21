@@ -302,7 +302,7 @@ def transact(client, villager, book, target, guard, checkpoint):
                                    paid_before=before[order.payment], at=time.time())
             if order.purpose == "earn":
                 book["pending"]["earn_evidence"] = {
-                    key: order.offer[key] for key in ("xp", "index", "uses")
+                    key: order.offer.get(key) for key in ("xp", "index", "uses", "max_uses", "demand")
                 }
             try:
                 checkpoint()

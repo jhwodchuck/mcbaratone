@@ -125,3 +125,13 @@ def test_never_release_without_exact_durable_evidence(run, ticket, monkeypatch, 
     if fault in ("save_failure", "after_close"):
         assert bridge.calls.count("close_screen") == 1
         assert bridge.before[-1]["pending"] == order
+
+
+@pytest.mark.parametrize("demand,confirmed", [(-13, True), (-14, False), (None, False)])
+def test_pending_sale_after_restock_requires_exact_demand_change(run, ticket, demand, confirmed):
+    client, state, bridge, events = run
+    ticket["pending"]["earn_evidence"].update(max_uses=12, demand=-5)
+    bridge.screen["merchant_offers"][0].update(uses=1, demand=demand)
+    assert trips.attempt(client, state, 8)
+    assert ("pending" not in ticket) == confirmed
+    assert any(e.get("reason") == "earned_confirmed" for e in events) == confirmed

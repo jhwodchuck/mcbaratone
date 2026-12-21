@@ -27,7 +27,7 @@ def _sales(run, monkeypatch, change):
     assert trading.attempt(client, state, 10)
     assert bridge.trades == 2
     assert bridge.counts[market.FLESH] == 0
-    assert any(snapshot.get("pending", {}).get("earn_evidence") == dict(index=0, uses=1, xp=2)
+    assert any(snapshot.get("pending", {}).get("earn_evidence") == dict(index=0, uses=1, xp=2, max_uses=12, demand=-7)
                for snapshot in bridge.before)
     return events
 
