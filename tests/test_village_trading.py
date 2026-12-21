@@ -741,3 +741,52 @@ def test_compact_history_preserves_hall_and_light_locations(tmp_path, monkeypatc
     hall, light = map(json.loads, (tmp_path / "telemetry/job_history.jsonl").read_text().splitlines())
     assert hall["aisle"] == list(DEST) and hall["station"] == list(HOME)
     assert light["first_dark"] == list(DEST) and light["pen_dark"] == 1
+
+
+def test_stocked_cleric_precedes_unknown_village_without_spending_food():
+    far = (390, 70, 0)
+    known = dict(position=DEST, level=1, buys=[market.FLESH], sells_pearls=False, profession="cleric")
+    book = dict(merchants={"cleric": known}, visits=[dict(at=10, position=DEST)], short_verified=True)
+    places = [location(far), location(DEST)]
+    counts = Counter({market.FLESH: 31})
+    assert trading._destination(places, HOME, book, counts, 1000) == far
+    counts[market.FLESH] += 1
+    assert trading._destination(places, HOME, book, counts, 1000) == DEST
+
+
+def test_restock_diagnostic_in_compact_journal(tmp_path, monkeypatch):
+    import json
+    from baritone_client import observability
+
+    monkeypatch.setattr(observability, "_OUTPUT_DIR", tmp_path)
+    fields = dict(status="restocked", uses_before=2, uses_after=1, xp_before=4, xp_after=6,
+                  demand_before=-20, demand_after=-32)
+    observability.emit_event("villager_receipt", **fields)
+    row = json.loads((tmp_path / "telemetry/job_history.jsonl").read_text())
+    assert all(row[k] == v for k, v in fields.items())
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_elevated_stand_rechecks_inventory_and_requires_single(run, monkeypatch, changed):
+    client, state, bridge, events = run
+    book = dict(world="world", trip=dict(home=HOME, destination=DEST), merchants={})
+    monkeypatch.setattr(trading.pearl_supplies, "_sources", lambda *a, **kw: [(HOME, market.FLESH, False)])
+
+    def stand(*args):
+        if changed:
+            bridge.counts[GEM] += 1
+        return trading.trade_chest.OVER_RIM
+
+    def withdraw(*args, **kwargs):
+        assert not changed and kwargs["require_single_chest"]
+        bridge.counts[market.FLESH] += 64
+        return 64
+
+    monkeypatch.setattr(trading, "_accessible", stand)
+    monkeypatch.setattr(trading, "withdraw_bounded_items", withdraw)
+    if changed:
+        with pytest.raises(ValueError, match="chest_approach_changed"):
+            trading._load(client, state, book)
+    else:
+        assert trading._load(client, state, book)[market.FLESH] == 64
+        assert events[0]["reason"] == "verified_chest_stand"

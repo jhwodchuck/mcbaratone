@@ -15,7 +15,7 @@ from ..common.path_lighting import INTERRUPTS, _read
 from ..common.tasks import PacingHoldRequired, SurvivalRecoveryRequired
 from ..common.tunnel_travel_defense import _finite_vector
 from ..observability import emit_diagnostic
-from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, trading_hall
+from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, pending_merchant, trade_chest, trading_hall
 from .expedition_observation import expedition_identity
 
 KEY = "pearl_trading"
@@ -78,8 +78,14 @@ def _destination(locations, home, book, counts, now, live=None):
         if last and now - last < 600:
             continue
         known = _local(book, dest)
+        if "pending" in book and book["merchants"][book["pending"]["villager"]] not in known:
+            continue
         seller = any(v["sells_pearls"] for v in known)
-        buyer = any(market.CARROT in v["buys"] for v in known)
+        buyer = any(
+            item == market.CARROT or counts[item] >= price + market.KEEP.get(item, 0)
+            for v in known for item, price in market.BUYS.get(v.get("profession"), {}).items()
+            if item in v["buys"]
+        )
         # Find an income source before cycling back to an unaffordable cleric.
         if counts[market.GEM] >= market.MAX_PRICE and seller:
             rank = 0
@@ -195,7 +201,9 @@ def _accessible(client, pos, single):
     if next(_stand_candidates(client, pos), None) is not None:
         return True
     partner = None if single else chest_partner(client, pos)
-    return bool(partner and next(_stand_candidates(client, partner), None))
+    if partner and next(_stand_candidates(client, partner), None):
+        return True
+    return trade_chest.approach(client, pos, block)
 
 
 def _hall_due(book, uid, role):
@@ -243,6 +251,8 @@ def _torch_batch(client, state, book, counts, free, wanted):
 
 
 def _load(client, state, book):
+    if "pending" in book:
+        return pending_merchant.travel_pack(client, book)
     home, dest = book["trip"]["home"], book["trip"]["destination"]
     known = _local(book, dest)
     wanted = {item for v in known for item in v["buys"]} if known else {market.CARROT, market.FLESH}
@@ -276,15 +286,22 @@ def _load(client, state, book):
             continue
         if not pack_upkeep._at_home(_stop(client, state, book), home):
             raise ValueError("left_home")
-        if not _accessible(client, pos, single):
+        accessible = _accessible(client, pos, single)
+        if not accessible:
             blocked.add(pos)
             _record("skip", "no_verified_access", chest=pos, item=item)
             continue
+        elevated = accessible is trade_chest.OVER_RIM
+        if elevated:
+            if (not pack_upkeep._at_home(_stop(client, state, book), home)
+                    or merchant.pack(client)[:2] != (counts, free)):
+                raise ValueError("chest_approach_changed")
+            _record("approach", "verified_chest_stand", chest=pos, item=item)
         visits += 1
         with observe_access() as access:
             moved = withdraw_bounded_items(client, pos, [item], target_total=target, open_attempts=1,
                                            allow_recovery_access=False, require_plain_feed=True,
-                                           require_single_chest=single)
+                                           require_single_chest=single or elevated)
         if (getattr(client, "_storage_survival_abort", False)
                 or getattr(client, "_last_navigation_survival_abort", False)):
             raise SurvivalRecoveryRequired("trade stock withdrawal interrupted")
@@ -389,6 +406,8 @@ def _visit(client, state, book, target):
             point = tuple(map(math.floor, _finite_vector(row["position"])))
             if row["uuid"] in seen or math.dist(point, dest) > 96:
                 continue
+            if "pending" in book and row["uuid"] != book["pending"]["villager"]:
+                continue
             cleric = merchant.profession(row) == "cleric"
             priority = (0 if cleric and counts[market.GEM] >= market.MAX_PRICE and row["level"] >= 4
                         else 1 if cleric and counts[market.FLESH] >= 32
@@ -408,6 +427,12 @@ def _visit(client, state, book, target):
             _stop(client, state, book)
             _record("skip", "approach_blocked")
             continue
+        if "pending" in book:
+            if not pending_merchant.authorized(book, time.time(), STALE):
+                raise ValueError("pending_authorization_expired")
+            pending_merchant.confirm(client, villager, book, guard, lambda: _save(client, state))
+            _record("reconcile", "earned_confirmed", pending=False, item=market.GEM, quantity=1)
+            return
         while trip["trades"] < market.MAX_TRADES:
             try:
                 order = merchant.transact(client, villager, book, target, guard, lambda: _save(client, state))
@@ -475,7 +500,7 @@ def _return(client, state, book, reason):
             if not pack_upkeep._at_home(here, home):
                 raise ValueError("return_unverified")
         counts, free, _ = merchant.pack(client)
-        if "pending" not in book and not trip.get("cleanup_attempted"):
+        if "pending" not in book and not trip.get("reconcile") and not trip.get("cleanup_attempted"):
             trip["cleanup_attempted"] = True
             _unload(client, state, home, trip, counts, free)
             if not pack_upkeep._at_home(_stop(client, state, book, returning=True), home):
@@ -510,13 +535,16 @@ def attempt(client, state, target):
     data = state.custom_data
     book = data.get(KEY, {})
     scout = data.get("pearl_scout", {})
-    if (not isinstance(book, dict) or "trip" in book or "pending" in book
+    if (not isinstance(book, dict) or "trip" in book
             or not isinstance(scout, dict) or not market.natural(scout.get("empty_watches"))
             or not scout["empty_watches"] or pearl_recovery._pending(client)
             or not market.natural(target) or not target or not hasattr(state, "get_locations")):
         return False
     now = time.time()
     try:
+        checking = "pending" in book
+        if checking and not pending_merchant.authorized(book, now, STALE):
+            return False
         locations = state.get_locations("village").get("village")
         home = _base_anchor(state)
         if not locations or not home or book.get("retry_at", 0) > now:
@@ -537,7 +565,10 @@ def attempt(client, state, target):
             return False
         if not book:
             book = dict(world=world, merchants={}, visits=[])
-        book["merchants"] = {k: v for k, v in book["merchants"].items() if v["seen"] > now - STALE}
+        if checking:
+            pending_merchant.travel_pack(client, book)
+        book["merchants"] = {k: v for k, v in book["merchants"].items()
+                             if v["seen"] > now - STALE or (checking and k == book["pending"]["villager"])}
         book["visits"] = [v for v in book["visits"] if v["at"] > now - STALE][-31:]
         dest = _destination(locations, home, book, counts, now, live)
         if not dest:
@@ -545,7 +576,7 @@ def attempt(client, state, target):
         if _read(client, "get_version")["capabilities"].get("guarded_trade_v1") is not True:
             return False
         data[KEY] = book
-        book["trip"] = dict(home=list(home), destination=list(dest), spent=0, trades=0, route=[],
+        book["trip"] = dict(home=list(home), destination=list(dest), spent=0, trades=0, route=[], reconcile=checking,
                             pearls=counts[market.PEARL], emeralds=counts[market.GEM])
         _stop(client, state, book)
         _save(client, state)
@@ -556,8 +587,8 @@ def attempt(client, state, target):
         _record("skip", str(exc)[:80])
         return False
 
-    _record("depart", "pearl_shortage", destination=dest)
-    reason = "visited"
+    _record("depart", "verify_earn" if checking else "pearl_shortage", destination=dest)
+    reason = "reconciliation_visit" if checking else "visited"
     try:
         with pearl_shelter.movement_guard(client):
             if not pack_upkeep._at_home(_here(live), home):
@@ -577,6 +608,8 @@ def attempt(client, state, target):
             _walk(client, state, book, dest)
             book["trip"]["visited"] = True
             _visit(client, state, book, target)
+            if "pending" in book:
+                raise ValueError("pending_merchant_unreached")
     except INTERRUPTS:
         raise
     except Exception as exc:
