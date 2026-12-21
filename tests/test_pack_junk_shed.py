@@ -76,6 +76,18 @@ def test_the_live_junk_is_offered_for_banking_and_the_kit_is_not(carrots, extra)
     assert not offered.intersection(KEEP)
 
 
+def test_iron_farm_flower_can_free_last_departure_slot_without_spending_trade_kit():
+    raw = live_pack()
+    flower = "minecraft:poppy"
+    cargo = ["minecraft:emerald", "minecraft:ender_pearl", "minecraft:blaze_rod"]
+    for row, item in zip(raw["inventory"], [flower, *cargo]):
+        row.update(id=item, count=1)
+    offered = eligible(raw)
+    assert flower in offered
+    assert not offered.intersection(cargo)
+    assert not offered.intersection(KEEP)
+
+
 def test_every_live_item_is_either_banked_or_kept_for_a_reason():
     raw = live_pack((46, 64))
     carried = {row["id"] for row in raw["inventory"]} - {"minecraft:air", "minecraft:carrot"}
