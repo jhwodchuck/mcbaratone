@@ -8,11 +8,27 @@ from ..observability import emit_diagnostic
 
 
 def rejoin(miner, here, forward):
-    from .tunnel_miner import MineAbort
-
     candidates = [p for p in forward if p[1] == here[1] and
                   abs(p[0] - here[0]) + abs(p[2] - here[2]) <= 5]
-    deadline = time.monotonic() + 45
+    return _join_walk(miner, here, candidates, time.monotonic() + 45)
+
+
+def rejoin_after_defense(miner, off, cell, return_deadline):
+    """Never issue a free-ranging goal to recover a failed corridor hop."""
+    from .tunnel_miner import MineAbort
+
+    deadline = min(time.monotonic() + 45, miner.deadline if return_deadline is None else return_deadline)
+    if (off[1] != cell[1] or abs(off[0] - cell[0]) + abs(off[2] - cell[2]) > 5
+            or time.monotonic() >= deadline or getattr(miner, "_joining", False)):
+        emit_diagnostic("tunnel_rejoin", position=off, target=cell, steps=0)
+        raise MineAbort("could not rejoin the tunnel after defence")
+    print(f"TUNNEL MINER: defence left the bot at {off}; rejoining the tunnel at {cell}")
+    _join_walk(miner, off, [cell], deadline)
+
+
+def _join_walk(miner, here, candidates, deadline):
+    from .tunnel_miner import MineAbort
+
     if candidates:
         miner.check(returning=True)
         # Live A1 2026-12-14..15: 24 returns stopped "controls busy" on one
@@ -22,12 +38,20 @@ def rejoin(miner, here, forward):
                 raise MineAbort("tunnel rejoin controls busy")
             live = miner.state()
         if (live["cell"] != here or live.get("is_on_ground") is not True
-                    or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
+                or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
             raise MineAbort("tunnel rejoin not settled")
+        if not _supported_open_cell(here, miner.block):
+            raise MineAbort("tunnel rejoin start unsupported")
         route = _walk(miner, here, candidates, deadline)
         if route:
             emit_diagnostic("tunnel_rejoin", position=here, target=route[-1], steps=len(route))
-            miner._hop(route, timeout=8, returning=True, return_deadline=deadline)
+            # An interruption inside the recovery walk must not start
+            # another nested rejoin or reset the deadline.
+            miner._joining = True
+            try:
+                miner._hop(route, timeout=8, returning=True, return_deadline=deadline)
+            finally:
+                miner._joining = False
             if miner.cell() == route[-1]:
                 return route[-1]
     raise MineAbort("off the recorded tunnel")

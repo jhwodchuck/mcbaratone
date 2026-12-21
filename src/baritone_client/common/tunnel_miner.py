@@ -55,8 +55,6 @@ PLAN_MOVES = 5
 MAX_TRAIL = 400
 #: Steps a trip may back up its own tunnel when no ore plans from the cell it is in.
 BACKTRACK_STEPS = 6
-#: Time to walk back onto the tunnel after a defence chased or fled off it.
-REJOIN_SECONDS = 90
 MIN_FREE_SLOTS = 3
 PICKAXE_RETURN_RESERVE = 32
 MINING_PICKAXES = {f"minecraft:{tier}_pickaxe" for tier in ("stone", "copper", "iron", "diamond", "netherite")}
@@ -538,38 +536,19 @@ class TunnelMiner:
                     raise MineAbort(f"could not restore allowBreak after tunnel travel: {exc}") from exc
 
     def _record_passage(self, arrival, returning):
-        from .path_traffic import observe_walk
+        from .tunnel_barrier import fortify
+        from .tunnel_light import record_passage
 
-        observe_walk(self.client, arrival)
-        checks = self.stats.path_light_checks
-        if returning or sum(checks.values()) >= 8 or time.monotonic() >= self.deadline:
-            return
-        from .path_lighting import check_path_light
-
-        result = check_path_light(self.client, arrival)
-        if result:
-            checks[result] = checks.get(result, 0) + 1
-        if result == "placed":
-            self.stats.torches += 1
+        record_passage(self, arrival, returning)
+        if not returning and getattr(self, "_descending", False):
+            fortify(self, arrival["cell"])
 
     def _rejoin(self, off: Cell, cell: Cell, return_deadline: Optional[float]) -> None:
-        """Walk back onto the recorded corridor after a defence moved the bot.
+        from .tunnel_return import rejoin_after_defense
 
-        Live A1 2026-12-05..12: all 19 trips that ended "tunnel corridor
-        combat observation is incomplete or unsafe" had first chased or fled a
-        mob from a cave beside the saved descent, once 35 m off the route. The
-        retried hop then judged every snapshot from off the corridor and gave
-        up. Digging stays disabled, so this walk can only use open ground.
-        """
-        from .defence_walks import walk_resuming
-        from . import navigation
+        rejoin_after_defense(self, off, cell, return_deadline)
 
-        print(f"TUNNEL MINER: defence left the bot at {off}; rejoining the tunnel at {cell}")
-        walk_resuming(self.client, lambda t: navigation.goto(self.client, *cell, timeout=t, check_interval=0.5,
-                      tolerance=0.8), REJOIN_SECONDS, label="tunnel rejoin", hard_deadline=return_deadline)
-        if self.cell() != cell:
-            raise MineAbort("could not rejoin the tunnel after defence")
-
+    @tunnel_work.supervised
     def descend(self, spine: Sequence[Cell]) -> None:
         """Walk a recorded spine from the entrance to its end.
 
@@ -582,7 +561,14 @@ class TunnelMiner:
             if self.cell() != spine[0]:
                 raise MineAbort("not at the recorded tunnel entrance")
             try:
-                self._hop(spine[1:])
+                self.saved_route = tuple(map(tuple, spine))
+                self._route_steps = {(x, y+1, z) for x, y, z in self._protected_floor_cells}
+                self._route_steps.update(self.saved_route)
+                self._descending = True
+                try:
+                    self._hop(spine[1:])
+                finally:
+                    self._descending = False
             except RouteBroken as broken:
                 reached = tuple(spine[broken.index])
                 if broken.index < 1 or self.cell() != reached:

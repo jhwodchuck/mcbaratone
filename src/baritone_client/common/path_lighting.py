@@ -131,7 +131,7 @@ def _place(client, here, cell, reserve, *, measured=False):
     return "placed" if actual.get("id") == TORCH and (not measured or block_light(actual)) else "unverified"
 
 
-def check_path_light(client, live=None):
+def check_path_light(client, live=None, *, previous=None):
     """One bounded check between jobs or during a verified outbound tunnel stop."""
     traffic = getattr(client, "_path_traffic", None)
     if not isinstance(traffic, PathTraffic):
@@ -140,7 +140,7 @@ def check_path_light(client, live=None):
     if here is None or (live is not None and live.get("is_pathing") is not False):
         return
     now = time.time()
-    claim = traffic.claim(here, now, outbound=live is not None)
+    claim = traffic.claim(here, now, outbound=live is not None, previous=previous)
     if claim is None:
         return
     from ..automator.iron_stockpile import MIN_TORCHES

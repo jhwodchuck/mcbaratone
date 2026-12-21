@@ -124,7 +124,7 @@ class PathTraffic:
         if visits == self.threshold:
             observability.emit_event("path_light_due", position=cell, visits=visits)
 
-    def claim(self, here, now, *, outbound=False):
+    def claim(self, here, now, *, outbound=False, previous=None):
         """A verified outbound tunnel stop can light the first passage too."""
         with self.lock:
             if now < self.next_scan:
@@ -134,6 +134,8 @@ class PathTraffic:
             entrance = mine.get("entrance") if isinstance(mine, dict) else None
             entrance = tuple(entrance) if _valid_cell(entrance) else None
             for cell in self.near:
+                if previous is not None and cell != previous:
+                    continue
                 visits, due = self.cells[cell]
                 if ((outbound or cell == entrance or visits >= self.threshold) and due <= now
                         and abs(cell[0] - here[0]) + abs(cell[2] - here[2]) == 1

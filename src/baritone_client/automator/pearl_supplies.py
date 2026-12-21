@@ -5,10 +5,11 @@ from math import dist, floor
 import sqlite3
 
 from ..common import inventory, pearl_recovery, pearl_shelter
+from ..common.container_reads import observe_access
 from ..common.container_transfer import withdraw_bounded_items
 from ..common.food_supply import _base_anchor
 from ..common.food_workstation import _fresh_safe_position
-from ..common.path_lighting import INTERRUPTS
+from ..common.path_lighting import INTERRUPTS, _read
 from ..common.storage_access import unavailable
 from ..common.storage_organizer import _fleet_managed
 from ..observability import emit_diagnostic
@@ -84,30 +85,50 @@ def top_up(client, state):
             return  # the hunt re-verifies the roof in person before provoking anything
         counts = inventory.get_inventory(client)
         before = _total(counts)
+        if before >= BUILD:
+            state.custom_data.pop("pearl_build_shortage", None)
         if before >= TARGET:
             return
         visits = 0
+        blocked = set()
         for pos, item in _sources(state, anchor, here, counts):
             needed = TARGET - _total(counts)
             if needed <= 0 or visits >= 2:
                 break
+            if pos in blocked:
+                continue
             held = counts.get(item, 0)
-            if held == 0 and inventory.free_inventory_slots(client) <= 1:
+            free = inventory.free_inventory_slots(client)
+            if held == 0 and free <= 1:
                 continue  # leave room for a pearl
             here = _fresh_safe_position(client, require_grounded=True)
             if not _at_home(here, anchor) or not pearl_shelter._safe(client, tuple(map(floor, here))):
                 return
             visits += 1
-            moved = withdraw_bounded_items(client, pos, [item], target_total=held + needed,
-                                            open_attempts=1, allow_recovery_access=False)
+            prior = counts
+            with observe_access() as access:
+                moved = withdraw_bounded_items(client, pos, [item], target_total=held + needed,
+                                                open_attempts=1, allow_recovery_access=False)
             counts = inventory.get_inventory(client)
             after = counts.get(item, 0)
-            if getattr(client, "_storage_survival_abort", False):
+            if (getattr(client, "_storage_survival_abort", False)
+                    or getattr(client, "_last_navigation_survival_abort", False)):
                 from ..common.tasks import SurvivalRecoveryRequired
                 raise SurvivalRecoveryRequired("pearl shelter restock interrupted by danger")
-            if after - held != moved or moved < 0:
+            # Only an approach refusal proves no click occurred. Never retry
+            # a transfer whose receipt or menu state is uncertain.
+            if (moved == -1 and access == [(pos, "approach_refused")] and prior == counts
+                    and inventory.free_inventory_slots(client) == free):
+                menu = _read(client, "get_screen")
+                if type(menu.get("sync_id")) is int and menu["sync_id"] == 0 and menu.get("cursor_empty") is True:
+                    blocked.add(pos)
+                    emit_diagnostic("pearl_resupply", reason="approach_refused", chest=pos, item=item)
+                    continue
+            if type(moved) is not int or after - held != moved or moved < 0:
                 emit_diagnostic("pearl_resupply", reason="unverified", item=item, before=held, after=after)
                 return
+            if _total(counts) >= BUILD:
+                state.custom_data.pop("pearl_build_shortage", None)
         emit_diagnostic("pearl_resupply", reason="ready" if _total(counts) >= BUILD else "short",
                         before=before, after=_total(counts), target=TARGET, visits=visits)
     except INTERRUPTS:

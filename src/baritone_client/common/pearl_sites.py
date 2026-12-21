@@ -68,7 +68,7 @@ def _flats(client, center, dim):
     requested = FLOORS[dim] + OBSTRUCTIONS + (TREES if dim == OVERWORLD else ())
     scan = _read(client, "find_blocks", blocks=list(requested), radius=RADIUS, center=origin, limit=LIMIT)
     if scan.get("center") != origin or scan.get("dimension") != dim or scan.get("complete") is not True:
-        return [], set()
+        return [], set(), set()
     found = scan["found"]
     if not isinstance(found, list) or len(found) >= LIMIT:
         raise ValueError("invalid surface scan")
@@ -123,23 +123,31 @@ def _flats(client, center, dim):
                                     for dx, dz in BEARINGS):
             continue
         options.append(((x, y + 1, z), cost))
-    return options, {cell for cell, block in obstacles.items() if block in TREES}
+    return options, {cell for cell, block in obstacles.items() if block in TREES}, set(cells)
 
 
-def _screening(feet, trees, centers):
-    """Prefer open views through the sides of the shelter. This never verifies visibility."""
+def _screening(feet, screens, surface, centers):
+    """Rank sightlines, never infer air or mob visibility from a filtered scan."""
     x, y, z = feet
-    score = 0
+    score = lanes = 0
     for dx, dz in BEARINGS:
-        if any((x + dx * step, h, z + dz * step) in trees
-               for step in range(3, 10) for h in (y + 1, y + 2)):
+        if any((x + dx * step, h, z + dz * step) in screens
+               for step in range(3, 13) for h in (y + 1, y + 2)):
             score += 2
-        elif not any(abs(x + dx * 9 - cx) <= RADIUS and abs(z + dz * 9 - cz) <= RADIUS
+        elif not any(abs(x + dx * 12 - cx) <= RADIUS and abs(z + dz * 12 - cz) <= RADIUS
                      and abs(x - cx) <= RADIUS and abs(z - cz) <= RADIUS
                      and cy - RADIUS <= y + 1 <= y + 2 <= cy + RADIUS for cx, cy, cz in centers):
             # The edge of the survey is unknown, not a clear line of sight.
             score += 1
-    return score
+        elif all((x + dx * step - dz * side, y - 1, z + dz * step + dx * side) in surface
+                 for step in range(3, 10) for side in (-1, 0, 1)):
+            # Reward broad level approaches with observed ground. A bare
+            # ledge or treetop can have an unobstructed view over a drop.
+            lanes += 1
+    canopy = any((x + i, y + h, z + j) in screens for i, j in PAD for h in range(3, 8))
+    inspected = any(abs(x - cx) <= RADIUS - 3 and abs(z - cz) <= RADIUS - 3
+                    and cy - RADIUS <= y + 3 <= y + 7 <= cy + RADIUS for cx, cy, cz in centers)
+    return score, canopy, not inspected, -lanes
 
 
 def _rotated_roof(client, visited):
@@ -241,15 +249,16 @@ def sites(client, anchor, visited, *, target=None, warped=False, state=None):
         else:
             cursor = 0
         options = {}
-        trees, surveyed = set(), []
+        trees, surface, surveyed = set(), set(), []
         roof = None if nether else _rotated_roof(client, visited)
         for center in centers[:MAX_SCANS]:
             try:
-                flats, canopy = _flats(client, center, dim)
+                flats, canopy, floor_cells = _flats(client, center, dim)
             except ValueError:
                 # _read rejects incomplete snapshots, including unloaded edge chunks.
                 continue
             trees.update(canopy)
+            surface.update(floor_cells)
             if flats or canopy:
                 surveyed.append(center)
             for feet, cost in flats:
@@ -274,12 +283,15 @@ def sites(client, anchor, visited, *, target=None, warped=False, state=None):
                         cost or 0, distance, _distance(feet, center))
                 if feet not in options or rank < options[feet]:
                     options[feet] = rank
-        if trees:
+        if not nether:
             # Merge overlapping surveys before scoring, so an edge view cannot
-            # hide trees that were visible from a neighbouring scan.
+            # hide trees or raised terrain visible from a neighbouring scan.
+            screens = trees | surface
             for feet, rank in options.items():
                 if not rank[0]:
-                    options[feet] = (*rank[:2], _screening(feet, trees, surveyed), *rank[2:])
+                    steep = abs(feet[1] - anchor[1]) > 4
+                    view = _screening(feet, screens, surface, surveyed)
+                    options[feet] = (*rank[:2], steep, view, *rank[2:])
         probes = 0
         for feet in _spread(options):
             if probes >= MAX_PROBES or len(selected) >= MAX_SITES:

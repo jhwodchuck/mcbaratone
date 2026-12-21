@@ -5,7 +5,7 @@ Combat utilities - Mob engagement, retreat logic, and healing.
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
-from . import combat_telemetry, pen_guard, pearl_watch_guard
+from . import combat_telemetry, pen_guard, pearl_watch_guard, tunnel_guard
 from .food_recovery import (
     bounded_exploration_origin,
     collect_edible_drop,
@@ -1483,6 +1483,7 @@ def defend_or_flee(
     from .ranged_defense import shoot_instead_of_evading
     decision = hold_alerts(client, decision, state, assessments)
     decision = pearl_watch_guard.hold_watch(client, decision, snapshot, assessments)
+    decision = tunnel_guard.hold_corridor(client, decision, snapshot, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
         decision = check_villager_descent(client, decision, snapshot, assessments)
@@ -1520,11 +1521,10 @@ def defend_or_flee(
         if escaped:
             runtime.hold_recovery(8.0)
             return True
+        tunnel_guard.shield_if_cornered(client, primary, assessments)
         from .cornered_defense import fight_if_no_escape
         if fight_if_no_escape(
-            client,
-            primary,
-            runtime,
+            client, primary, runtime,
             equip_weapon=equip_best_weapon, fight=_fight_defensive_target,
         ):
             return True
@@ -1578,10 +1578,10 @@ def defend_or_flee(
         latest = _get_combat_snapshot(client)
         if latest is not None:
             updated = exclude_authorized_threats(
-                client,
-                assess_threats(latest["entities"], latest["player"]),
+                client, assess_threats(latest["entities"], latest["player"]),
             )
-            if pearl_watch_guard.incidental(client, latest, updated, target=primary.entity):
+            if (pearl_watch_guard.incidental(client, latest, updated, target=primary.entity)
+                    or tunnel_guard.incidental(client, latest, updated, primary.entity)):
                 return False
             if updated:
                 escape_target = updated[0].entity

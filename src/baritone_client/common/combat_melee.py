@@ -417,11 +417,11 @@ def execute_safe_combat(
         if target_health is not None and float(target_health) <= 0:
             return finish("verified_health_zero", True)
         distance = target.get("distance", 999)
+        # Tunnel bow shots already went through the bounded EVADE policy.
+        if api.tunnel_guard.active(client) and not 0 <= distance < 4.5:
+            return finish("tunnel_pursuit_refused")
         if distance >= 7.0 and _is_ranged_target(target, state):
-            from .combat_ranged import (
-                fire_best_ranged_attack,
-                ranged_attack_in_flight,
-            )
+            from .combat_ranged import fire_best_ranged_attack, ranged_attack_in_flight
 
             if ranged_attack_in_flight(client) or fire_best_ranged_attack(
                 client, target

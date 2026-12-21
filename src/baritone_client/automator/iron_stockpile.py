@@ -743,7 +743,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         gold_trip=gold_trip, extra_ores=extras, prefer_stone=urgent,
     )
     miner.reserve_escape_pick = True
-    miner.protect_floors(spine)
+    miner.protect_floors(skipped + spine)
     trip.stats = miner.stats
     raw_start = count_item(client, RAW_IRON)
     target_item = RAW_GOLD if gold_trip else RAW_IRON

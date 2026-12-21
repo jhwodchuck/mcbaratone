@@ -111,9 +111,17 @@ def test_skipping_a_broken_first_step_still_saves_the_route_from_the_entrance(bo
         floors[(16 + lost, 69, 0)] = "minecraft:air"
     st = state({iron_stockpile.KEY: {"entrance": spine[0], "spine": spine, "torch_retry": 9000}})
     arrivals, walked = _stub_trip(bot, monkeypatch, floors=floors)
+    protected = []
+    original = tm.TunnelMiner.protect_floors
 
+    def protect(miner, route):
+        protected.extend(map(list, route))
+        original(miner, route)
+
+    monkeypatch.setattr(tm.TunnelMiner, "protect_floors", protect)
     iron_stockpile.run_supply_trip(bot, st, now=1000)
 
+    assert protected == spine
     assert arrivals[0] == (21, 70, 0) and walked[0][0] == (21, 70, 0)
     assert st.custom_data[iron_stockpile.KEY]["spine"] == spine, "the skipped steps stay in the saved route"
 
