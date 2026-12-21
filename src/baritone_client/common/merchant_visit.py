@@ -91,7 +91,7 @@ def _close(client, sync):
     utility_villagers._close_merchant(client)
 
 
-def _select(client, order, sync, hotbar):
+def _select(client, order, sync, hotbar, xp_before):
     """Autofill only. A quick move from the result can spend the entire payment stack."""
     import struct
 
@@ -111,7 +111,8 @@ def _select(client, order, sync, hotbar):
         if attempt:
             time.sleep(.1)
         menu = _read(client, "get_screen")
-        if market.offers(menu)[offer["index"]] != offer or menu["sync_id"] != sync:
+        if (market.offers(menu)[offer["index"]] != offer or menu["sync_id"] != sync
+                or menu["merchant"]["trader_xp"] != xp_before):
             raise ValueError("offer_changed")
         slots = _slots(menu)
         if (slots[0]["id"] == order.payment and slots[0]["count"] >= order.price
@@ -137,7 +138,86 @@ def _matches(row, order):
             and row.get("plain_for_feed") is True)
 
 
-def _take(client, order, sync, hotbar):
+def _restocked(before, after):
+    # Vanilla updates demand from uses before resetting all counters. The sale
+    # can fall on either side of that reset. Unchanged demand proves nothing.
+    remaining = after["uses"]
+    if (remaining not in (0, 1) or before["xp"] <= 0
+            or type(before.get("demand")) is not int or type(after.get("demand")) is not int
+            or before["demand"] == after["demand"]):
+        return False
+    consumed = before["uses"] + 1 - remaining
+    return after["demand"] == before["demand"] + 2 * consumed - before["max_uses"]
+
+
+def _same_terms(offer, row):
+    return all(row.get(key) == offer.get(key)
+               for key in ("cost_a", "cost_b", "base_cost_a", "result", "max_uses", "xp", "price_multiplier"))
+
+
+def _receipt_xp(client, offer, sync, xp_before):
+    """Poll observations only. A stale counter must never trigger another swap."""
+    expected = xp_before + offer["xp"]
+    for attempt in range(6):
+        if attempt:
+            time.sleep(.1)
+        screen = _read(client, "get_screen")
+        rows = market.offers(screen)
+        row = rows[offer["index"]]
+        xp = screen["merchant"]["trader_xp"]
+        if screen["sync_id"] != sync or not _same_terms(offer, row):
+            status = "offer_changed"
+            break
+        if xp == expected:
+            if row["uses"] == offer["uses"] + 1:
+                return xp
+            if _restocked(offer, row):
+                status = "restocked"
+                break
+        # A server restock can replace the client's offers without changing
+        # the output slot's active offer. The swap then increments the old
+        # object. Require a fresh server menu before crediting this sale.
+        if (row["uses"] == 0 and xp in (xp_before, expected)
+                and _restocked(offer, dict(row, uses=1))):
+            status = "refresh_required"
+            break
+        status = "counter_mismatch"
+        if xp not in (xp_before, expected) or row["uses"] not in (offer["uses"], offer["uses"] + 1):
+            break
+    emit_diagnostic("villager_receipt", status=status, uses_before=offer["uses"], uses_after=row["uses"],
+                    xp_before=xp_before, xp_after=xp, demand_before=offer.get("demand"),
+                    demand_after=row.get("demand"))
+    if status == "refresh_required":
+        return None
+    if status != "restocked":
+        raise ValueError("trade_receipt_unknown")
+    return xp
+
+
+def _refresh_receipt(client, entity, guard, offer, previous_sync, xp_before):
+    guard()
+    screen = _read(client, "get_screen")
+    if screen.get("sync_id") != 0 or screen.get("cursor_empty") is not True:
+        raise ValueError("busy_screen")
+    _check(client, entity)
+    _hand(client)
+    current = _check(client, entity)
+    sync = None
+    try:
+        menu = utility_villagers._open_merchant(client, current)
+        sync = menu["sync_id"]
+        row = market.offers(menu)[offer["index"]]
+        xp = menu["merchant"]["trader_xp"]
+        _check(client, entity)
+        if (sync == previous_sync or not _same_terms(offer, row) or xp != xp_before + offer["xp"]
+                or row["uses"] != 1 or not _restocked(offer, row)):
+            raise ValueError("trade_receipt_unknown")
+        return xp
+    finally:
+        _close(client, sync)
+
+
+def _take(client, order, sync, hotbar, xp_before):
     # SWAP into the verified empty selected hotbar slot takes exactly one result.
     receipt = _read(client, "inventory_click", slot=2, type="SWAP", button=hotbar, sync_id=sync)
     before, after = receipt["before"], receipt["after"]
@@ -151,12 +231,7 @@ def _take(client, order, sync, hotbar):
             or not _matches(old[2], order) or old[0]["id"] != order.payment
             or old[0]["count"] - new[0]["count"] != order.price or not _empty(old[1])):
         raise ValueError("trade_delta_unknown")
-    screen = _read(client, "get_screen")
-    row = market.offers(screen)[order.offer["index"]]
-    if (screen["sync_id"] != sync or row["uses"] != order.offer["uses"] + 1
-            or row["result"] != order.offer["result"]):
-        raise ValueError("trade_receipt_unknown")
-    return screen["merchant"]["trader_xp"]
+    return _receipt_xp(client, order.offer, sync, xp_before)
 
 
 def _stack_output(client, order, hotbar, after):
@@ -225,6 +300,10 @@ def transact(client, villager, book, target, guard, checkpoint):
             book["pending"] = dict(villager=uid, payment=order.payment, price=order.price,
                                    result=order.result, quantity=order.quantity, before=before[order.result],
                                    paid_before=before[order.payment], at=time.time())
+            if order.purpose == "earn":
+                book["pending"]["earn_evidence"] = {
+                    key: order.offer[key] for key in ("xp", "index", "uses")
+                }
             try:
                 checkpoint()
                 guard()
@@ -242,17 +321,20 @@ def transact(client, villager, book, target, guard, checkpoint):
                 book.pop("pending")
                 raise
             try:
-                _select(client, order, sync, hotbar)
+                _select(client, order, sync, hotbar, observed["xp"])
                 guard()
                 _check(client, entity)
             except Exception:
                 # Selection only fills input slots. No purchase has been sent.
                 book.pop("pending")
                 raise
-            xp = _take(client, order, sync, hotbar)
+            xp = _take(client, order, sync, hotbar, observed["xp"])
         finally:
             _close(client, sync)
         after = _confirmed_pack(client, before, order)
+        if xp is None:
+            xp = _refresh_receipt(client, entity, guard, order.offer, sync, observed["xp"])
+            after = _confirmed_pack(client, before, order)
         if order.purpose == "level":
             book["trip"]["spent"] += order.price
         book["trip"]["trades"] += 1
