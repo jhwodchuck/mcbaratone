@@ -99,9 +99,13 @@ def test_real_stands_build_one_lit_bay_and_preserve_station_and_reserve(world):
 def test_each_face_visible_and_supported_from_stand(front):
     bay = Bay((1, 5, 2), front)
     blocks = {bay.at(x, z, -1) for x in range(3) for z in range(-1, 4)}
+    check_rays(bay, blocks, bay.at(2, 1))
+
+
+def check_rays(bay, blocks, keep_free):
     for target, support, face, stand, item in bay.plan():
         assert support in blocks and target not in blocks
-        assert stand != bay.at(2, 1)
+        assert stand != keep_free
         assert stand not in blocks and (stand[0], stand[1]-1, stand[2]) in blocks
         dx, dy, dz = delta = tuple(t-s for t, s in zip(target, support))
         assert face == ("up" if dy else FACES[dx, dz])

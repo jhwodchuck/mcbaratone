@@ -9,7 +9,7 @@ from ..common.combat_action import exclusive_combat_action
 from ..common.path_lighting import INTERRUPTS, _read, block_light
 from ..common.tunnel_travel_defense import _finite_vector
 from ..observability import emit_diagnostic
-from .trading_hall_geometry import Bay, COBBLE, FACES, STATIONS, TORCH, choose, covered_access, nearby
+from .trading_hall_geometry import COBBLE, FACES, RIM, STATIONS, TORCH, choose, covered_access, nearby, resume_bay
 
 COBBLE_KEEP, TORCH_KEEP = 8, 4
 COBBLE_NEEDED, TORCH_NEEDED = 16, 1
@@ -25,7 +25,7 @@ def _verified(client, cell, blocks):
     x, y, z = cell
     return (covered_access(blocks, cell) and _light(client, cell)
             and shelter._block(client, (x, y + 1, z)) in shelter.AIR
-            and shelter._block(client, (x, y - 1, z)) in shelter.SOLID)
+            and shelter._block(client, (x, y - 1, z)) in shelter.SOLID | RIM)
 
 
 def aisle(client, book, villager):
@@ -166,8 +166,7 @@ def tend(client, state, book, villager, guard, save):
         bay = choose(blocks, station, visitor)
     else:
         old["complete"] = False
-        cell, front = shelter._point(old["aisle"]), tuple(old["front"])
-        bay = Bay(cell, front) if cell and front in FACES and Bay(cell, front).at(3, 1) == station else None
+        bay = resume_bay(old, station, role)
     if not bay or not nearby(bay.aisle, visitor) or not bay.suitable(blocks, resume=bool(old)):
         report("skip", "no_clear_site")
         return False
@@ -191,7 +190,7 @@ def tend(client, state, book, villager, guard, save):
     row["complete"] = (fresh.get(station) == workstation and bay.suitable(fresh, resume=True)
                        and all(fresh.get(p) == item for p, _, _, _, item in bay.plan())
                        and _verified(client, bay.aisle, fresh)
-                       and all(_light(client, bay.at(x, z, 3)) for x in range(3) for z in range(3)))
+                       and all(_light(client, cell) for cell in bay.roof()))
     save()
     report("complete" if row["complete"] else "partial", "survey")
     return bool(needs)
