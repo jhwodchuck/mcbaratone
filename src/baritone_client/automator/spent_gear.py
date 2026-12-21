@@ -196,6 +196,32 @@ def _spare_shields(entries, worn=()):
             and _uses(e) is not None and _uses(e) < ENOUGH}
 
 
+_COPPER_SLOTS = {f"minecraft:copper_{piece}": slot for slot, piece in
+                 enumerate(("boots", "leggings", "chestplate", "helmet"), 36)}
+
+
+def _replaced_copper(entries, worn):
+    """Store plain interim gear only under pressure and with durable protection on."""
+    from ..common.inventory import MIN_COMBAT_ARMOR_DURABILITY
+
+    if not _pressed(entries):
+        return set()
+    result = set()
+    for stack in entries:
+        item = stack.get("id")
+        if (item not in _COPPER_SLOTS or stack.get("plain_for_repair") is not True
+                or (_uses(stack) or 0) <= MIN_COMBAT_ARMOR_DURABILITY):
+            continue
+        matching = [e for e in worn if isinstance(e, dict) and e.get("slot") == _COPPER_SLOTS[item]]
+        if len(matching) != 1:
+            continue
+        equipped = matching[0]
+        if (equipped.get("id") in {item.replace("copper_", tier + "_") for tier in ("iron", "diamond", "netherite")}
+                and (_uses(equipped) or 0) > MIN_COMBAT_ARMOR_DURABILITY):
+            result.add(stack["slot"])
+    return result
+
+
 def _spare_gear(entries, worn=()):
     """Reassess plain backup bows on each click, keeping the healthiest bow."""
     from .weapon_upkeep import WORN_OUT_USES
@@ -206,7 +232,8 @@ def _spare_gear(entries, worn=()):
                             if e.get("id") == "minecraft:bow" and e.get("plain_for_repair") is True
                             and e.get("max_damage") == 384 and (_uses(e) or 0) > WORN_OUT_USES)
         bows.update(slot for _, slot in candidates[1:])
-    return bows | _spare_picks(entries) | _spare_swords(entries) | _spare_shields(entries, worn)
+    return (bows | _spare_picks(entries) | _spare_swords(entries) | _spare_shields(entries, worn)
+            | _replaced_copper(entries, worn))
 
 
 def _retired_pick(source, player, worn=()):
@@ -229,6 +256,8 @@ def _still_retired(source, player, worn=()):
 
 
 def _still_surplus(source, player, worn=()):
+    if source["id"] in _COPPER_SLOTS:
+        return source["slot"] in _replaced_copper(player, worn)
     if source["id"] in (_STONE_PICK, _STONE_SWORD, _SHIELD, "minecraft:bow"):
         return source["slot"] in _spare_gear(player, worn)
     return (source["id"], source["damage"]) in _surplus_armor(player)
@@ -480,6 +509,13 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
                     guard = None
 
             def still_bankable(source, current):
+                if source["id"] in _COPPER_SLOTS and guard is _still_surplus:
+                    # The chest screen omits armor. Confirm the upgrade is
+                    # still equipped before releasing its working substitute.
+                    fresh, eligible = _carried_spent(client, state)
+                    if ((source["id"], source["damage"]) not in eligible
+                            or not _still_surplus(source, current, fresh)):
+                        return False
                 return (source["slot"] not in _bank_protection(state, current, worn)
                         and (guard is None or guard(source, current, worn)))
 
