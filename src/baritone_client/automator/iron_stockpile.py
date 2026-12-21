@@ -610,7 +610,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     from .armor_recovery import _home, _smelt_raw_iron
     from .gold_branch import GOLD_MIN_Y, MiningRoute
     from .mining_checkpoint import checkpoint_progress
-    from .mining_gates import refill_target
+    from .mining_gates import refill_target, repair_quota
 
     current = time.time() if now is None else float(now)
     rec = _record(state)
@@ -751,7 +751,6 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         rec["gold_retry"] = current + GOLD_RETRY  # Pace interrupted descents too.
         goal = max(0, WARD_STOCK * WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
     else:
-        from .mining_gates import repair_quota
         goal = raw_start + repair_quota(client, state, raw_start, max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before)))
     reason = ""
     try:
