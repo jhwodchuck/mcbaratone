@@ -185,12 +185,25 @@ The [home machine guide](docs/home-machines.md) covers the opt-in cane
 harvester, hopper-fed crafter, charcoal XP kiln and iron farm collection.
 It includes site requirements and the evidence used to verify output.
 
+## Yard and animal pen safety
+
+Daylight maintenance samples actual block light at the surface, around
+the pen and under raised paving. The bot can replace a torch from a
+verified stand. Check `yard_light` for dark or unobserved spots and
+`yard_breach` for the position and depth of a suspected opening. Each
+pass samples part of the yard. An empty sample cannot certify the base.
+
+Before descending to a completed pen the bot checks the floor, elevated
+railings and return steps. It can restore a supported gate or a small
+reachable floor gap. A deep crater or missing approach needs structural
+repair before the herd can be tended safely.
+
 ## Villager trading for Ender pearls
 
 After an empty hunting watch, the End preparation phase can visit known
 villages in daylight, sell surplus goods, level a cleric and buy missing
 pearls. The [trading guide](docs/villager-trading.md) explains the price
-limits, travel checks, trade receipts and recovery after an interruption.
+limits, lit workstation bays, travel checks, receipts and recovery.
 
 ## License and trademarks
 

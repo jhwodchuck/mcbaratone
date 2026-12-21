@@ -2,8 +2,29 @@
 
 The End preparation phase can earn emeralds from surplus goods and buy
 pearls from existing adult clerics. It uses the guarded trade route in
-the Fabric bridge. It does not move or breed villagers, change professions,
-break workstations or construct a trading hall.
+the Fabric bridge. The trading hall grows one workstation at a time in the
+existing village. Villagers remain free to move. The controller does not
+move or breed them, change professions or break workstations.
+
+## Trading hall
+
+After closing a verified merchant menu, the controller can record a lit,
+covered aisle beside a brewing stand or composter. A later visit rechecks
+the workstation, the aisle and the merchant's position. A roaming merchant
+can still be approached outside the hall.
+
+If the site needs cover, the controller looks for bare ground near the
+workstation. One open bay takes 16 cobblestone and a torch. The controller
+keeps eight blocks and four torches for travel, loads trade goods first,
+and can craft one batch of torches at home. Construction uses a separate
+daylight allowance and a saved plan so a partial bay can resume. It never
+starts a separate building expedition. An outstanding payment blocks work.
+A crowded or uneven site can remain unbuilt.
+
+The compact journal records `trading_hall` events with the merchant,
+workstation, aisle, placements and outcome. Reusing existing cover and
+finishing a new bay have distinct outcomes. A completed bay alone proves
+neither a trade nor a villager promotion.
 
 ## When a trip starts
 
@@ -22,7 +43,9 @@ A departure needs all of the following.
   Only rotten flesh may also come from a mining overflow chest. The
   chest must be a single, unreserved home chest before and after opening.
   Machine inventories, player chests and possible joined halves are excluded.
-  An inventory recount must match each withdrawal.
+  An inventory recount must match each withdrawal. If the approach failed
+  before a chest interaction, an unchanged pack, empty cursor and safe home
+  stop allow another source. An uncertain interaction ends loading.
 - At least 18 health, 18 hunger, 32 bread-equivalent meals, a verified
   combat kit and six free pack slots after loading trade goods.
 - Time for the outward and return walks before dusk. The initial village
