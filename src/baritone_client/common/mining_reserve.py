@@ -27,7 +27,7 @@ def check_after_use(raw, selected):
         raise MineAbort("escape pickaxe reserve")
 
 
-def _select_working(client, pickaxes, gold):
+def _select_working(client, pickaxes, gold, prefer_stone=False):
     """Prefer the most durable pick that can safely spend another use."""
     from .escape_kit import SPARE_USES
     from .inventory import select_item
@@ -40,6 +40,9 @@ def _select_working(client, pickaxes, gold):
                     and any(s != slot and n >= SPARE_USES for n, _, s in picks)):
                 return select_item(client, item, slot=slot, allow_swap=True)
         raise MineAbort("gold working pickaxe reserve")
+    if prefer_stone:
+        # Keep the stronger pick for harder blocks. Both floors still apply.
+        picks.sort(key=lambda pick: pick[1] != "minecraft:stone_pickaxe")
     for uses, item, slot in picks:
         if item not in pickaxes or uses <= PICKAXE_RETURN_RESERVE:
             continue
@@ -48,11 +51,11 @@ def _select_working(client, pickaxes, gold):
     raise MineAbort("escape pickaxe reserve")
 
 
-def equip_work_pick(client, pickaxes, reserve, gold):
+def equip_work_pick(client, pickaxes, reserve, gold, prefer_stone=False):
     from .resources import equip_best_pickaxe
     from ..inventory_evidence import unwrap_inventory, valid_inventory
 
-    equipped = (_select_working(client, pickaxes, gold) if reserve
+    equipped = (_select_working(client, pickaxes, gold, prefer_stone) if reserve
                 else equip_best_pickaxe(client, pickaxe_ids=sorted(pickaxes)))
     if not equipped:
         raise MineAbort("no pickaxe")
