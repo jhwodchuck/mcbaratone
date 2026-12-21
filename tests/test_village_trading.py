@@ -211,7 +211,7 @@ def run(monkeypatch):
     state = SimpleNamespace(custom_data=data, save_checkpoint=checkpoint,
                             get_locations=lambda k: {k: [location(DEST)]})
     monkeypatch.setattr(trading, "_world", lambda *_: "world")
-    monkeypatch.setattr(trading.pearl_shelter, "_safe", lambda *_: True)
+    monkeypatch.setattr(trading.pearl_shelter, "_safety_failure", lambda *a, **kw: None)
     monkeypatch.setattr(trading.pearl_shelter, "movement_guard", lambda _: nullcontext())
     monkeypatch.setattr(trading.inventory, "equip_best_weapon", lambda _: True)
     monkeypatch.setattr(trading.pearl_armor_kit, "gaps", lambda _: {})
@@ -635,3 +635,53 @@ def test_long_scout_takes_carrots_even_with_flesh(run, monkeypatch):
 
     monkeypatch.setattr(trading, "withdraw_bounded_items", take)
     assert trading._load(client, state, book)[CARROT] == 64
+
+
+@pytest.mark.parametrize("returning", [True, False])
+@pytest.mark.parametrize("height", [0, .5, .875, .9375])
+def test_grounded_village_path_edge_is_a_valid_stop(monkeypatch, returning, height):
+    client, book, player, frame = _edge_frame(monkeypatch, height)
+    if height == .9375:
+        assert trading.pearl_shelter._safety_failure(client, HOME) == "off route"
+    assert trading._stop(client, None, book, returning) == HOME
+
+
+def _edge_frame(monkeypatch, height=.9375):
+    bridge = Bridge()
+    player = dict(bridge.dispatch("get_state", {}), position=pos((.59, HOME[1] + height, .94)),
+                  fall_distance=0, screen="none", velocity=pos((0, -.0784, 0)))
+    frame = dict(radius=12, player=player, entities=[], count=0, snapshot_version=1, tick=2, skipped_count=0)
+
+    def dispatch(route, params):
+        return {"get_state": bridge.dispatch("get_state", {}), "get_combat_snapshot": frame}[route]
+
+    monkeypatch.setattr(trading, "_world", lambda *_: "world")
+    monkeypatch.setattr(trading.time, "sleep", lambda _: None)
+    book = dict(world="world", trip=dict(home=HOME, destination=DEST))
+    return SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch)), book, player, frame
+
+
+@pytest.mark.parametrize("fault", ["neighbor", "drift", "threat", "incomplete", "water", "fall", "airborne"])
+def test_path_edge_still_rejects_unsafe_frames(monkeypatch, fault):
+    client, book, player, frame = _edge_frame(monkeypatch)
+    if fault == "neighbor":
+        player.update(position=pos((.5, HOME[1] + 1, .5)), block_position=pos((0, HOME[1]+1, 0)))
+    elif fault == "drift":
+        player["position"]["x"] = 1.01
+    elif fault == "threat":
+        frame.update(count=1, entities=[dict(villager(), type="minecraft:player")])
+    elif fault == "incomplete":
+        frame.update(skipped_count=1)
+    elif fault == "water":
+        player["eyes_in_water"] = True
+    elif fault == "fall":
+        player["fall_distance"] = 2
+    else:
+        player["is_on_ground"] = False
+    events = []
+    monkeypatch.setattr(trading, "emit_diagnostic", lambda event, **fields: events.append(fields))
+    with pytest.raises(ValueError, match="unsafe_stop"):
+        trading._stop(client, None, book, returning=True)
+    assert len(events) == 1
+    assert events[0]["stage"] == "stop_check" and events[0]["position"] == HOME
+    assert events[0]["returning"] and events[0]["reason"] != "off route"

@@ -4,7 +4,7 @@ HISTORY_FIELDS = {
     "villager_trade": "villager profession level purpose payment price result quantity emeralds pearls xp",
     "villager_level": "villager profession previous level xp",
     "villager_offer": "villager profession level xp buys sells_pearls",
-    "village_trip": "stage reason destination trades pearls emeralds returned pending chest item quantity",
+    "village_trip": "stage reason destination trades pearls emeralds returned pending chest item quantity position returning",
     "session_start": "source_revision",
     "scheduler_decision": "selected decision goal goal_step seconds_since_progress hold_reason ward_hold_age_s held_phase reserve_before reserve_target gates blaze_rods",
     "nether_attempt": "blaze_rods goal",
