@@ -63,7 +63,7 @@ def add_offers(offers, client, state, signals, now, ready, trace, *, plan=None, 
 
 def production_due(state, signals, now, ready, trace):
     """Maintain existing producers near home. Never start an unrelated build here."""
-    from . import furnace_bank
+    from . import furnace_bank, yard_light
 
     anchor = _base_anchor(state)
     if (not anchor or not getattr(signals, "inventory_observed", False)
@@ -72,6 +72,11 @@ def production_due(state, signals, now, ready, trace):
         return None
     custom = state.custom_data
     offers = []
+    # Progression can bypass normal house and wall work for many nights.
+    # Share the existing maintenance turn and cooldown, without opening a build.
+    if yard_light.due(state, signals) and ready(Kind.HOUSE_UPKEEP, now):
+        offers.append(LocalOpportunity(Kind.HOUSE_UPKEEP, 150, "check yard and pen lighting",
+                                       location=anchor, target_item="yard_light"))
     if furnace_bank.built(state):
         bank = furnace_bank.select_furnace_bank(state, signals, ready(Kind.FURNACE_BANK, now), now=now)
         if bank:

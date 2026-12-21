@@ -184,7 +184,9 @@ def select_house_upkeep_opportunity(
     )
 
 
-def run_house_upkeep(client: Any, state: Any, *, lighting: bool = False) -> Tuple[bool, str, int, int]:
+def run_house_upkeep(
+    client: Any, state: Any, *, lighting: bool = False, yard_light: bool = False
+) -> Tuple[bool, str, int, int]:
     """Survey the starter house, repair what's missing, and record success.
 
     Returns the scheduler's (success, detail, before, after) contract, where
@@ -196,6 +198,10 @@ def run_house_upkeep(client: Any, state: Any, *, lighting: bool = False) -> Tupl
     from ..common.house_clearing import clear_house_interior
     from ..common.navigation import goto
 
+    if yard_light:
+        from .yard_light import maintain
+
+        return maintain(client, state)
     origin = _house_origin(state)
     if lighting or origin is None or _house_repaired(state):
         from .base_lighting import LIGHTING_KEY, light_base, lighting_due, lighting_zone
