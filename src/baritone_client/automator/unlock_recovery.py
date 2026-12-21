@@ -117,9 +117,12 @@ def choose(client, state, signals, now, ready, trace, plan):
         candidates.append(furnace_bank.select_furnace_bank(state, signals, ready(Kind.FURNACE_BANK, now), now=now))
     if Kind.IRON_REFILL in plan.allowed:
         free = signals.free_pack_slots
-        if type(free) is int and iron_stockpile.ROOM_WANTED <= free <= 36:
+        # A local repair needs working space for the ingredients and result.
+        # Keep the larger mining reserve independent of that requirement.
+        if type(free) is int and 3 <= free <= 36:
             candidates.append(armor_upkeep.select_armor_opportunity(
                 client, signals, ready(Kind.ARMOR_UPKEEP, now), state))
+        if type(free) is int and iron_stockpile.ROOM_WANTED <= free <= 36:
             candidates.append(iron_stockpile.select_mining_job(client, state, signals, now, ready, trace))
         elif trace is not None:
             trace.mining_reasons[Kind.IRON_REFILL.value] = "pack_space"
@@ -131,4 +134,13 @@ def choose(client, state, signals, now, ready, trace, plan):
         audit = yard_audit(state, signals, now, ready, anchor)
         if audit:
             offers.append(audit)
-    return gameplay_plan.select_provider(plan, offers, scheduler_runtime(state))
+    # Recycling has no expedition stall counter. A failed repair would
+    # otherwise always outrank a retry of a blocked unload or iron trip.
+    runtime = scheduler_runtime(state)
+    history = runtime.get("opportunities")
+    last = history.get(Kind.GEAR_RECYCLING.value) if isinstance(history, dict) else None
+    if (Kind.IRON_REFILL in plan.allowed and isinstance(last, dict) and last.get("success") is False
+            and any(job.kind in (Kind.ARMOR_UPKEEP, Kind.IRON_REFILL, Kind.PACK_UPKEEP) for job in offers)):
+        return gameplay_plan.select_provider(plan, [job for job in offers if job.kind is not Kind.GEAR_RECYCLING],
+                                             runtime)
+    return gameplay_plan.select_provider(plan, offers, runtime)

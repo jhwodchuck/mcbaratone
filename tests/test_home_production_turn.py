@@ -142,3 +142,11 @@ def test_prove_return_before_cleanup_then_take_only_one_turn(home):
         signals, [Phase.SPAWN_BOOTSTRAP], plan=tidy)
     assert job.target_item == "pack_space"
     assert turn(Phase.WORLD_UNLOCK, True).step == "acquire_pearls"
+
+
+def test_hunt_rearm_keeps_smelting_without_starting_an_animal_lure(home):
+    state, signals = home
+    state.custom_data["pearl_gear_resupply"] = True
+    assert choose(state, signals).kind is Kind.FURNACE_BANK
+    state.custom_data["pearl_gear_resupply"] = False
+    assert choose(state, signals).kind is Kind.ANIMAL_PEN

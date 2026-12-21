@@ -213,3 +213,54 @@ def test_yard_audit_only_uses_idle_recovery_delay(world, monkeypatch):
     assert world.decide().opportunity_result.opportunity.target_item == "yard_light"
     world.now += 301
     assert world.decide().objective is world.obj
+
+
+@pytest.mark.parametrize("free", [3, 8, 9])
+def test_home_armor_can_run_before_mining_reserve_is_restored(world, free):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    world.signals = replace(world.signals, free_pack_slots=free)
+    world.jobs[Kind.ARMOR_UPKEEP] = LocalOpportunity(Kind.ARMOR_UPKEEP, 190, "cover empty slots")
+    world.jobs[Kind.IRON_REFILL] = LocalOpportunity(Kind.IRON_REFILL, 220, "iron")
+    fail(world)
+    assert world.decide().opportunity_result.opportunity.kind is Kind.ARMOR_UPKEEP
+
+
+@pytest.mark.parametrize("free", [None, True, 0, 1, 2, 37])
+def test_no_armor_work_during_recovery_without_working_room(world, free):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    world.signals = replace(world.signals, free_pack_slots=free)
+    world.jobs[Kind.ARMOR_UPKEEP] = LocalOpportunity(Kind.ARMOR_UPKEEP, 190, "repair")
+    fail(world)
+    assert world.decide().role_hold
+
+
+@pytest.mark.parametrize("free,expected", [(8, Kind.PACK_UPKEEP), (10, Kind.IRON_REFILL)])
+def test_recycling_failure_yields_to_restore_trip_then_remains_fallback(world, free, expected):
+    world.state.custom_data["pearl_gear_resupply"] = True
+    world.signals = replace(world.signals, free_pack_slots=free)
+    runtime = recovery.scheduler_runtime(world.state)
+    runtime["opportunities"] = {"gear_recycling": {"success": False}}
+    runtime["expedition_actions"] = {expected.value: {"stalls": 5}}
+    world.jobs[Kind.GEAR_RECYCLING] = LocalOpportunity(Kind.GEAR_RECYCLING, 165, "combine")
+    world.jobs[expected] = LocalOpportunity(expected, 185, "resume", target_item="pack_space")
+    fail(world)
+    assert world.decide().opportunity_result.opportunity.kind is expected
+    del world.jobs[expected]
+    assert world.decide().opportunity_result.opportunity.kind is Kind.GEAR_RECYCLING
+
+
+def test_compact_history_preserves_bounded_recovery_evidence(tmp_path, monkeypatch):
+    import json
+    from baritone_client import observability
+
+    monkeypatch.setattr(observability, "_OUTPUT_DIR", tmp_path)
+    emit = observability.emit_event
+    emit("pack_space", eligible=["minecraft:redstone", "private text", "minecraft:token"],
+         attempted=[(1, 2, 3), [True, 0, 1]], full=[[2, 3, 4]] * 20, refused=["private text"])
+    emit("pearl_armor", missing={"minecraft:iron_boots": 4, "private text": 0, "minecraft:secret": 1})
+    emit("escape_kit", missing={"picks": 1, "planks": 4, "minecraft:stick": 2, "minecraft:dirt": False})
+    pack, gear, kit = map(json.loads, (tmp_path / "telemetry/job_history.jsonl").read_text().splitlines())
+    assert pack["eligible"] == ["minecraft:redstone"]
+    assert pack["attempted"] == [[1, 2, 3]] and not pack["refused"] and len(pack["full"]) == 12
+    assert gear["missing"] == {"minecraft:iron_boots": 4}
+    assert kit["missing"] == {"picks": 1, "planks": 4, "minecraft:stick": 2}
