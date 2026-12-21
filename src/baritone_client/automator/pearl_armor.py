@@ -258,16 +258,21 @@ def prepare_home_armor(client, state):
         return False
     if dist(here, anchor) > 128:
         return True
+    record = state.custom_data.get("iron_stockpile")
     if _at_home(here, anchor) and here[1] >= anchor[1] - 1:
         state.custom_data.pop("pearl_ascent_pending", None)
+        if isinstance(record, dict):
+            record.pop("return_pending", None)
     # Shelter travel disallows excavation. Leave deep mines before scouting,
     # even when the last mining operation already restored the whole kit.
-    if anchor[1] - here[1] >= 16 or state.custom_data.get("pearl_ascent_pending"):
+    returning = isinstance(record, dict) and record.get("return_pending") is True
+    if anchor[1] - here[1] >= 16 or state.custom_data.get("pearl_ascent_pending") or returning:
         from ..common.pearl_egress import recover_to_surface
         from .base_wall import wall_bounds
 
         state.custom_data["pearl_ascent_pending"] = True
-        if not recover_to_surface(client, anchor, wall_bounds(state)):
+        context = (state,) if returning else ()
+        if not recover_to_surface(client, anchor, wall_bounds(state), *context):
             return False
         here = _fresh_safe_position(client, require_grounded=True)
         if here is None or anchor[1] - here[1] >= 16:

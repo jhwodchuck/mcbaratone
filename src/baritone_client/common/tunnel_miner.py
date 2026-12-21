@@ -329,8 +329,8 @@ class TunnelMiner:
         if origin is None:
             origin = self.cell()
         for attempt in range(2):
-            with tunnel_work.dig_controls(self, origin):
-                if attempt and self.block(cell) != block:
+            with tunnel_work.dig_controls(self, origin) as waited:
+                if (attempt or waited) and self.block(cell) != block:
                     raise MineAbort("tunnel dig target changed")
                 self.equip(IRON_TIER_PICKAXES if needs_iron_tier(block) else MINING_PICKAXES)
                 tunnel_work.verify_stand(self, origin)
@@ -420,15 +420,14 @@ class TunnelMiner:
     ) -> None:
         from .navigation import goto
         from .home_surface import _read_break_setting, _write_break_setting
-        from .tunnel_waypoint import recover_lip, rewind_step
+        from .tunnel_waypoint import recover_lip, rewind_step, return_landing
 
         if not cells:
             return
         try:
             setting = _read_break_setting(self.client)
             if setting == "true":
-                # The bridge acknowledges the request before the game thread
-                # applies it; the shared helper polls for observed state.
+                # Poll for the actual setting after bridge acknowledgement.
                 _write_break_setting(self.client, "false")
         except Exception as exc:
             raise MineAbort(f"cannot verify digging is disabled for tunnel travel: {exc}") from exc
@@ -486,6 +485,10 @@ class TunnelMiner:
                         defended = on_defense.pending is not None
                     finally:
                         on_defense.finish(arrival)
+                    if returning and defended and observed != target:
+                        rewind = return_landing(self, cells, index, observed, prior_cancel, return_deadline)
+                    if rewind is not None:
+                        break
                     if observed == target:
                         arrived = True
                         break
@@ -511,10 +514,7 @@ class TunnelMiner:
                 self._record_passage(arrival, returning)
                 self._note_progress()
         finally:
-            # Navigation must have stopped before restoring a setting that
-            # could let Baritone break terrain on its next path.
-            # An unverified stop still leaves digging off, but owes it back:
-            # silently leaving it off is how A1 was trapped in a shaft.
+            # Restore digging only after a verified stop, otherwise record the debt.
             from .home_surface import _owe
 
             try:
