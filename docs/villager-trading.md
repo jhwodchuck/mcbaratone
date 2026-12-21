@@ -49,6 +49,9 @@ A departure needs all of the following.
   An inventory recount must match each withdrawal. If the approach failed
   before a chest interaction, an unchanged pack, empty cursor and safe home
   stop allow another source. An uncertain interaction ends loading.
+  For a boxed-in single chest the bot may stand on the dry single chest
+  in front after checking clearance. It rechecks the grounded position,
+  safety and inventory before opening only the intended chest.
 - At least 18 health, 18 hunger, 32 bread-equivalent meals, a verified
   combat kit and six free pack slots after loading trade goods.
 - Time for the outward and return walks before dusk. The initial village
@@ -108,6 +111,7 @@ The controller writes these events to telemetry and compact job history.
 | --- | --- |
 | `villager_offer` | Merchant identity, profession, level, XP, accepted goods and whether a qualifying pearl offer exists. An offer can be out of stock. |
 | `villager_trade` | A one-use receipt matched the observed price and the inventory gained the result after the menu closed. The purpose is `earn`, `level` or `pearl`. |
+| `villager_receipt` | Unexpected trade counter, XP and demand observations. A request to refresh a menu does not confirm the sale. |
 | `villager_level` | A fresh observation of the same cleric after closing the menu confirmed a higher level. XP alone cannot prove promotion. |
 | `village_trip` | Departure, verified loads, skipped sources, stop reason, recovery or verified home arrival. The home event gives net changes in carried emeralds and pearls and the count of confirmed trades. |
 
@@ -129,12 +133,27 @@ use counter and result, closes the matching merchant screen, then
 checks the final payment and result counts. Closing first lets the
 server return unused items from the merchant input slots.
 
-If a receipt is lost or inventory changes cannot be reconciled, the
-order remains pending across restarts. Further trading is blocked.
-Compare its recorded before-counts, price, result, timestamp and merchant
-with the actual inventory and telemetry before any operator-approved
-reconciliation. Restarting does not authorize replay. Hunting can
-continue after the return is verified.
+A workstation restock may reset the offer use counter during a trade.
+The controller checks the XP increase and the exact demand change caused
+by the reset, along with the original terms and both inventory changes.
+If the result slot still references an older offer, it closes the menu
+and requests a fresh one from the same merchant. No second payment is sent.
+
+An unresolved order blocks further payments and building across restarts.
+For a single earned emerald with recent offer evidence, a separate daylight
+visit can verify the original merchant, its unique matching offer, exact
+XP gain and both inventory counts again. This visit skips cargo loading,
+sale selection and construction. A `village_trip` with stage `reconcile`
+and reason `earned_confirmed` resolves the earlier sale without counting
+it as a new trade. Missing evidence or a conflicting observation leaves
+the order pending. Purchases cannot be resolved by this path.
+
+Older earned-emerald records lack offer evidence. After comparing the
+pending order, inventory and merchant XP, an operator can authorize the
+same verification for that one order by setting
+`MCBARATONE_RECONCILE_EARNED_AT` to the exact decimal string of
+`custom_data.pearl_trading.pending.at` for that controller. Remove the
+setting after use. A restart alone never authorizes a replay.
 
 Run the offline simulations with
 `python -m pytest -q tests/test_village_trading.py`.

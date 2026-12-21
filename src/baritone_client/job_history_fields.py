@@ -2,6 +2,7 @@
 
 HISTORY_FIELDS = {
     "villager_trade": "villager profession level purpose payment price result quantity emeralds pearls xp",
+    "villager_receipt": "status uses_before uses_after xp_before xp_after demand_before demand_after",
     "villager_level": "villager profession previous level xp",
     "villager_offer": "villager profession level xp buys sells_pearls",
     "trading_hall": "outcome reason villager station aisle placed",

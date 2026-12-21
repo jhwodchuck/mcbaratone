@@ -15,7 +15,7 @@ from ..common.path_lighting import INTERRUPTS, _read
 from ..common.tasks import PacingHoldRequired, SurvivalRecoveryRequired
 from ..common.tunnel_travel_defense import _finite_vector
 from ..observability import emit_diagnostic
-from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, pending_merchant, trading_hall
+from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, pending_merchant, trade_chest, trading_hall
 from .expedition_observation import expedition_identity
 
 KEY = "pearl_trading"
@@ -81,7 +81,11 @@ def _destination(locations, home, book, counts, now, live=None):
         if "pending" in book and book["merchants"][book["pending"]["villager"]] not in known:
             continue
         seller = any(v["sells_pearls"] for v in known)
-        buyer = any(market.CARROT in v["buys"] for v in known)
+        buyer = any(
+            item == market.CARROT or counts[item] >= price + market.KEEP.get(item, 0)
+            for v in known for item, price in market.BUYS.get(v.get("profession"), {}).items()
+            if item in v["buys"]
+        )
         # Find an income source before cycling back to an unaffordable cleric.
         if counts[market.GEM] >= market.MAX_PRICE and seller:
             rank = 0
@@ -197,7 +201,9 @@ def _accessible(client, pos, single):
     if next(_stand_candidates(client, pos), None) is not None:
         return True
     partner = None if single else chest_partner(client, pos)
-    return bool(partner and next(_stand_candidates(client, partner), None))
+    if partner and next(_stand_candidates(client, partner), None):
+        return True
+    return trade_chest.approach(client, pos, block)
 
 
 def _hall_due(book, uid, role):
@@ -280,15 +286,22 @@ def _load(client, state, book):
             continue
         if not pack_upkeep._at_home(_stop(client, state, book), home):
             raise ValueError("left_home")
-        if not _accessible(client, pos, single):
+        accessible = _accessible(client, pos, single)
+        if not accessible:
             blocked.add(pos)
             _record("skip", "no_verified_access", chest=pos, item=item)
             continue
+        elevated = accessible is trade_chest.OVER_RIM
+        if elevated:
+            if (not pack_upkeep._at_home(_stop(client, state, book), home)
+                    or merchant.pack(client)[:2] != (counts, free)):
+                raise ValueError("chest_approach_changed")
+            _record("approach", "verified_chest_stand", chest=pos, item=item)
         visits += 1
         with observe_access() as access:
             moved = withdraw_bounded_items(client, pos, [item], target_total=target, open_attempts=1,
                                            allow_recovery_access=False, require_plain_feed=True,
-                                           require_single_chest=single)
+                                           require_single_chest=single or elevated)
         if (getattr(client, "_storage_survival_abort", False)
                 or getattr(client, "_last_navigation_survival_abort", False)):
             raise SurvivalRecoveryRequired("trade stock withdrawal interrupted")
