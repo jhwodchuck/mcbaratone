@@ -126,11 +126,15 @@ def _stop(client, state, book, returning=False):
         if not _route(state, book, live, returning, _here(live)):
             raise ValueError("unsafe_route")
         here = _here(live)
+        failure = "movement_unsettled"
         if (live.get("is_pathing") is False and live.get("path_calculating") is False
-                and live.get("is_on_ground") is True and pearl_shelter._safe(client, here)):
-            return here
+                and live.get("is_on_ground") is True):
+            failure = pearl_shelter._safety_failure(client, here, standing_cell=True)
+            if failure is None:
+                return here
         if attempt < 4:
             time.sleep(.15)
+    _record("stop_check", failure, position=here, returning=returning)
     raise ValueError("unsafe_stop")
 
 

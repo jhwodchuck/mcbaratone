@@ -34,7 +34,10 @@ A departure needs all of the following.
 The controller disables digging and placement during travel. It checks
 the route and stops at intervals of about 64 blocks. A visit considers
 up to five merchants near the recorded center. Conditions are rechecked
-at each stop and before payment. The return follows verified outward
+at each stop and before payment. The bot may stand on the edge of a
+lowered path if its feet and the grounded observation agree on the same
+block. A failed stop emits a `stop_check` with the reason, position
+and return flag. The return follows verified outward
 stops in reverse when available. If interrupted, the controller only
 attempts the return on the next End preparation pass. A verified home
 arrival starts a ten-minute cooldown. Nearby village markers share a

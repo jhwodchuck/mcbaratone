@@ -210,11 +210,16 @@ def _safe(client, stand):
     return _safety_failure(client, stand) is None
 
 
-def _safety_failure(client, stand):
+def _safety_failure(client, stand, *, standing_cell=False):
     frame = _read(client, "get_combat_snapshot", radius=12)
     if frame.get("radius") != 12 or frame.get("serialization_errors"):
         return "incomplete_snapshot"
-    failure = _snapshot_failure(frame, stand, stand, None)
+    # Travel stops may be on the lip of a path, slab or workstation.
+    # Validate the entire vertical span of the same cell. The exact
+    # block_position, grounded and threat checks below still apply.
+    x, y, z = stand
+    top = (x, y + 1, z) if standing_cell else stand
+    failure = _snapshot_failure(frame, stand, top, None)
     if failure:
         return failure
     player, entities = frame["player"], frame["entities"]
