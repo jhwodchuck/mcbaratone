@@ -37,7 +37,7 @@ def _near(client, anchor):
     return _at_home(here, anchor) and abs(here[1] - anchor[1]) <= MAX_STORAGE_TOUR_VERTICAL
 
 
-def supply_capacity(client, state, anchor):
+def supply_capacity(client, state, anchor, *, managed_only=False):
     """Take one small managed withdrawal or harvest one trunk in daylight."""
     from .machine_materials import _sources
     from ..common.container_reads import observe_access
@@ -95,7 +95,7 @@ def supply_capacity(client, state, anchor):
         break
     else:
         if sum(plain[item] for item in LOG_TO_PLANKS) < logs:
-            if free < 3:
+            if managed_only or free < 3:
                 return False
             bind_home_surface(client, state)
             gather_charcoal_logs(client, state, logs, anchor)
