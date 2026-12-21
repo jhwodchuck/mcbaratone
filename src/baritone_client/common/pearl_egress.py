@@ -207,7 +207,48 @@ def _ascent(client, goal, guard):
                 emit_diagnostic("pearl_egress", reason="settings_restore_deferred")
 
 
-def recover_to_surface(client, anchor, bounds) -> bool:
+def _mine_exit(client, run, anchor, here):
+    """Use the miner's supported, non-digging retrace before planning a new exit."""
+    from .tunnel_miner import MineAbort
+    from .tunnel_return import RETURNED, resume_return
+    from .tunnel_travel_defense import _supported_open_cell
+
+    def supported(cell):
+        return _supported_open_cell(cell, lambda p: pearl_recovery._block(client, p))
+
+    rec = run.custom_data["iron_stockpile"]
+    if not home_surface.restore_owed_home_route_settings(client) or not supported(here):
+        emit_diagnostic("pearl_egress", reason="tunnel_unverified", position=here, success=False)
+        return False
+    try:
+        detail = resume_return(client, run)
+    except MineAbort as exc:
+        detail = exc.reason
+    if detail is None:
+        if abs(here[1] - anchor[1]) <= 8 and list(here) == list(rec["spine"][0]):
+            detail = RETURNED
+        else:
+            return None
+    reason = "tunnel_deferred" if rec.get("return_pending") else "tunnel_exhausted"
+    goal = None
+    if detail == RETURNED:
+        goal = tuple(rec["spine"][0])
+        rec["return_pending"] = True  # Preserve the retry if the final observation fails.
+        live = _read(client, "get_state")
+        here = _cell(live)
+        verified = (here == goal and _fit(live) and _stopped(live) and live.get("is_on_ground") is True
+                    and abs(here[1] - anchor[1]) <= 8 and supported(here)
+                    and home_surface.restore_owed_home_route_settings(client))
+        if verified or here == goal and abs(here[1] - anchor[1]) > 8:
+            rec.pop("return_pending")
+        reason = "tunnel_verified" if verified else "tunnel_unverified"
+    success = reason == "tunnel_verified"
+    emit_diagnostic("pearl_egress", reason=reason, position=here, target=goal,
+                    detail=detail[:128], success=success)
+    return success
+
+
+def recover_to_surface(client, anchor, bounds, run=None) -> bool:
     """Require a known exclusion zone, dry surface stand and confirmed stop."""
     here = goal = None
 
@@ -230,6 +271,10 @@ def recover_to_surface(client, anchor, bounds) -> bool:
         if (not _fit(state) or not _stopped(state) or state.get("is_on_ground") is not True
                 or not -8 <= anchor[1] - here[1] <= 96 or math.dist(here, anchor) > 128):
             return finish("unsafe_start")
+        if run is not None:
+            result = _mine_exit(client, run, anchor, here)
+            if result is not None:
+                return result
         ceiling = min(anchor[1], y_hint) - 14
         if here[1] >= ceiling:
             if (abs(here[1] - anchor[1]) <= 8 and _stand(client, here)

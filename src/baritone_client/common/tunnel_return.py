@@ -56,9 +56,12 @@ def _walk(miner, here, targets, deadline):
     return []
 
 
+RETURNED = "tunnel return verified before local work"
+
+
 def resume_return(client, state):
     """Before starting surface jobs, retry an interrupted return near its deep route."""
-    from .tunnel_miner import TunnelMiner, MineAbort
+    from .tunnel_miner import TunnelMiner, MineAbort, MAX_TRAIL
     from .combat import ensure_alive
     from .tunnel_travel_defense import _valid_step
 
@@ -68,7 +71,8 @@ def resume_return(client, state):
     raw = rec.get("spine")
     spine = ([tuple(p) for p in raw] if isinstance(raw, list)
              and all(isinstance(p, (list, tuple)) for p in raw) else [])
-    if len(spine) < 2 or not all(_valid_step(a, b) for a, b in zip(spine, spine[1:])):
+    if (not 2 <= len(spine) <= MAX_TRAIL or not all(_valid_step(a, b) for a, b in zip(spine, spine[1:]))
+            or len(set(spine)) != len(spine)):
         rec.pop("return_pending")
         return "tunnel return route invalid"
     miner = TunnelMiner(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
@@ -84,10 +88,30 @@ def resume_return(client, state):
         return None
     if miner.retreat():
         rec.pop("return_pending")
-        return "tunnel return verified before local work"
+        rec["return_attempts"] = 0
+        return RETURNED
+    # A long return may be interrupted more than once. Persist the best
+    # verified route index so back-and-forth displacement earns no retries.
+    try:
+        stop = miner.state()
+    except MineAbort:
+        return "tunnel return position unavailable"
+    best = rec.get("return_best_index")
+    if type(best) is not int or not 0 <= best < len(spine):
+        best = len(spine)
+    if here in spine:
+        best = min(best, spine.index(here))
+    if (stop["cell"] in spine and spine.index(stop["cell"]) < best
+            and stop.get("is_on_ground") is True and stop.get("is_pathing") is False
+            and stop.get("path_calculating") is False and stop["dimension"] == "minecraft:overworld"):
+        rec["return_best_index"] = spine.index(stop["cell"])
+        rec["return_attempts"] = 0
+        return "tunnel return advanced: " + miner.stats.retreat_reason
     # A permanently broken route must not trap the scheduler in endless retries.
-    rec["return_attempts"] = 1 if rec.get("return_attempts", 0) == 0 else 2
-    if rec["return_attempts"] >= 2:
+    attempts = rec.get("return_attempts")
+    rec["return_attempts"] = attempts + 1 if type(attempts) is int and attempts >= 0 else 1
+    transient = any(word in miner.stats.retreat_reason for word in ("busy", "hostile mob", "defence", "combat"))
+    if rec["return_attempts"] >= (5 if transient else 2):
         rec.pop("return_pending")
         return "tunnel return exhausted: " + miner.stats.retreat_reason
     return "tunnel return pending: " + miner.stats.retreat_reason
