@@ -595,17 +595,15 @@ def run_animal_pen(client: Any, state: Any, *, now: Optional[float] = None) -> T
     structures = _custom(state).get("structures")
     registered = structures.get(KEY) if isinstance(structures, dict) else None
     if record.get("finished") or (isinstance(registered, dict) and _xyz(registered.get("origin")) == origin):
-        from .pen_herd import set_gate
+        from . import pen_repair
 
         # Persist a short retry even if an interrupted repair never gets
         # as far as the tending step. Do not replay the initial earthwork.
         record["next_check"] = current + REPAIR_RETRY_SECONDS
 
-        gate = gate_cell(origin)
-        # Approach before surveying: bridge block reads need loaded terrain.
-        goto(client, gate[0], gate[1], gate[2] - 1, timeout=60, tolerance=1.0)
-        if not _gate_hung(client, gate) or not set_gate(client, gate, False):
-            return False, "could not close the gate before surveying", 0, 0
+        result = pen_repair.secure(client, state, origin, house[1])
+        if result is not None:
+            return result
         # A cached finished flag does not prove the fence still holds stock.
         # Repair only missing panels. Never dig through a later structure.
         panels = [(cell, role) for cell, role in pen_plan(origin) if role == "fence"]
@@ -620,8 +618,9 @@ def run_animal_pen(client: Any, state: Any, *, now: Optional[float] = None) -> T
             placed, stop = _lay(client, state, missing[:BATCH], fence_tops(origin), repair=True)
             if stop or placed != len(missing):
                 return placed > 0, f"pen repairs: {placed} panels; {stop}", intact, intact + placed
-        if not set_gate(client, gate, False):
-            return False, "gate unverified after inspection", intact, intact
+            result = pen_repair.secure(client, state, origin, house[1])
+            if result is not None:
+                return result
         record.update(finished=True, inspected_at=current)
         _register(state, origin)
         return _tend(client, state, record, origin, current)
