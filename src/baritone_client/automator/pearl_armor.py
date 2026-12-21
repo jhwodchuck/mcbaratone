@@ -245,6 +245,7 @@ def prepare_home_armor(client, state):
     """Recover from a stranded iron search before starting another one."""
     from ..common.food_workstation import _fresh_safe_position
     from ..common.navigation import recovery_goto
+    from ..common.tunnel_return import legacy_return_due
     from .armor_upkeep import worn_out_pieces
     from .pack_upkeep import _at_home
 
@@ -262,10 +263,10 @@ def prepare_home_armor(client, state):
     if _at_home(here, anchor) and here[1] >= anchor[1] - 1:
         state.custom_data.pop("pearl_ascent_pending", None)
         if isinstance(record, dict):
-            record.pop("return_pending", None)
+            record["return_pending"] = False
     # Shelter travel disallows excavation. Leave deep mines before scouting,
     # even when the last mining operation already restored the whole kit.
-    returning = isinstance(record, dict) and record.get("return_pending") is True
+    returning = (isinstance(record, dict) and record.get("return_pending") is True) or legacy_return_due(state)
     if anchor[1] - here[1] >= 16 or state.custom_data.get("pearl_ascent_pending") or returning:
         from ..common.pearl_egress import recover_to_surface
         from .base_wall import wall_bounds
