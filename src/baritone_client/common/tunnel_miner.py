@@ -459,7 +459,8 @@ class TunnelMiner:
                     on_defense = CorridorStepDefense(
                         self.client, here, target, self.block, beyond=beyond
                     )
-                    if not on_defense.preflight():
+                    from .tunnel_floor import repair
+                    if not on_defense.preflight() and not (returning and repair(self, on_defense, return_deadline)):
                         reason = on_defense.abort_reason or "tunnel corridor is unsafe"
                         if (not returning and reason == TARGET_UNSUPPORTED
                                 and broken_step(target, self.block)):

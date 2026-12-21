@@ -59,6 +59,17 @@ def _walk(miner, here, targets, deadline):
 RETURNED = "tunnel return verified before local work"
 
 
+def legacy_return_due(state):
+    """Only older exhausted returns lacked an explicit terminal flag."""
+    data = getattr(state, "custom_data", None) or {}
+    rec = data.get("iron_stockpile")
+    return (data.get("pearl_ascent_pending") is True and isinstance(rec, dict)
+            and "return_pending" not in rec and type(rec.get("return_attempts")) is int
+            and rec["return_attempts"] == 2 and isinstance(rec.get("spine"), list)
+            and type(rec.get("return_best_index")) is int
+            and rec["return_best_index"] == len(rec["spine"]))
+
+
 def resume_return(client, state, *, ready=None):
     """Before starting surface jobs, retry an interrupted return near its deep route."""
     from .tunnel_miner import TunnelMiner, MineAbort, MAX_TRAIL
@@ -66,14 +77,15 @@ def resume_return(client, state, *, ready=None):
     from .tunnel_travel_defense import _valid_step
 
     rec = (getattr(state, "custom_data", None) or {}).get("iron_stockpile")
-    if not isinstance(rec, dict) or rec.get("return_pending") is not True:
+    legacy = legacy_return_due(state)
+    if not legacy and (not isinstance(rec, dict) or rec.get("return_pending") is not True):
         return None
     raw = rec.get("spine")
     spine = ([tuple(p) for p in raw] if isinstance(raw, list)
              and all(isinstance(p, (list, tuple)) for p in raw) else [])
     if (not 2 <= len(spine) <= MAX_TRAIL or not all(_valid_step(a, b) for a, b in zip(spine, spine[1:]))
             or len(set(spine)) != len(spine)):
-        rec.pop("return_pending")
+        rec["return_pending"] = False
         return "tunnel return route invalid"
     miner = TunnelMiner(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
     try:
@@ -84,10 +96,24 @@ def resume_return(client, state, *, ready=None):
     here = live["cell"]
     if (live.get("dimension") != "minecraft:overworld" or here[1] >= spine[0][1]
             or not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine)):
-        rec.pop("return_pending")
+        rec["return_pending"] = False
         return None
+    if legacy and (here not in spine or live.get("is_on_ground") is not True
+                   or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
+        return None
+    if legacy and ready is None:
+        try:
+            if not _supported_open_cell(here, miner.block):
+                return None
+        except MineAbort:
+            return "tunnel return start unverified"
     if ready is not None and not ready(here):
         return "tunnel return start unverified"
+    if legacy:
+        # Consume this one extra attempt before taking controls. Only verified
+        # progress earns the normal retry budget again.
+        rec["return_pending"] = False
+        emit_diagnostic("tunnel_return_rearmed", position=here, index=spine.index(here))
     if miner.retreat():
         rec.pop("return_pending")
         rec["return_attempts"] = 0
@@ -106,6 +132,7 @@ def resume_return(client, state, *, ready=None):
     if (stop["cell"] in spine and spine.index(stop["cell"]) < best
             and stop.get("is_on_ground") is True and stop.get("is_pathing") is False
             and stop.get("path_calculating") is False and stop["dimension"] == "minecraft:overworld"):
+        rec["return_pending"] = True
         rec["return_best_index"] = spine.index(stop["cell"])
         rec["return_attempts"] = 0
         return "tunnel return advanced: " + miner.stats.retreat_reason
@@ -113,7 +140,7 @@ def resume_return(client, state, *, ready=None):
     attempts = rec.get("return_attempts")
     rec["return_attempts"] = attempts + 1 if type(attempts) is int and attempts >= 0 else 1
     transient = any(word in miner.stats.retreat_reason for word in ("busy", "hostile mob", "defence", "combat"))
-    if rec["return_attempts"] >= (5 if transient else 2):
-        rec.pop("return_pending")
+    if legacy or rec["return_attempts"] >= (5 if transient else 2):
+        rec["return_pending"] = False
         return "tunnel return exhausted: " + miner.stats.retreat_reason
     return "tunnel return pending: " + miner.stats.retreat_reason
