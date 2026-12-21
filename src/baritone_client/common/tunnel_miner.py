@@ -329,8 +329,8 @@ class TunnelMiner:
         if origin is None:
             origin = self.cell()
         for attempt in range(2):
-            with tunnel_work.dig_controls(self, origin):
-                if attempt and self.block(cell) != block:
+            with tunnel_work.dig_controls(self, origin) as waited:
+                if (attempt or waited) and self.block(cell) != block:
                     raise MineAbort("tunnel dig target changed")
                 self.equip(IRON_TIER_PICKAXES if needs_iron_tier(block) else MINING_PICKAXES)
                 tunnel_work.verify_stand(self, origin)
