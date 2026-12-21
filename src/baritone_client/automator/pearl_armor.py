@@ -43,8 +43,10 @@ def _candidates(state, anchor, item):
     fresh = sources(max_damage_taken=gear.DURABILITY[item] - MINIMUM)
     promising = sources(max_damage_taken=gear.DURABILITY[item] - MINIMUM // 2)
     stock = sources()
+    # A boxed-in stack and a single worn spare must not hide a third
+    # accessible chest with the matching repair input.
     return sorted(allowed.intersection(stock), key=lambda pos: (
-        pos not in fresh, pos not in promising, -stock[pos], dist(pos, anchor)))[:2]
+        pos not in fresh, pos not in promising, -stock[pos], dist(pos, anchor)))[:3]
 
 
 def _uses(stack):
@@ -113,17 +115,53 @@ def _fetch(client, state, anchor, pos, item, *, observed=None, partner=None):
         client.transport.dispatch("close_screen", {})
 
 
+def _cover(slots, selected, piece):
+    """Only a verified durable plain substitute can free the worn iron piece."""
+    return next((s for s in slots[9:45] if s["slot"] != selected
+                 and s["id"] == "minecraft:copper_" + piece and s["count"] == 1
+                 and s.get("plain_for_repair") is True
+                 and type(s.get("max_damage")) is int and type(s.get("damage")) is int
+                 and 0 <= s["damage"] <= s["max_damage"] - MINIMUM), None)
+
+
+def _inputs(slots, selected, piece, item, prior):
+    pack = [s for s in slots[9:45] if s["slot"] != selected]
+    direct = _choose(pack, item)
+    if direct or prior["id"] != item or not gear._plain(prior):
+        return direct, None
+    cover = _cover(slots, selected, piece)
+    return (_choose(pack + [prior], item), cover) if cover else ([], None)
+
+
+def _stage_worn(client, slots, selected, index, piece, prior, cover, item):
+    """Swap directly into protection before moving the old armor to the grid."""
+    source = cover["slot"]
+    expected = slots.copy()
+    expected[index], expected[source] = dict(cover, slot=index), dict(prior, slot=source)
+    pair, _ = _inputs(expected, selected, piece, item, expected[index])
+    gear._require(len(pair) == 2, "partner_changed")
+    for grid, stack in enumerate(pair, 1):
+        gear._staging_plan(expected, selected, stack, grid)
+    gear._require(gear._read_pack(client) == (slots, selected), "menu_changed")
+    swap_armor_in(client, piece, dict(cover, slot=source - 36 if source >= 36 else source))
+    gear._require(gear._read_pack(client) == (expected, selected), "cover_swap_unverified")
+    return expected, pair
+
+
 def _replace(client, state, anchor, piece, item, prior):
     slots, selected = gear._read_pack(client)
-    candidates = _choose([s for s in slots[9:45] if s["slot"] != selected], item)
+    candidates, cover = _inputs(slots, selected, piece, item, prior)
     if not candidates:
         observed = []
         for pos in _candidates(state, anchor, item):
             gear._safe(client, anchor)
+            observed.sort(key=lambda pair: _uses(pair[1]), reverse=True)
             partner = observed[0][1] if observed else None
+            if cover and (not partner or _uses(prior) > _uses(partner)):
+                partner = prior
             if _fetch(client, state, anchor, pos, item, observed=observed, partner=partner):
                 slots, selected = gear._read_pack(client)
-                if partner and not _choose([s for s in slots[9:45] if s["slot"] != selected], item):
+                if observed and not _inputs(slots, selected, piece, item, prior)[0]:
                     gear._safe(client, anchor)
                     if not _fetch(client, state, anchor, observed[0][0], item):
                         return False
@@ -137,8 +175,12 @@ def _replace(client, state, anchor, piece, item, prior):
         slots, selected = gear._read_pack(client)
         index = inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]
         gear._require(slots[index] == prior, "worn_piece_changed")
-        inputs = _choose([s for s in slots[9:45] if s["slot"] != selected], item)
+        inputs, cover = _inputs(slots, selected, piece, item, prior)
         gear._require(inputs, "spare_changed")
+        if cover:
+            slots, inputs = _stage_worn(client, slots, selected, index, piece, prior, cover, item)
+            prior = slots[index]
+            gear._safe(client, anchor)
         if len(inputs) == 2:
             gear._combine(client, slots, selected, inputs)
             slots, _ = gear._read_pack(client)
@@ -180,7 +222,9 @@ def equip_home_spares(client, state):
     for piece in ("leggings", "chestplate", "boots", "helmet"):
         worn = slots[inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]]
         item = "minecraft:iron_" + piece
-        if worn["count"] and (worn["id"] != item or not gear._plain(worn) or _uses(worn) >= MINIMUM):
+        copper = (worn["id"] == "minecraft:copper_" + piece and worn["count"] == 1
+                  and worn.get("plain_for_repair") is True)
+        if worn["count"] and not copper and (worn["id"] != item or not gear._plain(worn) or _uses(worn) >= MINIMUM):
             continue
         try:
             replaced += int(_replace(client, state, anchor, piece, item, worn))

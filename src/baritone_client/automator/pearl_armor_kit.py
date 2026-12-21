@@ -3,6 +3,9 @@
 import time
 
 from ..common import crafting_grid, crafting_workstation, inventory, pearl_recovery
+from ..common.armor_swap import swap_armor_in
+from ..common.combat_action import exclusive_combat_action
+from ..common.copper import COPPER, prefer_copper
 from ..common.combat import eat_until_hunger
 from ..common.combat_loadout import SHIELD, expedition_shield_status
 from ..common.food_supply import _base_anchor
@@ -11,7 +14,7 @@ from ..common.path_lighting import INTERRUPTS, _read
 from ..inventory_evidence import observed_free_slots
 from ..observability import emit_diagnostic
 from . import pack_upkeep, weapon_upkeep
-from .armor_upkeep import ARMOR_PLAN
+from .armor_upkeep import ARMOR_PLAN, copper_piece
 
 IRON = "minecraft:iron_ingot"
 RAW = "minecraft:raw_iron"
@@ -153,6 +156,52 @@ def _smelt(client, state, anchor, short):
         return visit.slots_verified
 
 
+def _interim(client, anchor, item, cost):
+    """Cover bare slots while waiting for iron. Never count copper as hunt-ready."""
+    from ..common import escape_kit
+
+    piece = item.rsplit("_", 1)[1]
+    slot = 44 - inventory._PLAYER_ARMOR_CONTAINER_SLOTS[piece]
+    substitute = copper_piece(item)
+
+    def inspect():
+        data = _read(client, "get_inventory")
+        armor = data.get("armor")
+        if (not isinstance(armor, list) or len(armor) != 4
+                or {r.get("slot") for r in armor} != set(range(36, 40))
+                or (observed_free_slots(data) or 0) < 2):
+            raise ValueError("interim_inventory_unknown")
+        worn = next(r for r in armor if r["slot"] == slot)
+        copper = sum(r["count"] for r in data["inventory"]
+                     if r["id"] == COPPER and r.get("plain_for_crafting") is True)
+        carried = [r for r in data["inventory"] if r["id"].endswith("_" + piece)]
+        return worn, copper, carried
+
+    def empty(row):
+        return row.get("id") == "minecraft:air" and row.get("count") == 0
+
+    worn, before, carried = inspect()
+    if (not empty(worn) or carried or not prefer_copper(before, inventory.count_item(client, IRON), cost)):
+        return
+    if not escape_kit._home(client, anchor) or not _craft(client, substitute):
+        raise ValueError("interim_craft_unverified")
+    with exclusive_combat_action(client, blocking=False) as owned:
+        if not owned or not escape_kit._home(client, anchor):
+            raise ValueError("interim_unsafe")
+        current, after, candidates = inspect()
+        if (not empty(current) or before - after != cost or len(candidates) != 1
+                or candidates[0]["id"] != substitute or candidates[0]["count"] != 1
+                or candidates[0].get("plain_for_repair") is not True or candidates[0].get("damage") != 0
+                or type(candidates[0].get("max_damage")) is not int
+                or candidates[0]["max_damage"] < inventory.MIN_COMBAT_ARMOR_DURABILITY):
+            raise ValueError("interim_recipe_changed")
+        swap_armor_in(client, piece, candidates[0])
+        equipped, final, remaining = inspect()
+        if remaining or final != after or equipped != dict(candidates[0], slot=slot):
+            raise ValueError("interim_equip_unverified")
+        emit_diagnostic("pearl_armor", reason="interim_equipped", item=substitute, remaining=equipped["max_damage"])
+
+
 def _replenish(client, state, anchor, missing):
     from ..common import escape_kit
     from ..common.resources import PLANK_ITEMS
@@ -185,6 +234,10 @@ def _replenish(client, state, anchor, missing):
             if not _craft(client, item):
                 return
             inventory.equip_best_armor(client)
+    for item, cost in ARMOR_PLAN:
+        if (item in missing and inventory.count_item(client, IRON) < cost
+                and inventory.count_item(client, COPPER) >= cost):
+            _interim(client, anchor, item, cost)
 
 
 def _hold(reason, missing=None):
