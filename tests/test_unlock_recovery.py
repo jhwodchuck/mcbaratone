@@ -199,3 +199,17 @@ def test_furnace_blocks_dispatch_but_never_withholds_satisfied_kit(world, monkey
     assert not ok and "armor_iron_processing" in detail
     world.state.custom_data.pop(kit.KEY)
     assert kit.batch_due(world.state, world.now) is None
+
+
+def test_yard_audit_only_uses_idle_recovery_delay(world, monkeypatch):
+    from baritone_client.automator import yard_light
+
+    monkeypatch.setattr(yard_light, "due", lambda *a: True)
+    world.state.custom_data["pearl_gear_resupply"] = True
+    fail(world)
+    world.jobs[Kind.IRON_REFILL] = LocalOpportunity(Kind.IRON_REFILL, 90, "repair")
+    assert world.decide().opportunity_result.opportunity.kind is Kind.IRON_REFILL
+    world.jobs.clear()
+    assert world.decide().opportunity_result.opportunity.target_item == "yard_light"
+    world.now += 301
+    assert world.decide().objective is world.obj

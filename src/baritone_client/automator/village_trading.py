@@ -222,7 +222,8 @@ def _load(client, state, book):
             moved = withdraw_bounded_items(client, pos, [item], target_total=target, open_attempts=1,
                                            allow_recovery_access=False, require_plain_feed=True,
                                            require_single_chest=single)
-        if getattr(client, "_storage_survival_abort", False):
+        if (getattr(client, "_storage_survival_abort", False)
+                or getattr(client, "_last_navigation_survival_abort", False)):
             raise SurvivalRecoveryRequired("trade stock withdrawal interrupted")
         after, free_after, _ = merchant.pack(client)
         # Only a refused approach proves the chest was never clicked.
@@ -230,7 +231,7 @@ def _load(client, state, book):
         if (moved == -1 and access == [(tuple(pos), "approach_refused")]
                 and after == counts and free_after == free):
             menu = _read(client, "get_screen")
-            if (menu.get("sync_id") == 0 and menu.get("cursor_empty") is True
+            if (type(menu.get("sync_id")) is int and menu["sync_id"] == 0 and menu.get("cursor_empty") is True
                     and pack_upkeep._at_home(_stop(client, state, book), home)):
                 blocked.add(pos)
                 _record("skip", "approach_refused", chest=pos, item=item)

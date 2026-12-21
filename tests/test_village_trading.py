@@ -687,7 +687,7 @@ def test_path_edge_still_rejects_unsafe_frames(monkeypatch, fault):
     assert events[0]["returning"] and events[0]["reason"] != "off route"
 
 
-@pytest.mark.parametrize("outcome", ["approach_refused", "open_refused", "missing", "changed", "cursor"])
+@pytest.mark.parametrize("outcome", ["approach_refused", "open_refused", "missing", "changed", "cursor", "interrupted", "bad_sync"])
 def test_only_skip_proven_untouched_trade_chest(run, monkeypatch, outcome):
     from baritone_client.common import container_reads
 
@@ -708,8 +708,11 @@ def test_only_skip_proven_untouched_trade_chest(run, monkeypatch, outcome):
             container_reads._access_attempt.get().append((first, reason))
         if outcome == "changed":
             bridge.counts[GEM] -= 1
-        if outcome == "cursor":
-            monkeypatch.setattr(trading, "_read", lambda *a, **kw: dict(sync_id=0, cursor_empty=False))
+        if outcome == "interrupted":
+            client._last_navigation_survival_abort = True
+        if outcome in ("cursor", "bad_sync"):
+            menu = dict(sync_id=False if outcome == "bad_sync" else 0, cursor_empty=outcome != "cursor")
+            monkeypatch.setattr(trading, "_read", lambda *a, **kw: menu)
         return -1
 
     monkeypatch.setattr(trading, "withdraw_bounded_items", take)
@@ -717,6 +720,10 @@ def test_only_skip_proven_untouched_trade_chest(run, monkeypatch, outcome):
         assert trading._load(client, state, book)[market.FLESH] == 32
         assert opened == [first, second]
         assert any(e.get("reason") == "approach_refused" for e in events)
+    elif outcome == "interrupted":
+        with pytest.raises(trading.SurvivalRecoveryRequired):
+            trading._load(client, state, book)
+        assert opened == [first]
     else:
         with pytest.raises(ValueError, match="unverified_withdrawal"):
             trading._load(client, state, book)
