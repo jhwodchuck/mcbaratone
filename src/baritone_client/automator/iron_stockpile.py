@@ -751,7 +751,8 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         rec["gold_retry"] = current + GOLD_RETRY  # Pace interrupted descents too.
         goal = max(0, WARD_STOCK * WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
     else:
-        goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
+        from .mining_gates import repair_quota
+        goal = raw_start + repair_quota(client, state, raw_start, max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before)))
     reason = ""
     try:
         miner.descend(route.spine)

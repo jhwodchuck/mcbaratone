@@ -62,6 +62,21 @@ def departure_stock(client, state, signals, *, require_pickaxe=True) -> tuple[in
         return None, failed
 
 
+def repair_quota(client, state, raw, normal):
+    """Return with enough iron for an outstanding expedition repair first."""
+    if not _repairing(state):
+        return normal
+    from .pearl_armor_kit import gaps
+    from .iron_stockpile import _count, IRON_INGOT
+
+    missing = gaps(client)
+    if missing:
+        short = sum(missing.values()) - _count(client, IRON_INGOT) - raw
+        if short > 0:
+            return min(normal, short)
+    return normal
+
+
 def refill_target(state):
     """Reserve iron for active machine builds, without moving the gold threshold."""
     from ..common.material_needs import iron_goal
