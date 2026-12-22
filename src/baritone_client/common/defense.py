@@ -42,6 +42,8 @@ class DefenseRuntime:
     failed_melee_entity: Optional[int] = None
     failed_melee_attempts: int = 0
 
+    contact_counter_used: bool = False
+
     def record_melee_result(self, entity_id: Optional[int], resolved: bool) -> None:
         """Remember failed ordinary melee while its target remains a threat."""
         if resolved or entity_id is None:
@@ -98,6 +100,7 @@ class DefenseRuntime:
             self.mode = mode
             self.entered_at = now
         if mode is DefenseMode.CLEAR:
+            self.contact_counter_used = False
             self.escape_floor = None
         self.last_reason = reason
         if mode in (DefenseMode.ALERT, DefenseMode.EVADE, DefenseMode.ENGAGE):
