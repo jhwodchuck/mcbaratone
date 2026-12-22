@@ -296,9 +296,21 @@ def equip_best_weapon(client: Any, target_type: object = "") -> bool:
             if not acquired:
                 return False
             response = client.transport.dispatch("get_inventory", {})
-            selected = choose_best_weapon(_inventory_entries(response), target_type)
+            data = response.get("data", response)
+            if any(not isinstance(row, dict) or row.get("error") or row.get("success") is False
+                   or row.get("snapshot_valid", True) is not True for row in (response, data)):
+                return False
+            entries = _inventory_entries(response)
+            selected = choose_best_weapon(entries, target_type)
             if selected is None:
                 return False
+            # The fresh snapshot already proves selection. Avoid three extra
+            # bridge calls on every swing while keeping the action lock.
+            slot = data.get("selected_slot")
+            if (data.get("snapshot_valid") is True and type(slot) is int and 0 <= slot <= 8
+                    and type(selected.get("slot")) is int and selected["slot"] == slot
+                    and sum(item.get("slot") == slot for item in entries) == 1):
+                return True
             return select_exact_item(client, selected)
     except Exception:
         return False

@@ -41,7 +41,15 @@ def strike_first(client, frame, target):
             or not _valid(frame) or not _contact(target, frame["player"])):
         return False
     threats = assess_threats(frame["entities"], frame["player"])
-    return len(threats) == 1 and threats[0].entity["id"] == target["id"]
+    if len(threats) == 1:
+        return threats[0].entity["id"] == target["id"]
+    from .stationary_defense import stationary_defense_active
+
+    # After a failed escape, take the ready swing against the original mob.
+    # Do not extend the exception to a shooter, explosive or unknown threat.
+    return (stationary_defense_active(client) and 2 <= len(threats) <= 3
+            and any(t.entity is target for t in threats)
+            and all(t.entity["type"] in CONTACT and not t.always_evade for t in threats))
 
 
 def _pair(frame, creeper, attacker):
