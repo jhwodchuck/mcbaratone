@@ -70,6 +70,14 @@ def _inventory_entries(response: Any) -> list[dict]:
     data = response.get("data", response)
     if not isinstance(data, dict):
         return []
+    from ..inventory_evidence import _carried_slots
+    if any(row.get("complete", True) is not True or row.get("status") in ("error", "failed")
+           or row.get("snapshot_valid", True) is not True or row.get("success") is False
+           or row.get("error") for row in (response, data)):
+        return []
+    if "snapshot_valid" in data or "snapshot_valid" in response:
+        slots = _carried_slots(response)
+        return [item for item in slots or [] if item["count"] > 0]
     return [
         item
         for item in data.get("inventory", [])
@@ -296,9 +304,18 @@ def equip_best_weapon(client: Any, target_type: object = "") -> bool:
             if not acquired:
                 return False
             response = client.transport.dispatch("get_inventory", {})
-            selected = choose_best_weapon(_inventory_entries(response), target_type)
+            data = response.get("data", response)
+            entries = _inventory_entries(response)
+            selected = choose_best_weapon(entries, target_type)
             if selected is None:
                 return False
+            # The fresh snapshot already proves selection. Avoid three extra
+            # bridge calls on every swing while keeping the action lock.
+            slot = data.get("selected_slot")
+            if (data.get("snapshot_valid") is True and type(slot) is int and 0 <= slot <= 8
+                    and type(selected.get("slot")) is int and selected["slot"] == slot
+                    and sum(item.get("slot") == slot for item in entries) == 1):
+                return True
             return select_exact_item(client, selected)
     except Exception:
         return False

@@ -102,3 +102,71 @@ def test_strike_error(fight, monkeypatch, error):
     else:
         assert not fight.run()
         assert fight.calls == ["strike_error"]
+
+
+@pytest.mark.parametrize("other, stationary, expected", [
+    ("zombie", True, True), ("spider", True, True), ("zombie", False, False),
+    ("skeleton", True, False), ("creeper", True, False),
+])
+def test_swarm_opening_only_when_cornered(fight, other, stationary, expected):
+    from baritone_client.common.combat_intent import CombatIntent, combat_intent
+    from baritone_client.common.stationary_defense import fight_without_pursuit
+
+    fight.bomb.update(type="minecraft:" + other, is_aggressive=True, can_see_player=True,
+                      distance=2, position=dict(x=2, y=80, z=0))
+    with combat_intent(fight.client, CombatIntent.for_target(8, purpose="hostile_defense")):
+        def ready(client, target):
+            return policy.strike_first(client, fight.frame, target)
+
+        if stationary:
+            assert fight_without_pursuit(fight.client, ready, fight.mob) is expected
+        else:
+            assert ready(fight.client, fight.mob) is expected
+
+
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_already_selected_sword_needs_only_one_read(wrapped):
+    item = dict(id="minecraft:stone_sword", count=1, damage=7, max_damage=131, slot=3)
+    data = dict(snapshot_valid=True, inventory=[item], selected_slot=3)
+    calls = []
+
+    def dispatch(route, payload):
+        calls.append(route)
+        return {"data": data} if wrapped else data
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert combat.equip_best_weapon(client, "minecraft:zombie")
+    assert calls == ["get_inventory"]
+    data["snapshot_valid"] = False
+    assert not combat.equip_best_weapon(client, "minecraft:zombie")
+    data["snapshot_valid"] = True
+    data["selected_slot"] = 1
+    assert not combat.equip_best_weapon(client, "minecraft:zombie")
+    assert "select_slot" in calls
+
+
+@pytest.mark.parametrize("failure", ["status", "complete", "duplicate", "count"])
+@pytest.mark.parametrize("bad_read", [1, 2, 3])
+def test_invalid_selection_evidence_fails_closed(failure, bad_read):
+    reads = []
+
+    def dispatch(route, payload):
+        if route != "get_inventory":
+            return {}
+        reads.append(route)
+        sword = dict(id="minecraft:stone_sword", count=1, damage=7, max_damage=131, slot=3)
+        data = dict(snapshot_valid=True, inventory=[sword], selected_slot=3 if len(reads) == 3 else 1)
+        if len(reads) == bad_read:
+            if failure == "duplicate":
+                data["inventory"].append(dict(id="minecraft:dirt", count=1, slot=3))
+            elif failure == "count":
+                sword["count"] = True
+            elif failure == "status":
+                return dict(data=data, status="error")
+            else:
+                data["complete"] = False
+        return data
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert not combat.equip_best_weapon(client)
+    assert len(reads) == bad_read
