@@ -244,6 +244,7 @@ def test_deep_exit_proceeds_in_dry_level_legs_with_prep(world, monkeypatch):
     monkeypatch.setattr(egress.navigation, "recovery_goto", navigate)
     assert not egress.recover_to_surface(world, HOME, WALL)
     assert not egress.recover_to_surface(world, HOME, WALL)
+    assert world._pearl_departure_receipt == (-8, 21, -30)
     assert prepared == [(-8, 21, -20), (-8, 21, -25)]
 
 

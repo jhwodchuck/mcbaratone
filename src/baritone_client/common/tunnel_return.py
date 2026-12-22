@@ -128,11 +128,15 @@ def resume_return(client, state, *, ready=None):
         return "tunnel return position unavailable"
     ensure_alive(client, live)
     here = live["cell"]
+    displaced = legacy and rec["return_attempts"] == 5 and here not in spine
+    if displaced and ready is None:
+        # A scheduler probe must leave this choice to the guarded ascent.
+        return None
     if (live.get("dimension") != "minecraft:overworld" or here[1] >= spine[0][1]
-            or not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine)):
+            or (not displaced and not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine))):
         _close_return(rec)
         return None
-    if legacy and (here not in spine or live.get("is_on_ground") is not True
+    if legacy and ((not displaced and here not in spine) or live.get("is_on_ground") is not True
                    or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
         return None
     if legacy and ready is None:
@@ -141,12 +145,22 @@ def resume_return(client, state, *, ready=None):
                 return None
         except MineAbort:
             return "tunnel return start unverified"
+    if displaced:
+        from .tunnel_spur import SpurWalk, plan
+
+        deadline = time.monotonic() + 90
+        route = plan(client, here, spine, deadline)
+        if not route:
+            return None
     if ready is not None and not ready(here):
         return "tunnel return start unverified"
     if legacy:
         # Consume this one extra attempt before taking controls. Only verified
         # progress earns the normal retry budget again.
         _close_return(rec)
+        if displaced:
+            SpurWalk(client, surface_y=spine[0][1], deadline=deadline).walk(here, route)
+            here = route[-1]
         emit_diagnostic("tunnel_return_rearmed", position=here, index=spine.index(here),
                         attempts=rec["return_attempts"])
     if miner.retreat():
