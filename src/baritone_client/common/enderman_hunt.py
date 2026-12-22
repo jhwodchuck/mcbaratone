@@ -210,18 +210,23 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
                  state.custom_data.get("pearl_shelter", {}).get("complete") is True)
         if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
             return None, "await_daylight"
-        if not queue:
-            if local_only:
-                return None, "site_deferred"
+        if not queue and local_only:
+            return None, "site_deferred"
+        # A remote unfinished plan can be missing its whole roof. Only a
+        # builder already there can safely price just the remaining blocks.
+        if not reuse and not local_only and not (queue and queue[0] == saved
+                                                 and pearl_shelter.at_partial_site(client, state)):
             from .inventory import get_inventory
 
             blocks = get_inventory(client)
             available = sum(blocks.get(item, 0) for item in pearl_shelter.MATERIALS)
-            if available < 29:
+            needed = len(tuple(pearl_shelter._build_plan(anchor)))
+            if available < needed:
                 state.custom_data["pearl_build_shortage"] = True
-                hunt.record("shortage", reason=f"need 29 shelter blocks, have {available}")
+                hunt.record("shortage", reason=f"need {needed} shelter blocks, have {available}")
                 return None, "shelter_materials"
             state.custom_data.pop("pearl_build_shortage", None)
+        if not queue:
             seen = pearl_combat.targets(client)
             if seen is None:
                 return None, "scan_unavailable"
@@ -293,6 +298,10 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
                 return center, "ready"
             partial = pearl_shelter.saved_center(state)
             reason = client._pearl_build_stop
+            if reason == "insufficient_blocks":
+                state.custom_data["pearl_build_shortage"] = True
+                hunt.record("shortage", position=goal, reason=reason)
+                return None, "shelter_materials"
             if reason == "await_daylight":
                 return None, reason
             if partial and math.dist(partial, goal) <= 5:
@@ -332,6 +341,33 @@ def _refuge(client, state, hunt, deadline, *, local_only=False):
         visited.add(goal)
         _miss(record, goal)
     return None, "survey_exhausted"
+
+
+def _return_after_survey(client, state, hunt, reason, deadline):
+    """Avoid spending the next retry interval exposed beside a rejected site."""
+    from .food_supply import _base_anchor
+    from .navigation import recovery_goto
+
+    home = _base_anchor(state)
+    if not home or pearl_recovery._pending(client):
+        return
+    here = _position(_live(client))
+    if not 24 < math.dist(here, home) <= 128 or abs(here[1] - home[1]) > 18:
+        return
+    if pearl_shelter.covered(client, here):
+        return
+    timeout = min(90, int(deadline - time.time()))
+    if timeout < 1 or pearl_shelter._safety_failure(client, here, standing_cell=True):
+        hunt.record("return_deferred", position=here, reason=reason)
+        return
+    hunt.record("return_start", position=here, reason=reason)
+    with pearl_shelter.movement_guard(client):
+        moved = recovery_goto(client, *home, radius=3, tolerance=3, timeout=timeout,
+                              route_guard=lambda s: s.get("dimension") == "minecraft:overworld")
+    end = _position(_live(client))
+    arrived = bool(moved and math.dist(end, home) <= 4
+                   and not pearl_shelter._safety_failure(client, end, standing_cell=True))
+    hunt.record("return_home", position=end, reason=reason, success=arrived)
 
 
 def _watch(client, center, hunt, target, deadline):
@@ -429,6 +465,9 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
                 from .pearl_watch_guard import guard_watch
                 with guard_watch(client, center, pearl_shelter.covered):
                     reason = _watch(client, center, hunt, target_count, deadline)
+            elif not local_only and reason in ("shelter_materials", "site_deferred", "no_safe_site",
+                                                "await_daylight", "survey_exhausted"):
+                _return_after_survey(client, state, hunt, reason, deadline)
         final = count_item(client, PEARL)
     except (PlayerDeathDetected, SurvivalRecoveryRequired, ProgressRecoveryRequired,
             IncrementalProgressRequired, PacingHoldRequired) as exc:

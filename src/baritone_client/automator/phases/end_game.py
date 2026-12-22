@@ -178,6 +178,15 @@ class WorldUnlockHandler(PhaseHandler):
             # to provoke an Enderman while naked. Without this the refusal
             # would simply stall the phase at 0 pearls forever.
             from ..pearl_armor import prepare_home_armor
+            # A partial roof can overlap the home storage radius. Keep the
+            # catalog skip but allow the regular daylight restock path.
+            if resume and state.custom_data.get("pearl_build_shortage") is True:
+                from ...common.path_lighting import _read
+                from ...common.pearl_shelter import build_window
+
+                if not build_window(_read(client, "get_state"), starting=True):
+                    raise PacingHoldRequired("shelter restock needs clear daylight")
+                resume = False
             if not prepare_home_armor(client, state):
                 return False
             if resume and not at_partial_site(client, state):
