@@ -218,8 +218,10 @@ def _mine_exit(client, run, anchor, here):
 
     rec = run.custom_data["iron_stockpile"]
 
-    def ready(cell):
-        return cell == here and home_surface.restore_owed_home_route_settings(client) and supported(cell)
+    def ready(cell, *, stair_lip=False):
+        # An overlapping tread is proven separately before guarded recentering.
+        return (cell == here and home_surface.restore_owed_home_route_settings(client)
+                and (stair_lip or supported(cell)))
 
     try:
         detail = resume_return(client, run, ready=ready)
