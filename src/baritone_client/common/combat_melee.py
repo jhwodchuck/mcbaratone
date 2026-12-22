@@ -309,6 +309,17 @@ def _supervise_approach(
     return False
 
 
+def _shield_before_strike(client, snapshot, target, state, shield, opening):
+    """Defer the first shield pulse only for a ready, verified contact strike."""
+    from .contact_defense import strike_first
+
+    if opening and strike_first(client, snapshot, target):
+        api.combat_telemetry.record_combat_action(
+            client, "contact_defense", outcome="strike_first", target=target)
+        return False
+    return _prepare_combat_shield(client, target, state, shield)
+
+
 @_mark_supervised_combat
 def execute_safe_combat(
     client,
@@ -325,9 +336,7 @@ def execute_safe_combat(
     shield = {"checked": False, "ready": False, "blocked_until": 0.0, "refresh_at": 0.0}
 
     def finish(reason: str, result: bool = False) -> bool:
-        api.combat_telemetry.get_combat_telemetry(
-            client
-        ).set_disengagement_reason(reason)
+        api.combat_telemetry.get_combat_telemetry(client).set_disengagement_reason(reason)
         return result
 
     navigation_watchdog = partial(
@@ -442,18 +451,12 @@ def execute_safe_combat(
             client.transport.dispatch("cancel", {})
             return finish("weapon_unavailable")
 
-        from .contact_defense import strike_first
-        if opening and strike_first(client, snapshot, target):
-            api.combat_telemetry.record_combat_action(
-                client, "contact_defense", outcome="strike_first", target=target)
-        else:
-            # Shield any target, including inside 4.5m -- see _prepare_combat_shield.
-            shielding["active"] = _prepare_combat_shield(client, target, state, shield)
-            if shielding["active"] and navigation_watchdog():
-                client.transport.dispatch("cancel", {})
-                return finish(str(intervention["reason"] or "shield_unavailable"))
-
+        shielding["active"] = _shield_before_strike(client, snapshot, target, state, shield, opening)
         opening = False
+        if shielding["active"] and navigation_watchdog():
+            client.transport.dispatch("cancel", {})
+            return finish(str(intervention["reason"] or "shield_unavailable"))
+
         if distance < 4.5:
             if time.monotonic() < shield["blocked_until"]:
                 # The bridge releases use_item on its own.  Wait for that
