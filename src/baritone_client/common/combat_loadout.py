@@ -70,6 +70,14 @@ def _inventory_entries(response: Any) -> list[dict]:
     data = response.get("data", response)
     if not isinstance(data, dict):
         return []
+    from ..inventory_evidence import _carried_slots
+    if any(row.get("complete", True) is not True or row.get("status") in ("error", "failed")
+           or row.get("snapshot_valid", True) is not True or row.get("success") is False
+           or row.get("error") for row in (response, data)):
+        return []
+    if "snapshot_valid" in data or "snapshot_valid" in response:
+        slots = _carried_slots(response)
+        return [item for item in slots or [] if item["count"] > 0]
     return [
         item
         for item in data.get("inventory", [])
@@ -297,9 +305,6 @@ def equip_best_weapon(client: Any, target_type: object = "") -> bool:
                 return False
             response = client.transport.dispatch("get_inventory", {})
             data = response.get("data", response)
-            if any(not isinstance(row, dict) or row.get("error") or row.get("success") is False
-                   or row.get("snapshot_valid", True) is not True for row in (response, data)):
-                return False
             entries = _inventory_entries(response)
             selected = choose_best_weapon(entries, target_type)
             if selected is None:

@@ -143,3 +143,30 @@ def test_already_selected_sword_needs_only_one_read(wrapped):
     data["selected_slot"] = 1
     assert not combat.equip_best_weapon(client, "minecraft:zombie")
     assert "select_slot" in calls
+
+
+@pytest.mark.parametrize("failure", ["status", "complete", "duplicate", "count"])
+@pytest.mark.parametrize("bad_read", [1, 2, 3])
+def test_invalid_selection_evidence_fails_closed(failure, bad_read):
+    reads = []
+
+    def dispatch(route, payload):
+        if route != "get_inventory":
+            return {}
+        reads.append(route)
+        sword = dict(id="minecraft:stone_sword", count=1, damage=7, max_damage=131, slot=3)
+        data = dict(snapshot_valid=True, inventory=[sword], selected_slot=3 if len(reads) == 3 else 1)
+        if len(reads) == bad_read:
+            if failure == "duplicate":
+                data["inventory"].append(dict(id="minecraft:dirt", count=1, slot=3))
+            elif failure == "count":
+                sword["count"] = True
+            elif failure == "status":
+                return dict(data=data, status="error")
+            else:
+                data["complete"] = False
+        return data
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert not combat.equip_best_weapon(client)
+    assert len(reads) == bad_read
