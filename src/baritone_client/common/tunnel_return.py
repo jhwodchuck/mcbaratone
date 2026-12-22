@@ -84,14 +84,24 @@ RETURNED = "tunnel return verified before local work"
 
 
 def legacy_return_due(state):
-    """Only older exhausted returns lacked an explicit terminal flag."""
+    """Recognize old floor failures and pre-fix transient exhaustion only."""
     data = getattr(state, "custom_data", None) or {}
     rec = data.get("iron_stockpile")
     return (data.get("pearl_ascent_pending") is True and isinstance(rec, dict)
-            and "return_pending" not in rec and type(rec.get("return_attempts")) is int
-            and rec["return_attempts"] == 2 and isinstance(rec.get("spine"), list)
+            and type(rec.get("return_attempts")) is int
+            and (("return_pending" not in rec and rec["return_attempts"] == 2)
+                 or (rec.get("return_pending") is False and rec["return_attempts"] == 5
+                     and "return_transient_closed" not in rec))
+            and isinstance(rec.get("spine"), list)
             and type(rec.get("return_best_index")) is int
             and rec["return_best_index"] == len(rec["spine"]))
+
+
+def _close_return(rec):
+    rec["return_pending"] = False
+    # Do not mistake new terminal outcomes for a pre-fix checkpoint.
+    if rec.get("return_attempts") == 5:
+        rec["return_transient_closed"] = True
 
 
 def resume_return(client, state, *, ready=None):
@@ -109,7 +119,7 @@ def resume_return(client, state, *, ready=None):
              and all(isinstance(p, (list, tuple)) for p in raw) else [])
     if (not 2 <= len(spine) <= MAX_TRAIL or not all(_valid_step(a, b) for a, b in zip(spine, spine[1:]))
             or len(set(spine)) != len(spine)):
-        rec["return_pending"] = False
+        _close_return(rec)
         return "tunnel return route invalid"
     miner = TunnelMiner(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
     try:
@@ -120,7 +130,7 @@ def resume_return(client, state, *, ready=None):
     here = live["cell"]
     if (live.get("dimension") != "minecraft:overworld" or here[1] >= spine[0][1]
             or not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine)):
-        rec["return_pending"] = False
+        _close_return(rec)
         return None
     if legacy and (here not in spine or live.get("is_on_ground") is not True
                    or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
@@ -136,8 +146,9 @@ def resume_return(client, state, *, ready=None):
     if legacy:
         # Consume this one extra attempt before taking controls. Only verified
         # progress earns the normal retry budget again.
-        rec["return_pending"] = False
-        emit_diagnostic("tunnel_return_rearmed", position=here, index=spine.index(here))
+        _close_return(rec)
+        emit_diagnostic("tunnel_return_rearmed", position=here, index=spine.index(here),
+                        attempts=rec["return_attempts"])
     if miner.retreat():
         rec.pop("return_pending")
         rec["return_attempts"] = 0
@@ -165,6 +176,6 @@ def resume_return(client, state, *, ready=None):
     rec["return_attempts"] = attempts + 1 if type(attempts) is int and attempts >= 0 else 1
     transient = any(word in miner.stats.retreat_reason for word in ("busy", "hostile mob", "defence", "combat"))
     if legacy or rec["return_attempts"] >= (5 if transient else 2):
-        rec["return_pending"] = False
+        _close_return(rec)
         return "tunnel return exhausted: " + miner.stats.retreat_reason
     return "tunnel return pending: " + miner.stats.retreat_reason
