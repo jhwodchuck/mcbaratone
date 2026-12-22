@@ -1521,8 +1521,11 @@ def defend_or_flee(
         if escaped:
             runtime.hold_recovery(8.0)
             return True
+        from .contact_defense import counter_before_relocation
+        if counter_before_relocation(client, primary, assessments):
+            return True
         tunnel_guard.shield_if_cornered(client, primary, assessments)
-        from .cornered_defense import fight_if_no_escape
+        from .cornered_defense import fight_if_no_escape, handle_non_engageable_escape_failure
         if fight_if_no_escape(
             client, primary, runtime,
             equip_weapon=equip_best_weapon, fight=_fight_defensive_target,
@@ -1532,8 +1535,6 @@ def defend_or_flee(
             # The attacker is still present. Recovery hysteresis after a failed escape made the bot
             # stand still and heal while being hit; retry defense immediately on the next tick.
             return True
-        from .cornered_defense import handle_non_engageable_escape_failure
-
         if handle_non_engageable_escape_failure(
             client,
             primary,
@@ -1543,12 +1544,10 @@ def defend_or_flee(
             fight=_fight_defensive_target,
         ):
             return True
-        # Failed evasion permits in-place last-resort defense, not pursuit.
         print(
             f"DEFENSE: evasion failed {runtime.evade_failures}x against "
             f"{primary.entity.get('type')}; defending in place as a last resort"
         )
-        # Allow adjacent strikes even below the ordinary retreat floor.
         defeated = fight_without_pursuit(
             client,
             _fight_defensive_target,

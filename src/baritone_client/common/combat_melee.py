@@ -345,6 +345,7 @@ def execute_safe_combat(
 
     started_at = time.time()
     approach_failures = 0
+    opening = True
     while time.time() - started_at < max_duration:
         snapshot = api._get_combat_snapshot(
             client,
@@ -441,12 +442,18 @@ def execute_safe_combat(
             client.transport.dispatch("cancel", {})
             return finish("weapon_unavailable")
 
-        # Shield any target, including inside 4.5m -- see _prepare_combat_shield.
-        shielding["active"] = _prepare_combat_shield(client, target, state, shield)
-        if shielding["active"] and navigation_watchdog():
-            client.transport.dispatch("cancel", {})
-            return finish(str(intervention["reason"] or "shield_unavailable"))
+        from .contact_defense import strike_first
+        if opening and strike_first(client, snapshot, target):
+            api.combat_telemetry.record_combat_action(
+                client, "contact_defense", outcome="strike_first", target=target)
+        else:
+            # Shield any target, including inside 4.5m -- see _prepare_combat_shield.
+            shielding["active"] = _prepare_combat_shield(client, target, state, shield)
+            if shielding["active"] and navigation_watchdog():
+                client.transport.dispatch("cancel", {})
+                return finish(str(intervention["reason"] or "shield_unavailable"))
 
+        opening = False
         if distance < 4.5:
             if time.monotonic() < shield["blocked_until"]:
                 # The bridge releases use_item on its own.  Wait for that
