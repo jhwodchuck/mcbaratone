@@ -41,6 +41,15 @@ def watch(monkeypatch):
     monkeypatch.setattr(hunt, "_live", live)
     monkeypatch.setattr(hunt, "count_item", lambda *_: client.pearls)
     monkeypatch.setattr(hunt.pearl_shelter, "covered", lambda *_: w.covered)
+    w.resumes, w.resume = 0, False
+
+    def resume(*_):
+        w.resumes += 1
+        w.safety = w.safety or w.resume
+        return w.resume
+
+    w.real_resume = hunt._resume_watch
+    monkeypatch.setattr(hunt, "_resume_watch", resume)
     monkeypatch.setattr(hunt.pearl_combat, "engage", engage)
     return w
 
@@ -97,3 +106,76 @@ def test_partial_scan_never_reports_zero(watch):
     assert watch.calls == 1 and not watch.engaged
     reason = watch.events[-1][1]["reason"]
     assert "scan unavailable" in reason and "living=" not in reason
+
+
+def test_defended_mob_does_not_cost_the_rest_of_the_night(watch):
+    watch.resume = True
+
+    def advance():
+        if watch.now == 100:
+            watch.safety = False
+        if watch.now == 300:
+            watch.tick = 23500
+
+    watch.advance = advance
+    assert watch.run() == "dawn"
+    assert watch.resumes == 1 and watch.calls == 300
+
+
+def test_repeated_attacks_still_end_the_watch(watch):
+    watch.resume = True
+    watch.advance = lambda: setattr(watch, "safety", False)
+    assert watch.run() == "safety_stop"
+    assert watch.resumes == hunt._MAX_WATCH_RESUMES
+
+
+def test_report_separates_endermen_in_caves_below(watch):
+    below = dict(mob(eid=1, x=10), can_see_player=False)
+    below["position"] = dict(below["position"], y=CENTER[1] - 50)
+    beside = dict(mob(eid=2, x=40), can_see_player=False)
+    watch.client.entities = [below, beside]
+    watch.run(2)
+    report = next(kw["reason"] for action, kw in watch.events if action == "watch")
+    assert "living=2 visible=0 eligible=0 level=1" in report
+
+
+@pytest.fixture
+def returning(watch, monkeypatch):
+    w = watch
+    w.at, w.settled, w.safe, w.pending, w.travel = (CENTER[0] + 5, *CENTER[1:]), True, True, False, "arrived"
+    w.walks = 0
+
+    def travel(*_):
+        w.walks += 1
+        if w.travel == "arrived":
+            w.at = CENTER
+        return w.travel
+
+    monkeypatch.setattr(hunt.time, "monotonic", lambda: w.now, raising=False)
+    monkeypatch.setattr(hunt, "_live", lambda c: dict(block_position=dict(zip("xyz", w.at))))
+    monkeypatch.setattr(hunt, "_travel", travel)
+    monkeypatch.setattr(hunt.defence_walks, "_settle", lambda *_: w.settled)
+    monkeypatch.setattr(hunt.pearl_shelter, "_safe", lambda *_: w.safe)
+    monkeypatch.setattr(hunt.pearl_recovery, "_pending", lambda *_: w.pending)
+    w.again = lambda deadline=100: w.real_resume(
+        w.client, CENTER, SimpleNamespace(record=lambda *a, **k: w.events.append((a[0], k))), deadline)
+    return w
+
+
+def test_walks_back_to_verified_cover(returning):
+    assert returning.again() is True
+    assert returning.walks == 1 and returning.events[-1][0] == "resume_watch"
+
+
+@pytest.mark.parametrize("field,value,walks", [
+    ("settled", False, 0), ("safe", False, 0), ("pending", True, 0), ("at", (900, 70, 0), 0),
+    ("travel", "unsafe", 1), ("covered", False, 1), ("safety", False, 1)])
+def test_any_doubt_ends_the_hunt_instead_of_resuming(returning, field, value, walks):
+    setattr(returning, field, value)
+    assert returning.again() is False
+    assert returning.walks == walks and not returning.events
+
+
+def test_no_resume_after_the_deadline(returning):
+    assert returning.again(deadline=0) is False
+    assert not returning.walks
