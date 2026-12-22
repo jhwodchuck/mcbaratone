@@ -53,7 +53,19 @@ def pace(state, signals, plan):
     anchor = _base_anchor(state)
     home = bool(anchor and pack_upkeep._at_home(signals.position, anchor))
     climbing = not home and state.custom_data.get("pearl_ascent_pending") is True
+    receipt = state.custom_data.pop("pearl_departure_receipt", None)
     if climbing:
+        # A verified level leg through the exclusion zone is real progress.
+        # Require a new outward high water mark to avoid rewarding loops.
+        if (anchor and isinstance(receipt, list) and len(receipt) == 3
+                and all(type(v) is int for v in receipt) and tuple(receipt) == signals.position):
+            radius2 = sum((receipt[i] - anchor[i])**2 for i in (0, 2))
+            best = runtime.get("departure_radius2")
+            if radius2 > 0 and (type(best) is not int or radius2 > best):
+                runtime["departure_radius2"] = radius2
+                runtime.pop(KEY, None)
+                emit_diagnostic("unlock_stall_reset", reason="verified_departure", position=receipt)
+                return plan
         y = signals.position[1]
         previous = runtime.get("ascent_high")
         if type(previous) is not int or previous < y:
@@ -62,6 +74,7 @@ def pace(state, signals, plan):
             return plan
     else:
         runtime.pop("ascent_high", None)
+        runtime.pop("departure_radius2", None)
     if not repairing and count < 3:
         return plan
     strategy = ("resume_ascent" if climbing else "return_for_repair" if not home else

@@ -251,6 +251,7 @@ def _mine_exit(client, run, anchor, here):
 
 def recover_to_surface(client, anchor, bounds, run=None) -> bool:
     """Require a known exclusion zone, dry surface stand and confirmed stop."""
+    client._pearl_departure_receipt = None
     here = goal = None
 
     def finish(reason, success=False):
@@ -346,6 +347,7 @@ def recover_to_surface(client, anchor, bounds, run=None) -> bool:
                     if climbing:
                         return finish("climb_waypoint")
                     visited = getattr(client, "_pearl_departure_visited", ())
+                    client._pearl_departure_receipt = here
                     client._pearl_departure_visited = (*visited, start)[-32:]
                     return finish("outside_waypoint" if _outside(here, anchor, bounds)
                                   else "departure_waypoint")

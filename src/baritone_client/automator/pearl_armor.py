@@ -274,6 +274,10 @@ def prepare_home_armor(client, state):
         state.custom_data["pearl_ascent_pending"] = True
         context = (state,) if returning else ()
         if not recover_to_surface(client, anchor, wall_bounds(state), *context):
+            receipt = getattr(client, "_pearl_departure_receipt", None)
+            if receipt is not None:
+                state.custom_data["pearl_departure_receipt"] = list(receipt)
+                client._pearl_departure_receipt = None
             return False
         here = _fresh_safe_position(client, require_grounded=True)
         if here is None or anchor[1] - here[1] >= 16:

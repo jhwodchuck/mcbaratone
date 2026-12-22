@@ -165,7 +165,7 @@ def _position(snapshot: Mapping[str, Any]) -> Tuple[int, int, int]:
     try:
         return (
             int(float(raw.get("x", 0) or 0)),
-            int(float(raw.get("y", 64) or 64)),
+            int(float(raw.get("y", 64))),
             int(float(raw.get("z", 0) or 0)),
         )
     except (TypeError, ValueError):
