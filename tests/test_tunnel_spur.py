@@ -87,3 +87,113 @@ def test_malformed_view_never_grants_a_step(recovery, monkeypatch, voxel):
     monkeypatch.setattr(tunnel_spur, "_read", lambda *a, **kw: {"voxels": [voxel]})
     assert tunnel_return.resume_return(recovery.client, recovery.run, ready=lambda _: True) is None
     assert not recovery.moves
+
+
+def _edge(recovery, monkeypatch):
+    client = recovery.client
+    recovery.record.update(return_pending=False, return_attempts=6, return_transient_closed=True,
+                           return_best_index=len(ROUTE))
+    client.pos = (9, 62, 0)
+    client.state_extra.update(position=dict(x=9.17, y=62., z=.7),
+                              velocity=dict(x=0., y=-.078, z=0.), fall_distance=0)
+    original = client.transport.dispatch
+    place = {"allowPlace": "true"}
+
+    def dispatch(name, params):
+        if name == "settings":
+            key = params.get("get") or params.get("set")
+            if key == "allowPlace":
+                if "set" in params:
+                    place[key] = params["value"]
+                return dict(key=key, value=place[key])
+            return dict(original(name, params), key=key)
+        return original(name, params)
+
+    monkeypatch.setattr(client.transport, "dispatch", dispatch)
+    goto = client.goto
+
+    def walk(player, x, y, z, **opts):
+        assert tunnel_work.active(client) and client.allow_break == "false"
+        if (x, y, z) == ROUTE[8]:
+            assert place["allowPlace"] == "false"
+        client.state_extra.update(position=dict(x=x + .5, y=y, z=z + .5))
+        return goto(player, x, y, z, **opts)
+
+    monkeypatch.setattr(client, "goto", walk)
+
+
+def test_closed_ascent_resumes_once_from_verified_overlap(recovery, monkeypatch):
+    _edge(recovery, monkeypatch)
+    assert tunnel_return.resume_return(recovery.client, recovery.run) is None
+    assert recovery.go()
+    assert recovery.moves == list(reversed(ROUTE[:9]))
+    assert recovery.client.pos == HOME and not recovery.client.dug
+
+
+@pytest.mark.parametrize("fault", ["no_overlap", "moving", "falling", "missing_upper",
+                                   "missing_lower", "wet", "headroom", "stale"])
+def test_unverified_edges_never_authorize_movement(recovery, monkeypatch, fault):
+    _edge(recovery, monkeypatch)
+    client = recovery.client
+    if fault == "no_overlap":
+        client.state_extra["position"]["x"] = 9.31
+    if fault == "moving":
+        client.state_extra["velocity"]["x"] = .5
+    if fault == "falling":
+        client.state_extra["is_on_ground"] = False
+    if fault == "missing_upper":
+        client.blocks.pop((8, 61, 0))
+    if fault == "missing_lower":
+        client.blocks.pop((9, 60, 0))
+    if fault == "wet":
+        client.blocks[9, 61, 0] = "minecraft:water"
+    if fault == "headroom":
+        client.blocks[9, 63, 0] = "minecraft:stone"
+    if fault == "stale":
+        recovery.record["return_edge_checked"] = True
+        assert not tunnel_return.legacy_return_due(recovery.run)
+        return
+    assert not recovery.go()
+    assert not recovery.moves
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_failed_recenter_never_targets_lower_step(recovery, monkeypatch, pending):
+    _edge(recovery, monkeypatch)
+    if pending:
+        recovery.record.update(return_pending=True, return_best_index=8, return_attempts=0)
+    monkeypatch.setattr(recovery.client, "goto", lambda *a, **kw: True)
+    assert not recovery.go()
+    assert recovery.moves == [ROUTE[8]]
+    assert not recovery.record.get("return_pending")
+    assert not tunnel_return.legacy_return_due(recovery.run)
+
+
+def test_defense_advance_credits_supported_edge_only_once(recovery, monkeypatch):
+    _edge(recovery, monkeypatch)
+    recovery.record.update(return_pending=True, return_attempts=1)
+    recovery.client.pos = ROUTE[15]
+
+    def displaced(miner):
+        recovery.client.pos = (9, 62, 0)
+        miner.stats.retreat_reason = "defence"
+        return False
+
+    monkeypatch.setattr(tunnel_spur.TunnelMiner, "retreat", displaced)
+    assert not recovery.go()
+    assert recovery.record["return_best_index"] == 8
+    assert recovery.record["return_attempts"] == 0
+    recovery.client.pos = ROUTE[15]
+    assert not recovery.go()
+    assert recovery.record["return_attempts"] == 1
+
+
+
+@pytest.mark.parametrize("on_route", [False, True])
+def test_closed_return_can_also_resume_with_normal_support(recovery, on_route):
+    spur(recovery, 1)
+    if on_route:
+        recovery.client.pos = ROUTE[8]
+    recovery.record.update(return_attempts=6, return_transient_closed=True)
+    assert recovery.go()
+    assert recovery.client.pos == HOME and not recovery.client.dug

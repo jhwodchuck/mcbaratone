@@ -84,14 +84,16 @@ RETURNED = "tunnel return verified before local work"
 
 
 def legacy_return_due(state):
-    """Recognize old floor failures and pre-fix transient exhaustion only."""
+    """Recognize exhausted checkpoints before floor, threat and landing fixes."""
     data = getattr(state, "custom_data", None) or {}
     rec = data.get("iron_stockpile")
     return (data.get("pearl_ascent_pending") is True and isinstance(rec, dict)
             and type(rec.get("return_attempts")) is int
             and (("return_pending" not in rec and rec["return_attempts"] == 2)
                  or (rec.get("return_pending") is False and rec["return_attempts"] == 5
-                     and "return_transient_closed" not in rec))
+                     and "return_transient_closed" not in rec)
+                 or (rec.get("return_pending") is False and rec["return_attempts"] == 6
+                     and rec.get("return_transient_closed") is True and "return_edge_checked" not in rec))
             and isinstance(rec.get("spine"), list)
             and type(rec.get("return_best_index")) is int
             and rec["return_best_index"] == len(rec["spine"]))
@@ -102,6 +104,8 @@ def _close_return(rec):
     # Do not mistake new terminal outcomes for a pre-fix checkpoint.
     if rec.get("return_attempts") == 5:
         rec["return_transient_closed"] = True
+    if rec.get("return_attempts") in (5, 6):
+        rec["return_edge_checked"] = True
 
 
 def resume_return(client, state, *, ready=None):
@@ -128,6 +132,11 @@ def resume_return(client, state, *, ready=None):
         return "tunnel return position unavailable"
     ensure_alive(client, live)
     here = live["cell"]
+    from .tunnel_spur import SpurWalk, anchor, plan, recenter
+
+    interrupted = legacy and rec["return_attempts"] == 6
+    if interrupted and ready is None:
+        return None
     displaced = legacy and rec["return_attempts"] == 5 and here not in spine
     if displaced and ready is None:
         # A scheduler probe must leave this choice to the guarded ascent.
@@ -136,7 +145,14 @@ def resume_return(client, state, *, ready=None):
             or (not displaced and not any(sum(abs(a-b) for a, b in zip(here, step)) <= 8 for step in spine))):
         _close_return(rec)
         return None
-    if legacy and ((not displaced and here not in spine) or live.get("is_on_ground") is not True
+    landing = anchor(client, live, spine) if interrupted or (not legacy and here not in spine) else None
+    if interrupted and (not landing or len(spine) - 1 - landing[0] < 4):
+        _close_return(rec)
+        return "interrupted tunnel return position unverified"
+    edge = landing and landing[1]
+    if edge and ready is None:
+        return None
+    if legacy and ((not displaced and not interrupted and here not in spine) or live.get("is_on_ground") is not True
                    or live.get("is_pathing") is not False or live.get("path_calculating") is not False):
         return None
     if legacy and ready is None:
@@ -146,19 +162,25 @@ def resume_return(client, state, *, ready=None):
         except MineAbort:
             return "tunnel return start unverified"
     if displaced:
-        from .tunnel_spur import SpurWalk, plan
-
         deadline = time.monotonic() + 90
         route = plan(client, here, spine, deadline)
         if not route:
             return None
-    if ready is not None and not ready(here):
+    if ready is not None and not (ready(here, stair_lip=True) if edge else ready(here)):
         return "tunnel return start unverified"
-    if legacy:
-        # Consume this one extra attempt before taking controls. Only verified
-        # progress earns the normal retry budget again.
+    if legacy or edge:
+        # An interrupted recenter must not start an endless stream of goals.
         _close_return(rec)
-        if displaced:
+    if edge:
+        recenter(SpurWalk(client, surface_y=spine[0][1], deadline=time.monotonic() + 20), spine, landing[0])
+        here = spine[landing[0]]
+        if not legacy:
+            rec["return_pending"] = True
+    if legacy:
+        if interrupted and here not in spine:
+            route = [spine[landing[0]]]
+            deadline = time.monotonic() + 20
+        if displaced or (interrupted and here not in spine):
             SpurWalk(client, surface_y=spine[0][1], deadline=deadline).walk(here, route)
             here = route[-1]
         emit_diagnostic("tunnel_return_rearmed", position=here, index=spine.index(here),
@@ -178,11 +200,12 @@ def resume_return(client, state, *, ready=None):
         best = len(spine)
     if here in spine:
         best = min(best, spine.index(here))
-    if (stop["cell"] in spine and spine.index(stop["cell"]) < best
-            and stop.get("is_on_ground") is True and stop.get("is_pathing") is False
-            and stop.get("path_calculating") is False and stop["dimension"] == "minecraft:overworld"):
+    reached = anchor(client, stop, spine)
+    if landing and stop["cell"] not in spine:
+        best = min(best, landing[0])
+    if reached and best - reached[0] >= (1 if stop["cell"] in spine else 4):
         rec["return_pending"] = True
-        rec["return_best_index"] = spine.index(stop["cell"])
+        rec["return_best_index"] = reached[0]
         rec["return_attempts"] = 0
         return "tunnel return advanced: " + miner.stats.retreat_reason
     # A permanently broken route must not trap the scheduler in endless retries.

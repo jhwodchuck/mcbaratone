@@ -264,3 +264,19 @@ def test_compact_history_preserves_bounded_recovery_evidence(tmp_path, monkeypat
     assert pack["attempted"] == [[1, 2, 3]] and not pack["refused"] and len(pack["full"]) == 12
     assert gear["missing"] == {"minecraft:iron_boots": 4}
     assert kit["missing"] == {"picks": 1, "planks": 4, "minecraft:stick": 2}
+
+def test_old_synthetic_height_is_replaced_once_even_across_reload(world):
+    data = world.state.custom_data
+    data["pearl_ascent_pending"] = True
+    runtime = data.setdefault("adaptive_scheduler", {})
+    runtime["ascent_high"] = 64
+    world.signals = replace(world.signals, position=(5, 12, 9))
+    fail(world, 9)
+    assert world.decide().objective is world.obj
+    assert "ascent_high" not in runtime
+    assert runtime["observed_ascent_high"] == 12
+    fail(world)
+    world.scheduler.state = _state(data.copy())
+    assert world.decide().role_hold
+    world.signals = replace(world.signals, position=(5, 13, 9))
+    assert world.decide().objective is world.obj

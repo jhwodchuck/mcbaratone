@@ -53,6 +53,8 @@ def pace(state, signals, plan):
     anchor = _base_anchor(state)
     home = bool(anchor and pack_upkeep._at_home(signals.position, anchor))
     climbing = not home and state.custom_data.get("pearl_ascent_pending") is True
+    # Old checkpoints recorded Y=0 as 64. Rebaseline once after the upgrade.
+    runtime.pop("ascent_high", None)
     receipt = state.custom_data.pop("pearl_departure_receipt", None)
     if climbing:
         # A verified level leg through the exclusion zone is real progress.
@@ -67,13 +69,13 @@ def pace(state, signals, plan):
                 emit_diagnostic("unlock_stall_reset", reason="verified_departure", position=receipt)
                 return plan
         y = signals.position[1]
-        previous = runtime.get("ascent_high")
+        previous = runtime.get("observed_ascent_high")
         if type(previous) is not int or previous < y:
-            runtime["ascent_high"] = y
+            runtime["observed_ascent_high"] = y
             runtime.pop(KEY, None)
             return plan
     else:
-        runtime.pop("ascent_high", None)
+        runtime.pop("observed_ascent_high", None)
         runtime.pop("departure_radius2", None)
     if not repairing and count < 3:
         return plan

@@ -1,14 +1,15 @@
 """Keep mine defense within reach and shield when terrain prevents escape."""
 
 import math
+import time
 
 from . import combat_telemetry, tunnel_work
 from .airborne_threat_confirmation import _complete, _number, _vector
 from .combat_action import dispatch_held_item_use, exclusive_combat_action
 from .combat_loadout import equip_expedition_shield
-from .defense import AttackStyle, DefenseDecision, DefenseMode
+from .defense import AttackStyle, DefenseDecision, DefenseMode, assess_threats
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
-from .tunnel_travel_defense import _CURRENT_STEP, _player_failure
+from .tunnel_travel_defense import _CURRENT_STEP, _player_failure, _stationary_occluded_creeper
 
 _SHOOTERS = {"skeleton", "stray", "bogged", "pillager"}
 _PROJECTILES = {"arrow", "spectral_arrow", "trident"}
@@ -64,7 +65,74 @@ def incidental(client, snapshot, assessments, target):
             and math.hypot(vx, vz) <= 0.05 and -0.1 <= vy <= 0.05)
 
 
+def _hidden_creeper(frame, mob_id):
+    """Require the corridor's occlusion proof and a complete, slow stair step."""
+    from .tunnel_miner import HOSTILE_RADIUS
+
+    if (not _complete(frame) or frame["radius"] != 16 or frame.get("error")
+            or frame.get("serialization_errors") or frame.get("complete") is False
+            or frame.get("snapshot_valid") is False or frame.get("success") is False):
+        return None
+    player = frame["player"]
+    here = _vector(player.get("position"))
+    velocity = _vector(player.get("velocity"))
+    fall = _number(player.get("fall_distance"))
+    if (not here or not velocity or tuple(map(math.floor, here)) != _vector(player.get("block_position"))
+            or type(player.get("entity_id")) is not int or type(player.get("is_on_ground")) is not bool
+            or player.get("dimension") != "minecraft:overworld" or player.get("is_dead") is not False
+            or player.get("on_fire") is not False or player.get("eyes_in_water") is not False
+            or not 16 <= (_number(player.get("health")) or 0) <= 20
+            or fall is None or not 0 <= fall <= 1.0 or not -0.7 <= velocity[1] <= 0.6
+            or math.hypot(velocity[0], velocity[2]) > 0.65):
+        return None
+    matches = [e for e in frame["entities"] if e["id"] == mob_id]
+    if len(matches) != 1:
+        return None
+    mob = matches[0]
+    if (not _stationary_occluded_creeper(mob, player)
+            or any(mob.get(k) is not None for k in ("target_type", "target_uuid"))
+            or mob.get("hostile", False) is not False
+            or not HOSTILE_RADIUS < mob["distance"] <= frame["radius"]
+            or not HOSTILE_RADIUS < math.dist(here, _vector(mob["position"])) <= frame["radius"]
+            or any(t.entity is not mob for t in assess_threats(frame["entities"], player))):
+        return None
+    return mob
+
+
+def _confirm_occlusion(client, snapshot, primary):
+    """Ambient defense has no hop context. Check again before cancelling a walk."""
+    if (primary.entity_type != "creeper" or not tunnel_work.active(client)
+            or _CURRENT_STEP.get() is not None):
+        return False
+    try:
+        mob = _hidden_creeper(snapshot, primary.entity.get("id"))
+        if mob is None:
+            return False
+        time.sleep(0.06)
+        fresh = client.transport.dispatch("get_combat_snapshot", {"radius": 16})
+        if not _complete(fresh) or not 0 < fresh["tick"] - snapshot["tick"] <= 10:
+            return False
+        from .combat import ensure_alive
+
+        player = fresh["player"]
+        ensure_alive(client, player)
+        seen = _hidden_creeper(fresh, mob["id"])
+        old = snapshot["player"]
+        return (seen is not None and seen.get("uuid") == mob.get("uuid")
+                and player["entity_id"] == old["entity_id"] and player["health"] >= old["health"]
+                and math.dist(_vector(old["position"]), _vector(player["position"])) <= 2
+                and math.dist(_vector(mob["position"]), _vector(seen["position"])) <= 0.1
+                and tunnel_work.active(client))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False
+
+
 def hold_corridor(client, decision, snapshot, assessments):
+    if (decision.mode is DefenseMode.EVADE and len(assessments) == 1 and decision.primary is not None
+            and _confirm_occlusion(client, snapshot, decision.primary)):
+        return DefenseDecision(DefenseMode.ALERT, "confirmed hidden creeper outside mining radius", decision.primary)
     if (decision.mode is DefenseMode.ENGAGE and decision.primary is not None
             and incidental(client, snapshot, assessments, decision.primary.entity)):
         return DefenseDecision(DefenseMode.ALERT, "idle melee mob outside mining radius", decision.primary)
