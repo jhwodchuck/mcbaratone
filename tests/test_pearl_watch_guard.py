@@ -115,7 +115,7 @@ def test_watch_publishes_after_verified_arrival_and_clears_on_interrupt(monkeypa
         assert not incidental(watch.client, watch.frame)
         return CENTER, "ready"
 
-    def observe(*_):
+    def observe(*_, **__):
         assert incidental(watch.client, watch.frame)
         raise PlayerDeathDetected("interrupted watch")
 
