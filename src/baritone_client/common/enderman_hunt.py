@@ -27,6 +27,12 @@ _ENDERMAN_MIN_FOOD = 18
 _MAX_BUILD_HOLDS = 3
 # One full 11,000-tick hunting window at 20 TPS, even if the world clock stalls.
 _MAX_NIGHT_WATCH = 550
+# One mob reaching the canopy must not cost the rest of the night, but a site
+# that keeps being attacked must still be abandoned.
+_MAX_WATCH_RESUMES = 6
+_MAX_RESUME_DISTANCE = 32
+# Endermen in caves below the canopy never gain line of sight to the watch.
+_LEVEL_BAND = 16
 
 
 def _enderman_safety_tick(client) -> bool:
@@ -370,16 +376,54 @@ def _return_after_survey(client, state, hunt, reason, deadline):
     hunt.record("return_home", position=end, reason=reason, success=arrived)
 
 
+def _resume_watch(client, center, hunt, deadline):
+    """Return to verified cover after a defense. Any doubt still ends the hunt."""
+    remaining = deadline - time.time()
+    if remaining < 1 or pearl_recovery._pending(client):
+        return False
+    if not defence_walks._settle(
+            client, time.monotonic() + min(defence_walks.SETTLE_SECONDS, remaining)):
+        return False
+    here = _position(_live(client))
+    if here != center:
+        if math.dist(here, center) > _MAX_RESUME_DISTANCE or not pearl_shelter._safe(client, here):
+            return False
+        if _travel(client, center, hunt, deadline) != "arrived":
+            return False
+    if not _enderman_safety_tick(client) or _position(_live(client)) != center:
+        return False
+    if not pearl_shelter.covered(client, center):
+        return False
+    hunt.record("resume_watch", position=center, reason="defense settled")
+    return True
+
+
 def _watch(client, center, hunt, target, deadline):
     last_seen = {}
+    resumes = 0
+
+    def resume():
+        nonlocal resumes
+        if resumes >= _MAX_WATCH_RESUMES:
+            return False
+        resumes += 1
+        return _resume_watch(client, center, hunt, deadline)
+
     night_start = None
     next_report = 0
-    living, visible, eligible = set(), set(), set()
+    living, level, visible, eligible = set(), set(), set(), set()
     while time.time() < deadline:
         if not _enderman_safety_tick(client):
+            if resume():
+                continue
             return "safety_stop"
         live = _live(client)
-        if _position(live) != center or not pearl_shelter.covered(client, center):
+        if _position(live) != center:
+            # The ambient defense thread can also move the player off the center.
+            if resume():
+                continue
+            return "cover_lost"
+        if not pearl_shelter.covered(client, center):
             return "cover_lost"
         pearls = count_item(client, PEARL)
         if pearls >= target:
@@ -409,13 +453,16 @@ def _watch(client, center, hunt, target, deadline):
             return "scan_unavailable"
         nearby, seen = scan
         living.update(e["uuid"] for e in nearby)
+        level.update(e["uuid"] for e in nearby if abs(e["position"]["y"] - center[1]) <= _LEVEL_BAND)
         visible.update(e["uuid"] for e in nearby if e["can_see_player"])
         eligible.update(e["uuid"] for e in seen)
         if now >= next_report:
             hunt.record("watch", position=center, pearls=pearls, health=live["health"],
                         reason=(f"night tick {tick}, distinct Endermen within 60m since last report: "
-                                f"living={len(living)} visible={len(visible)} eligible={len(eligible)}"))
+                                f"living={len(living)} visible={len(visible)} eligible={len(eligible)} "
+                                f"level={len(level)}"))
             living.clear()
+            level.clear()
             visible.clear()
             eligible.clear()
             next_report = now + 60
