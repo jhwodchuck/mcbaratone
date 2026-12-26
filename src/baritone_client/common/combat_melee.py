@@ -6,6 +6,7 @@ from functools import partial, wraps
 from . import combat as api
 from .combat_action import dispatch_held_item_use, exclusive_combat_action
 from .stationary_defense import approach_seconds, stationary_pursuit_refused
+from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 # Cover one blaze fireball volley without delaying every sword swing by nearly
 # two seconds. Live Bot16 reduced a blaze to 2 HP, then died because the old
@@ -72,6 +73,8 @@ def _prepare_shield(client) -> bool:
                 client.transport.dispatch("get_inventory", {})
             )
             return _has_shield(refreshed.get("offhand"))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception as exc:
         print(f"COMBAT: shield preparation failed: {exc}")
         return False
@@ -103,13 +106,37 @@ def _verified_shield_hold(result) -> bool:
     """Require bridge proof that the offhand shield began its held use."""
     data = _inventory_payload(result)
     return bool(
-        isinstance(data, dict)
+        isinstance(result, dict)
+        and not result.get("error")
+        and not data.get("error")
         and data.get("holding") is True
         and data.get("hand") == "OFF_HAND"
         and data.get("active_hand") == "OFF_HAND"
         and data.get("held_item") == "minecraft:shield"
         and data.get("is_using_item") is True
     )
+
+
+def _shielded_blaze_allowed(client, snapshot, target_id) -> bool:
+    from .combat_loadout import expedition_shield_status
+    from .inventory import has_durable_full_armor
+    from .tactical_guard import _number, complete_tactical_snapshot
+
+    if not complete_tactical_snapshot(snapshot):
+        return False
+    player = snapshot["player"]
+    api.ensure_alive(client, player)
+    health = player.get("health")
+    if not _number(health) or health < 12 or player.get("armor_count") != 4:
+        return False
+    threats = api.assess_threats(snapshot["entities"], player)
+    if any(threat.entity_type != "blaze" for threat in threats):
+        return False
+    close = [threat for threat in threats if threat.distance <= 10]
+    if not 1 <= len(close) <= 2 or not any(t.entity.get("id") == target_id for t in close):
+        return False
+    shield = expedition_shield_status(client)
+    return bool(shield and shield[0] and has_durable_full_armor(client, minimum_remaining=16))
 
 
 def _boss_attack_authorized(client, target, state) -> bool:
@@ -228,9 +255,17 @@ def _supervise_approach(
     intervention,
     shielding,
     shield,
+    shielded_blaze=False,
 ) -> bool:
     """Keep target approaches survival-aware and sensitive to new threats."""
-    state = client.transport.dispatch("get_state", {})
+    if shielded_blaze:
+        snapshot = api._get_combat_snapshot(client, radius=max(30, tracking_radius))
+        if not _shielded_blaze_allowed(client, snapshot, target_id):
+            intervention["reason"] = "shielded_blaze_conditions_lost"
+            return True
+        state = snapshot["player"]
+    else:
+        state = client.transport.dispatch("get_state", {})
     api.note_gold(client, {"player": state})  # a calm piglin must not abort the approach
     api.ensure_alive(client, state)
     health = float(state.get("health", 20.0) or 0)
@@ -329,6 +364,8 @@ def execute_safe_combat(
     abort_on_other_hostiles: bool,
     tracking_radius: int,
     no_retreat: bool,
+    *,
+    shielded_blaze: bool = False,
 ) -> bool:
     """Fight one target while preserving survival and truthful outcomes."""
     intervention = {"reason": None}
@@ -350,6 +387,7 @@ def execute_safe_combat(
         intervention=intervention,
         shielding=shielding,
         shield=shield,
+        shielded_blaze=shielded_blaze,
     )
 
     started_at = time.time()
@@ -360,6 +398,9 @@ def execute_safe_combat(
             client,
             radius=max(30, tracking_radius),
         )
+        if shielded_blaze and not _shielded_blaze_allowed(client, snapshot, target_id):
+            client.transport.dispatch("cancel", {})
+            return finish("shielded_blaze_conditions_lost")
         if snapshot is not None:
             state = snapshot.get("player", {})
             entities = snapshot.get("entities", [])
@@ -430,7 +471,7 @@ def execute_safe_combat(
         # Tunnel bow shots already went through the bounded EVADE policy.
         if api.tunnel_guard.active(client) and not 0 <= distance < 4.5:
             return finish("tunnel_pursuit_refused")
-        if distance >= 7.0 and _is_ranged_target(target, state):
+        if not shielded_blaze and distance >= 7.0 and _is_ranged_target(target, state):
             from .combat_ranged import fire_best_ranged_attack, ranged_attack_in_flight
 
             if ranged_attack_in_flight(client) or fire_best_ranged_attack(
@@ -453,6 +494,9 @@ def execute_safe_combat(
 
         shielding["active"] = _shield_before_strike(client, snapshot, target, state, shield, opening)
         opening = False
+        if shielded_blaze and not shielding["active"]:
+            client.transport.dispatch("cancel", {})
+            return finish("shield_unavailable")
         if shielding["active"] and navigation_watchdog():
             client.transport.dispatch("cancel", {})
             return finish(str(intervention["reason"] or "shield_unavailable"))
@@ -464,8 +508,19 @@ def execute_safe_combat(
                 # the first melee swing after the approach completes.
                 time.sleep(0.05)
                 continue
+            if shielded_blaze:
+                fresh = api._get_combat_snapshot(client, radius=max(30, tracking_radius))
+                if not _shielded_blaze_allowed(client, fresh, target_id):
+                    client.transport.dispatch("cancel", {})
+                    return finish("shielded_blaze_conditions_lost")
+                state = fresh["player"]
+                target = next(entity for entity in fresh["entities"] if entity["id"] == target_id)
+                if target.get("distance", 999) >= 4.5:
+                    continue
             try:
                 result = execute_melee_strike(client, target, state)
+            except (PlayerDeathDetected, SurvivalRecoveryRequired):
+                raise
             except Exception as exc:
                 if "entity not found" in str(exc).lower():
                     return finish("target_unobserved")

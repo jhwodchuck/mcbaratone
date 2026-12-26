@@ -119,3 +119,80 @@ controller run directory. The report correlates `pearl_hunt_start`,
 and `pearl_recovery` in job history for construction or descent refusals.
 A sighting, an attack and a verified kill are separate from an inventory
 gain. Unfinished attempts and unreadable final counts have no measured yield.
+
+## Close contact
+
+When any assessed melee threat is within 2.8 blocks, optional bow, cover
+and guard tactics yield to the existing close defense and escape routines.
+This includes a secondary attacker when the primary threat is a creeper.
+The existing checks for a ready stationary strike, safe target identity and
+group size still apply. A crowded encounter never grants pursuit permission.
+
+## Tactical action selection
+
+The tactical director builds on the shared defense decision; it does not
+replace its threat classifier or authorize offensive objectives. It records
+strategy selection, attempted actions, and their outcomes separately. A mob
+profile orders candidate interventions; each action independently checks
+fresh evidence and may decline. A clean pre-action refusal permits fallback;
+an uncertain action ends the tick so subsequent tactics use a new observation. Unknown, boss, or otherwise unsupported
+threats retain the established conservative evasion and recovery behavior.
+
+- **Melee and shielded approach:** retain supervised targeting, cooldowns,
+  retreat thresholds, and the isolated-blaze exception. The latter is bounded
+  by live health, equipment and additional-threat checks during the fight.
+- **Ranged:** ordinary ranged defense retains its range, armor, health and
+  arrow budgets. An isolated flying target (blaze or ghast) may be shot from
+  range, but the bot does not pursue its drops through unverified terrain.
+- **Shield guard:** a short, exclusive offhand hold is available only for
+  qualified blockable threats. It requires measured equipment, safe footing,
+  fresh threat evidence and post-intervention observation; it does not
+  establish that projectile damage was blocked.
+- **Cover:** a one-block same-level step behind observed full terrain is
+  available for an isolated visible ranged attacker. The route uses restricted
+  movement settings (no breaking, placing, sprinting, parkour or falling),
+  requires safe support and clear foot/head space, and verifies arrival and
+  lost line of sight. This is not general terrain planning or a shelter builder.
+- **Escape and cornered defense:** preserve the existing conservative fallback
+  when an intervention is ineligible, unsuccessful, or unverified. A successful
+  short intervention is not proof that the encounter ended.
+
+Equipment upkeep favors durable carried combat equipment; an emergency melee
+weapon can still be used when no durable alternative exists. Shield replacement
+uses verified carried ingredients and observes the resulting shield. Bow upkeep
+uses measured durability rather than merely counting bows.
+
+### Interrupted routes
+
+A supervised three-dimensional coordinate route or Nether travel route can
+replan its original goal once after a canonical defense interruption and only while its original
+deadline remains open. A fresh, complete observation must establish the same
+world/player scope, healthy and fed grounded footing, bounded displacement,
+no active path or nearby assessed threats, and applicable route guards.
+Column-only chat goals and custom defense callbacks remain abort-only. Fortress
+travel also requires confirmed cancellation of the previous path under its
+exclusive input owner. A resumed
+dispatch requires an acknowledged new goal identity; it is not arrival or
+objective completion, and never resumes arbitrary mining, crafting, building,
+or inventory mutations. Those callers still own their task postconditions.
+
+### Measuring tactics
+
+The offline report exposes `tactical_strategy_outcomes`,
+`observed_tactical_strategy_switches`, and the observed route interruption
+transitions and lifecycles. Selections, attempts, handled actions, verified
+outcomes and failures are distinct; do not infer kills or prevented damage
+from a handled action. An interruption may be abandoned, resumed, or open in
+a partial journal. A resume is evidence that a route was replanned, not that
+it ultimately reached its goal. This report supports before/after comparisons
+without interpreting missing data as success.
+
+
+To investigate delayed responses, compare `observed_close_contacts` with
+`contacts_with_acknowledged_swing`. A contact starts at the first defensive
+decision showing a spider, cave spider, zombie or husk within 2.8 blocks,
+once per session, encounter and mob UUID. `max_observed_contact_to_swing_s`
+measures the longest delay to the first matching bridge-acknowledged melee
+swing in the observed window. A swing can miss. An entry in
+`contacts_without_observed_swing` can reflect a deliberate escape or a
+partial capture. Missing identities are excluded.

@@ -13,6 +13,7 @@ from __future__ import annotations
 from math import hypot
 from typing import Any, Optional, Tuple
 
+from ..common.combat_loadout import BOW_RESERVE_USES, choose_combat_bow
 from .local_opportunity import LocalOpportunity, OpportunityKind
 
 BOW = "minecraft:bow"
@@ -23,7 +24,7 @@ FLINT = "minecraft:flint"
 STICK = "minecraft:stick"
 SCORE = 165
 #: A bow nearer breaking than this is replaced before it fails mid-fight.
-BOW_MIN_USES = 24
+BOW_MIN_USES = BOW_RESERVE_USES
 #: Restock below this many arrows, by up to ``ARROW_BATCHES`` crafts of four.
 ARROW_MIN = 16
 ARROW_BATCHES = 4
@@ -42,12 +43,19 @@ def _carried(client: Any, item_id: str) -> int:
 
 
 def has_durable_bow(client: Any) -> bool:
-    from ..common.combat_loadout import remaining_durability
+    return choose_combat_bow(_entries(client), durable=True) is not None
 
-    return any(
-        i.get("id") == BOW and (remaining_durability(i) is None or remaining_durability(i) > BOW_MIN_USES)
-        for i in _entries(client)
-    )
+
+def _needs_bow(client: Any) -> bool:
+    from .weapon_upkeep import observed_entries
+
+    entries = observed_entries(client)
+    if entries is None:
+        return False
+    if any(entry.get("id") == BOW and "max_damage" not in entry and "damage" not in entry
+           for entry in entries):
+        return False  # Legacy inventory cannot prove a carried bow needs replacement.
+    return choose_combat_bow(entries, durable=True) is None
 
 
 def banked(client: Any, state: Any, item_id: str) -> int:
@@ -72,7 +80,7 @@ def banked(client: Any, state: Any, item_id: str) -> int:
 
 def kit_needs(client: Any, state: Any, *, arrow_min=ARROW_MIN) -> Tuple[bool, bool]:
     """(craft a bow, craft arrows), each only when its materials exist."""
-    bow = not has_durable_bow(client) and _carried(client, STRING) + banked(client, state, STRING) >= 3
+    bow = _needs_bow(client) and _carried(client, STRING) + banked(client, state, STRING) >= 3
     arrows = _carried(client, ARROW) < arrow_min and all(
         _carried(client, item) + banked(client, state, item) >= 1 for item in (FEATHER, FLINT)
     )
@@ -154,7 +162,8 @@ def run_bow_kit(client: Any, state: Any, *, expedition=False) -> Tuple[bool, str
     made = []
     if bow:
         _withdraw(client, state, anchor, STRING, 3)
-        if _carried(client, STRING) >= 3 and _craft(client, BOW, 1) and has_durable_bow(client):
+        if (_carried(client, STRING) >= 3 and _needs_bow(client)
+                and _craft(client, BOW, 1) and has_durable_bow(client)):
             made.append("bow")
     if arrows:
         _withdraw(client, state, anchor, FEATHER, batches)

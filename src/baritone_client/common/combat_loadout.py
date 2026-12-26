@@ -1,16 +1,16 @@
 """Strict, target-aware melee weapon selection.
 
-Combat admission must use a fresh per-client inventory response.  The general
-inventory cache intentionally has a last-known fallback for benign crafting
-reads; using that fallback here could invent a weapon after death or during a
-bridge outage.
+Combat admission uses fresh per-client inventory evidence. Historical
+inventory counts cannot establish equipment after death or a bridge outage.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any, Iterable
 
+from ..inventory_evidence import unwrap_inventory, valid_inventory
 from .combat_targeting import normalize_mob_type
 from .combat_action import exclusive_combat_action
 
@@ -64,26 +64,28 @@ _UNDEAD = {
 _ARTHROPODS = {"bee", "cave_spider", "endermite", "silverfish", "spider"}
 
 
-def _inventory_entries(response: Any) -> list[dict]:
-    if not isinstance(response, dict) or response.get("error"):
-        return []
-    data = response.get("data", response)
-    if not isinstance(data, dict):
-        return []
+def _validated_combat_inventory(response: Any) -> dict | None:
     from ..inventory_evidence import _carried_slots
+
+    data = unwrap_inventory(response)
+    if not valid_inventory(data) or not isinstance(data.get("inventory"), list):
+        return None
     if any(row.get("complete", True) is not True or row.get("status") in ("error", "failed")
            or row.get("snapshot_valid", True) is not True or row.get("success") is False
            or row.get("error") for row in (response, data)):
-        return []
-    if "snapshot_valid" in data or "snapshot_valid" in response:
-        slots = _carried_slots(response)
-        return [item for item in slots or [] if item["count"] > 0]
-    return [
-        item
-        for item in data.get("inventory", [])
-        if isinstance(item, dict) and int(item.get("count", 0) or 0) > 0
-    ]
+        return None
+    if ("snapshot_valid" in data or "snapshot_valid" in response) and _carried_slots(response) is None:
+        return None
+    return data
 
+
+def combat_inventory_entries(response: Any) -> list[dict]:
+    data = _validated_combat_inventory(response)
+    if data is None:
+        return []
+    return [
+        item for item in data["inventory"] if item.get("id") and item.get("count", 0) > 0
+    ]
 
 def _enchantment_level(item: dict, enchantment: str) -> int:
     best = 0
@@ -107,9 +109,127 @@ SHIELD = "minecraft:shield"
 EXPEDITION_SHIELD_MIN_USES = 24
 
 
+MELEE_RESERVE_USES = 16
+BOW_RESERVE_USES = 24
+COMBAT_ARROWS = frozenset({"minecraft:arrow", "minecraft:spectral_arrow", "minecraft:tipped_arrow"})
+
+
+@dataclass(frozen=True)
+class CombatReadiness:
+    health: float | None = None
+    food_level: int | None = None
+    inventory_known: bool = False
+    melee_weapon: dict | None = None
+    durable_melee_weapon: dict | None = None
+    shield_available: bool = False
+    shield_equipped: bool = False
+    durable_shield_available: bool | None = None
+    shield_materials_carried: bool = False
+    bow: dict | None = None
+    arrows: int = 0
+
+
+def _observed_uses(item: dict) -> int | None:
+    maximum, damage = item.get("max_damage"), item.get("damage")
+    if type(maximum) is int and type(damage) is int and maximum > 0 and 0 <= damage <= maximum:
+        return maximum - damage
+    return None
+
+
+def choose_combat_bow(entries: Iterable[dict], *, durable: bool = False) -> dict | None:
+    """Choose a bow with a measured durability reserve."""
+    floor = BOW_RESERVE_USES if durable else 3
+    candidates = (
+        (uses, item) for item in entries if item.get("id") == "minecraft:bow"
+        and item.get("count", 0) > 0 and type(item.get("slot")) is int and 0 <= item["slot"] < 36
+        and (uses := _observed_uses(item)) is not None and uses > floor
+    )
+    best = max(
+        candidates,
+        key=lambda candidate: (candidate[0], -candidate[1]["slot"]),
+        default=None,
+    )
+    return best[1] if best else None
+
+
+def _durable_melee_weapon(item: dict) -> bool:
+    stats = _WEAPON_STATS.get(item.get("id"))
+    return bool(
+        stats is not None
+        and stats.kind != "tool"
+        and (_observed_uses(item) or 0) > MELEE_RESERVE_USES
+    )
+
+
+def observe_combat_readiness(
+    client: Any, snapshot: dict | None = None, *, target_type: object = ""
+) -> CombatReadiness:
+    """Read tactical evidence without changing slots or restricting emergency defense."""
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    health = food = None
+    try:
+        if snapshot is None:
+            snapshot = client.transport.dispatch("get_state", {})
+        if isinstance(snapshot, dict) and not snapshot.get("error") and snapshot.get("success") is not False:
+            state = snapshot.get("data", snapshot)
+            if isinstance(state, dict) and not state.get("error") and state.get("success") is not False:
+                hp = state.get("health")
+                hunger = state.get("food_level", state.get("food"))
+                if type(hp) in (float, int) and isfinite(hp) and hp >= 0:
+                    health = float(hp)
+                if type(hunger) is int and 0 <= hunger <= 20:
+                    food = hunger
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        pass
+    try:
+        data = _validated_combat_inventory(client.transport.dispatch("get_inventory", {}))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        data = None
+
+    if data is None:
+        return CombatReadiness(health=health, food_level=food)
+    carried = [item for item in data["inventory"] if item.get("count", 0) > 0]
+    offhand = data.get("offhand")
+    if not isinstance(offhand, list):
+        offhand = []
+    shield_equipped = any(
+        item.get("id") == SHIELD and item.get("count", 0) > 0 and (_observed_uses(item) or 0) > 3
+        for item in offhand
+    )
+    shield_available = shield_equipped or any(
+        item.get("id") == SHIELD and (_observed_uses(item) or 0) > 3 for item in carried
+    )
+    shield_status = _expedition_shield_status(data)
+    melee = choose_best_weapon(carried, target_type)
+    return CombatReadiness(
+        health=health,
+        food_level=food,
+        inventory_known=True,
+        melee_weapon=melee,
+        durable_melee_weapon=melee if melee is not None and _durable_melee_weapon(melee) else None,
+        shield_available=shield_available,
+        shield_equipped=shield_equipped,
+        durable_shield_available=(
+            None if shield_status is None else shield_status[0] or shield_status[1] is not None
+        ),
+        shield_materials_carried=(
+            sum(item["count"] for item in carried if item.get("id", "").endswith("_planks")) >= 6
+            and any(item.get("id") == "minecraft:iron_ingot" for item in carried)
+        ),
+        bow=choose_combat_bow(carried),
+        arrows=sum(
+            item.get("count", 0) for item in carried + offhand if item.get("id") in COMBAT_ARROWS
+        ),
+    )
+
+
 def expedition_shield_status(client: Any) -> tuple[bool, int | None, int] | None:
     """Observe a ready offhand, the best ready spare's slot, and total shields."""
-    from ..inventory_evidence import unwrap_inventory, valid_inventory
     from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     try:
@@ -118,9 +238,13 @@ def expedition_shield_status(client: Any) -> tuple[bool, int | None, int] | None
         raise
     except Exception:
         return None
-    inventory = unwrap_inventory(response)
-    if not valid_inventory(inventory) or inventory.get("error"):
+    inventory = _validated_combat_inventory(response)
+    if inventory is None:
         return None
+    return _expedition_shield_status(inventory)
+
+
+def _expedition_shield_status(inventory: dict) -> tuple[bool, int | None, int] | None:
     carried, offhand = inventory.get("inventory"), inventory.get("offhand")
     if (
         not isinstance(carried, list)
@@ -215,29 +339,26 @@ def weapon_score(item: dict, target_type: object = "") -> float:
 def choose_best_weapon(
     entries: Iterable[dict], target_type: object = ""
 ) -> dict | None:
-    """Return the best usable carried melee weapon."""
-    candidates = [
-        item for item in entries if weapon_score(item, target_type) != float("-inf")
-    ]
-    if not candidates:
-        return None
-    from ..automator.weapon_upkeep import WORN_OUT_USES
-
-    # Prefer a travel-ready melee weapon. A worn blade still beats using
-    # a pick as a weapon when no sound sword or axe remains.
-    def ready(item):
-        uses = remaining_durability(item)
-        return _WEAPON_STATS[item["id"]].kind != "tool" and uses is not None and uses > WORN_OUT_USES
-
-    return max(
+    """Prefer an observed durable sword or axe, with a usable emergency fallback."""
+    candidates = []
+    for item in entries:
+        try:
+            score = weapon_score(item, target_type)
+            if score != float("-inf"):
+                candidates.append((item, score))
+        except (TypeError, ValueError):
+            continue
+    best = max(
         candidates,
-        key=lambda item: (
-            ready(item),
-            weapon_score(item, target_type),
-            remaining_durability(item) or 10**9,
-            str(item.get("id", "")),
+        key=lambda candidate: (
+            _durable_melee_weapon(candidate[0]),
+            candidate[1],
+            remaining_durability(candidate[0]) or 10**9,
+            candidate[0]["id"],
         ),
+        default=None,
     )
+    return best[0] if best else None
 
 
 def _same_weapon(candidate: dict, selected: dict) -> bool:
@@ -257,6 +378,7 @@ def _same_weapon(candidate: dict, selected: dict) -> bool:
 
     return (
         candidate.get("id") == selected.get("id")
+        and candidate.get("max_damage") == selected.get("max_damage")
         and int(candidate.get("damage", 0) or 0) == int(selected.get("damage", 0) or 0)
         and enchantments(candidate) == enchantments(selected)
     )
@@ -264,17 +386,15 @@ def _same_weapon(candidate: dict, selected: dict) -> bool:
 
 def select_exact_item(client: Any, selected: dict) -> bool:
     """Select and verify the exact observed stack, preserving its metadata."""
-    slot = int(selected.get("slot", -1))
-    if slot < 0:
+    slot = selected.get("slot")
+    if type(slot) is not int or not 0 <= slot < 36:
         return False
     before = client.transport.dispatch("get_inventory", {})
-    before_entries = _inventory_entries(before)
-    observed = next(
-        (item for item in before_entries if int(item.get("slot", -1)) == slot), {}
-    )
-    if not _same_weapon(observed, selected):
+    before_entries = combat_inventory_entries(before)
+    observed = [item for item in before_entries if item.get("slot") == slot]
+    if len(observed) != 1 or not _same_weapon(observed[0], selected):
         return False
-    before_data = before.get("data", before) if isinstance(before, dict) else {}
+    before_data = unwrap_inventory(before) or {}
     target_slot = slot
     expected = selected
     if slot > 8:
@@ -287,14 +407,12 @@ def select_exact_item(client: Any, selected: dict) -> bool:
         expected = dict(selected, slot=target_slot)
     client.transport.dispatch("select_slot", {"slot": target_slot})
     response = client.transport.dispatch("get_inventory", {})
-    entries = _inventory_entries(response)
-    equipped = next(
-        (item for item in entries if int(item.get("slot", -1)) == target_slot), {}
-    )
-    data = response.get("data", response) if isinstance(response, dict) else {}
+    entries = combat_inventory_entries(response)
+    equipped = [item for item in entries if item.get("slot") == target_slot]
+    data = unwrap_inventory(response) or {}
     selected_slot = data.get("selected_slot")
-    slot_verified = selected_slot == target_slot
-    return slot_verified and _same_weapon(equipped, expected)
+    return (type(selected_slot) is int and selected_slot == target_slot and len(equipped) == 1
+            and _same_weapon(equipped[0], expected))
 
 
 def equip_best_weapon(client: Any, target_type: object = "") -> bool:
@@ -304,8 +422,8 @@ def equip_best_weapon(client: Any, target_type: object = "") -> bool:
             if not acquired:
                 return False
             response = client.transport.dispatch("get_inventory", {})
-            data = response.get("data", response)
-            entries = _inventory_entries(response)
+            data = unwrap_inventory(response)
+            entries = combat_inventory_entries(response)
             selected = choose_best_weapon(entries, target_type)
             if selected is None:
                 return False

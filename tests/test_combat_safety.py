@@ -1334,8 +1334,11 @@ def test_forced_ranged_approach_equips_and_raises_carried_shield(monkeypatch):
     ) in transport.calls
 
 
-def test_close_ranged_target_raises_shield_before_melee(monkeypatch):
+@pytest.mark.parametrize("shielded_blaze", [False, True])
+def test_close_ranged_target_raises_shield_before_melee(monkeypatch, shielded_blaze):
     """A blaze spawning in melee range must not bypass the carried shield."""
+    from baritone_client.common import combat_loadout, inventory
+
     blaze = {
         "id": 42,
         "type": "minecraft:blaze",
@@ -1386,8 +1389,13 @@ def test_close_ranged_target_raises_shield_before_melee(monkeypatch):
 
     def snapshot(*_args, **_kwargs):
         target = {**blaze, "health": 0} if transport.attacked else blaze
-        return {"player": {"health": 20.0}, "entities": [target]}
+        return {
+            "snapshot_version": 1, "tick": 1, "count": 1, "skipped_count": 0,
+            "player": {"health": 20.0, "armor_count": 4}, "entities": [target],
+        }
 
+    monkeypatch.setattr(combat_loadout, "expedition_shield_status", lambda _: (True, None, 1))
+    monkeypatch.setattr(inventory, "has_durable_full_armor", lambda *_a, **_k: True)
     monkeypatch.setattr(combat, "_get_combat_snapshot", snapshot)
     monkeypatch.setattr(combat, "equip_best_weapon", lambda _client: True)
     monkeypatch.setattr(combat, "look_at_entity", lambda *_args: True)
@@ -1400,6 +1408,7 @@ def test_close_ranged_target_raises_shield_before_melee(monkeypatch):
         blaze["id"],
         no_retreat=True,
         max_duration=2,
+        shielded_blaze=shielded_blaze,
     )
     shield_call = transport.calls.index(
         (
@@ -2560,6 +2569,7 @@ def test_full_armor_and_shield_engages_small_close_blaze_pack(
                 "purpose": "hostile_defense",
                 "source": "defend_or_flee",
                 "target_metadata": blaze,
+                "shielded_blaze": True,
                 "no_retreat": True,
                 "abort_on_other_hostiles": False,
             },
