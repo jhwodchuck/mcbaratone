@@ -42,6 +42,7 @@ class FurnaceVisit:
     fuel_count: int = 0
     output_left: int = 0
     problem: str = ""
+    slots_verified: bool = False
 
     @property
     def seconds_left(self) -> float:
@@ -97,19 +98,30 @@ def _add_fuel(client: Any, sync_id: int, slots: Slots, fuel: str, wanted: int) -
         _click(client, sync_id, 1, 1)
     _click(client, sync_id, source, 0)
     _sync, after = _read(client)
-    if not after:
-        return 0, slots, "the furnace screen closed while fuelling"
+    if not after or _sync != sync_id:
+        return 0, {}, "the furnace screen closed while fuelling"
     gained = _count(after[1]) - before_fuel
     if _count(after.get(source)) != before_source - wanted or not wanted - 1 <= gained <= wanted:
-        return max(0, gained), after, "the fuel transfer was not verified"
+        return 0, after, "the fuel transfer was not verified"
     return wanted, after, ""
 
 
 def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[str] = None,
-                 output: Optional[str] = None, fuel: Optional[str] = None) -> FurnaceVisit:
+                 output: Optional[str] = None, fuel: Optional[str] = None,
+                 fuel_budget: int = 0, fuel_floor: int = 0) -> FurnaceVisit:
     """One visit: collect, load, fuel, close. Never waits for smelting."""
+    def safe_iron_batch(view):
+        if load != "minecraft:raw_iron" or fuel_floor < 4:
+            return True
+        return (len(view) == 39 and set(view) == set(range(39))
+                and (not _count(view[0]) or view[0].get("id") == load)
+                and (not _count(view[1]) or view[1].get("plain_for_crafting") is True)
+                and all(s.get("plain_for_crafting") is True for s in view.values()
+                        if _count(s) and s.get("id") in (load, fuel)))
+
     from . import container_reads, harness_ops
     from ..observability import emit_diagnostic
+    from ..core.exceptions import CommandError, TransportError
 
     visit = FurnaceVisit()
     if (not container_reads.approach_container(client, position)
@@ -159,7 +171,22 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
                 visit.collected[item] = taken
             if _count(slots[2]):
                 visit.problem = "no room in the pack for all the output"
+        if not safe_iron_batch(slots):
+            visit.problem = "iron ingredients unverified"
+            return visit
         burn = FUEL_SMELTS.get(fuel or "", 0)
+        wood = bool(fuel and not burn)
+        if wood:
+            from .resources import PLANK_ITEMS, FURNACE_FUEL_SMELTS
+
+            active = slots[0].get("id") if _count(slots[0]) else load
+            armor_iron = (active == load == "minecraft:raw_iron" and output == "minecraft:iron_ingot"
+                          and fuel_floor >= 4 and fuel_budget > 0)
+            if fuel in PLANK_ITEMS and (armor_iron or active in {
+                "minecraft:porkchop", "minecraft:beef", "minecraft:chicken", "minecraft:mutton",
+                "minecraft:potato",
+            }):
+                burn = FURNACE_FUEL_SMELTS[fuel]
         fuel_free = not _count(slots[1]) or slots[1].get("id") == fuel
         can_fuel = bool(burn) and fuel_free and _source(slots, fuel) is not None
         current, waiting = slots[0], slots[2]
@@ -167,29 +194,52 @@ def tend_furnace(client: Any, position: Tuple[int, int, int], *, load: Optional[
         same = not _count(current) or current.get("id") == load
         output_free = not _count(waiting) or waiting.get("id") == output
         source = _source(slots, load) if load and same and room > 0 and output_free else None
+        if wood and burn:
+            pack_fuel = sum(_count(s) for k, s in slots.items() if k >= 3 and s.get("id") == fuel)
+            available = min(fuel_budget, pack_fuel - fuel_floor, _count(slots.get(_source(slots, fuel))))
+            need = _count(current) + min(room, _count(slots.get(source)))
+            if available < math.ceil(need / burn) - _count(slots[1]):
+                source = None
+                visit.problem = "food fuel budget insufficient"
         if source is not None and (_count(slots[1]) or can_fuel):
             before = _count(current)
             payload: Dict[str, Any] = {"sync_id": sync_id, "input_slot": source}
             if output:
                 payload["expected_output"] = output
+            expected_sync = sync_id
             response = client.transport.dispatch("smelt_items", payload)
             result = response.get("data", response) if isinstance(response, Mapping) else {}
             sync_id, slots = _read(client)
-            if sync_id is None:
-                visit.problem = "the furnace screen closed"
+            if sync_id != expected_sync:
+                visit.problem = "the furnace screen changed"
+                return visit
+            if (not isinstance(result, Mapping) or result.get("moved") is not True or result.get("postcondition_verified") is False
+                    or (_count(slots[0]) and slots[0].get("id") != load)):
+                visit.problem = "the furnace load was not verified"
                 return visit
             visit.loaded = max(0, _count(slots[0]) - before) or (1 if result.get("input_consumed") else 0)
-            if result.get("moved") is not True:
-                visit.problem = "the furnace load was not verified"
+        problem = ""
+        if can_fuel and not safe_iron_batch(slots):
+            visit.problem = "iron ingredients changed"
+            return visit
         if can_fuel:
             # Fuel for what waits in the input (none for an empty one): a lit furnace's current item is paid for.
             wanted = math.ceil(_count(slots[0]) / burn) - _count(slots[1])
+            if wood:
+                remaining = sum(_count(s) for k, s in slots.items() if k >= 3 and s.get("id") == fuel)
+                wanted = min(wanted, fuel_budget, remaining - fuel_floor)
             visit.fuelled, slots, problem = _add_fuel(client, sync_id, slots, str(fuel), wanted)
             visit.problem = visit.problem or problem
+            if not slots:
+                return visit
         visit.input_item = str(slots[0].get("id", "")) if _count(slots[0]) else ""
         visit.input_count = _count(slots[0])
         visit.fuel_count = _count(slots[1])
         visit.output_left = _count(slots[2])
+        visit.slots_verified = not problem
+        return visit
+    except (CommandError, TransportError, TypeError, ValueError, OverflowError) as exc:
+        visit.problem = f"furnace state unverified ({type(exc).__name__})"
         return visit
     finally:
         try:

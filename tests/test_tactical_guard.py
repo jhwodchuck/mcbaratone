@@ -11,7 +11,8 @@ PLAYER = {
     "health": 20, "armor_count": 4, "is_on_ground": True, "is_using_item": False,
     "position": {"x": 0, "y": 64, "z": 0}, "dimension": "minecraft:overworld",
     "entity_uuid": "player", "entity_id": 1,
-    "world_identity": {"dimension_context": "minecraft:overworld", "scope": "multiplayer"},
+    "world_identity": {"dimension_context": "minecraft:overworld", "scope": "multiplayer",
+                       "version": 1, "server_address": "example.invalid"},
 }
 ARROW = {
     "id": 12, "type": "minecraft:arrow", "owner_type": "minecraft:skeleton", "owner_id": 13,
@@ -142,3 +143,19 @@ def test_shielded_blaze_requires_complete_observation_and_durable_shield(monkeyp
     assert not check(client, _snapshot(blaze, skipped=1), 7)
     shield[0] = False
     assert not check(client, _snapshot(blaze), 7)
+
+
+@pytest.mark.parametrize("change", [
+    {"complete": False}, {"snapshot_valid": False}, {"success": False},
+    {"snapshot_version": True}, {"count": True}, {"entities": [ARROW, ARROW], "count": 2},
+])
+def test_guard_rejects_ambiguous_snapshots(guard, change):
+    guard.snapshot.update(change)
+    assert guard.run() is False
+    assert [command for command, _ in guard.calls] == ["get_combat_snapshot"]
+
+
+def test_incomplete_world_identity_cannot_authorize_guard():
+    world = dict(PLAYER["world_identity"])
+    del world["server_address"]
+    assert tactical_guard._player_scope(dict(PLAYER, world_identity=world)) is None

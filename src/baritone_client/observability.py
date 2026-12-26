@@ -19,6 +19,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from .job_history_fields import HISTORY_FIELDS as _HISTORY_FIELDS
+
 
 _SESSION_ID = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{os.getpid()}"
 _LOCK = threading.Lock()
@@ -41,6 +43,12 @@ _INVENTORY_COUNTS: Optional[Dict[str, int]] = None
 _LAST_STATE_SAMPLE_NS = 0
 _RECENT_EVENTS = deque(maxlen=4000)
 _ACTIVE_NAVIGATION: Optional[Dict[str, Any]] = None
+# A cancel closes the navigation record before its supervisor can say why it
+# cancelled (12-15: 243 "cancelled", 0 abort reasons). Keep the cancelled
+# record briefly so the supervisor's real outcome can still be linked to it.
+_CANCELLED_NAVIGATION: Optional[Dict[str, Any]] = None
+_OUTCOME_LINK_NS = 10_000_000_000
+_NAV_LOCK = threading.RLock()  # cancels arrive from defence threads mid-walk
 _ACTIVE_CONTAINER: Optional[Dict[str, Any]] = None
 _PLAYER_DEAD = False
 _LAST_POSITION: Optional[Dict[str, Any]] = None
@@ -51,41 +59,6 @@ _EVENT_MAX_BYTES = int(
 )
 _EVENT_BACKUPS = max(1, int(os.environ.get("MC_EVENT_JOURNAL_BACKUPS", "3")))
 _HISTORY_BYTES = 2 * 1024 * 1024
-_HISTORY_FIELDS = {
-    "session_start": "source_revision",
-    "scheduler_decision": "selected decision goal goal_step seconds_since_progress hold_reason held_phase reserve_before reserve_target gates blaze_rods",
-    "nether_attempt": "blaze_rods goal",
-    "blaze_hunt": "blaze_rods",
-    "blaze_result": "blaze_rods",
-    "productive_attempt": "kind progressed kind_streak streak delta detail",
-    "storage_access": "chest outcome duration_ms recovery_allowed access_stand",
-    "mining_capacity": "free_after required spare_picks items",
-    "pack_space": "free_before free_after required eligible attempted outcome",
-    "storage_transfer": "chest outcome items direction free_before free_after capacity",
-    "mining_trip": "kind started_at ended_at moves ores_dug stop_reason success returned raw_before raw_after",
-    "job_outcome": "kind outcome detail duration_ms before after",
-    "tunnel_corridor_refused": "reason position deviation_m",
-    "tunnel_route_repeat": "position target ores dug raw repeats outcome",
-    "tunnel_waypoint": "reason outcome position target beyond returning",
-    "base_wall_pass": "scanned checked total placed open_cells gaps unresolved gates lap_done finished stalled first_issue reason",
-    "base_light_audit": "checked total unverified remaining placed pending_columns entrance approach coverage measured inferred dark entrance_light",
-    "path_light_check": "position visits threshold outcome reserve block_light coverage outbound",
-    "gear_recycling": "item outcome before after reason",
-    "cane_machine": "origin placed output gain step error",
-    "crafter_machine": "success detail recipe queued pending",
-    "machine_materials": "outcome reason shortages suppliers consumer",
-    "production_yield": "source items",
-    "craft_outcome": "item requested produced success reason consumed source phase",
-    "workstation_access": "station access_stand verified",
-    "production_status": "kind status target unit observed not_before action",
-    "blueprint_site_search": "key width depth rejected selected",
-    "xp_farm": "reason xp_before xp_after gain next_check",
-    "iron_farm_visit": "adults zombies iron_collected poppies_cleared observed_iron replenished_iron blocker",
-    "tunnel_defense_start": "defense_id entity_type distance_m position deviation_m",
-    "tunnel_defense_end": "defense_id entity_type position deviation_m abort_reason",
-    "farm_plot_rejected": "origin reason check water farmland crops unread",
-    "food_cycle_observed": "source reserve_before reserve_after reserve_target wheat_harvested carrots_harvested bread_crafted",
-}
 
 
 def _event_path() -> Path:
@@ -164,6 +137,22 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
             value = _mining_gates(value) if isinstance(value, dict) else {}
             if not value:
                 continue
+        elif event == "pack_space" and key in ("attempted", "full", "refused"):
+            if not isinstance(value, list):
+                continue
+            value = [pos for pos in value[:12] if isinstance(pos, list) and len(pos) == 3
+                     and all(type(n) is int for n in pos)]
+        elif event == "pack_space" and key == "eligible":
+            if not isinstance(value, list):
+                continue
+            value = [item for item in value[:24] if isinstance(item, str)
+                     and re.fullmatch(r"minecraft:[a-z_]{1,64}", item)
+                     and not any(token in item for token in _SECRET_TOKENS)]
+        elif key == "missing" and event in ("pearl_armor", "escape_kit") and isinstance(value, dict):
+            value = {item: n for item, n in list(value.items())[:16]
+                     if re.fullmatch(r"(?:minecraft:[a-z_]{1,64}|picks|planks)", item)
+                     and not any(token in item for token in _SECRET_TOKENS)
+                     and type(n) is int and 0 <= n <= 64}
         elif isinstance(value, str):
             if re.search(r"(?i)authorization|password|secret|token|api[_-]?key|bearer ", value):
                 value = "<redacted>"
@@ -176,7 +165,10 @@ def _append_history(directory: Path, record: Dict[str, Any]) -> None:
             value = {k: v for k, v in value.items() if re.fullmatch(r"minecraft:[a-z_]{1,64}", k)
                      and v in ("forestry", "iron_refill", "incidental_mining", "nether",
                                "smelting", "mining", "external_supply")}
-        elif key in ("station", "access_stand", "chest", "position", "origin", "target", "beyond") and isinstance(value, list):
+        elif event == "villager_offer" and key == "buys" and isinstance(value, list):
+            value = [item for item in value[:16] if isinstance(item, str) and re.fullmatch(r"minecraft:[a-z_]{1,64}", item)]
+        elif key in ("destination", "station", "aisle", "first_dark", "access_stand", "chest",
+                    "position", "origin", "target", "beyond") and isinstance(value, list):
             if len(value) != 3 or any(type(n) not in (int, float) for n in value):
                 continue
         elif value is not None and not isinstance(value, (bool, int, float)):
@@ -559,7 +551,12 @@ def observe_command_response(
     route: str, payload: Dict[str, Any], response: Dict[str, Any]
 ) -> None:
     """Track navigation goals and active container context from commands."""
-    global _ACTIVE_NAVIGATION, _ACTIVE_CONTAINER
+    with _NAV_LOCK:
+        _observe_command_response(route, payload, response)
+
+
+def _observe_command_response(route, payload, response) -> None:
+    global _ACTIVE_NAVIGATION, _ACTIVE_CONTAINER, _CANCELLED_NAVIGATION
     effective_route = route
     effective_payload = payload
     if route == "command":
@@ -575,6 +572,7 @@ def observe_command_response(
             goal = {
                 key: effective_payload[key] for key in ("x", "y", "z")
             }
+        _CANCELLED_NAVIGATION = None
         _ACTIVE_NAVIGATION = {
             "navigation_id": uuid.uuid4().hex,
             "route": effective_route,
@@ -590,8 +588,10 @@ def observe_command_response(
             goal=goal,
             command_payload=effective_payload,
         )
-    elif effective_route in {"cancel", "command/cancel"}:
-        finish_navigation("cancelled", {"route": effective_route})
+    elif effective_route in {"cancel", "command/cancel"} and _ACTIVE_NAVIGATION:
+        active, source = _ACTIVE_NAVIGATION, threading.current_thread().name
+        finish_navigation("cancelled", {"route": effective_route, "cancel_source": source})
+        _CANCELLED_NAVIGATION = dict(active, cancel_source=source, cancelled_ns=time.monotonic_ns())
     elif effective_route in {"open_container", "open_chest"}:
         if all(key in effective_payload for key in ("x", "y", "z")):
             _ACTIVE_CONTAINER = {
@@ -609,11 +609,27 @@ def observe_command_response(
             )
 
 
+def forget_cancelled_navigation() -> None:
+    """Start of a supervised walk: an earlier walk's cancel is not its outcome.
+
+    goto_xz walks with chat "#goto", which opens no navigation record, so
+    without this its finish could be linked to an unrelated cancelled walk.
+    """
+    global _CANCELLED_NAVIGATION
+    with _NAV_LOCK:
+        _CANCELLED_NAVIGATION = None
+
+
 def finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]] = None) -> bool:
     """Finish active navigation after explicit destination/failure evidence."""
+    with _NAV_LOCK:
+        return _finish_navigation(outcome, evidence)
+
+
+def _finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]]) -> bool:
     global _ACTIVE_NAVIGATION
     if not _ACTIVE_NAVIGATION:
-        return False
+        return _link_cancelled_outcome(outcome, evidence)
     navigation = _ACTIVE_NAVIGATION
     _ACTIVE_NAVIGATION = None
     fields: Dict[str, Any] = {
@@ -624,6 +640,24 @@ def finish_navigation(outcome: str, evidence: Optional[Dict[str, Any]] = None) -
     if isinstance(evidence, dict):
         fields["evidence"] = evidence
     emit_event("navigation_ended", **fields)
+    return True
+
+
+def _link_cancelled_outcome(outcome: str, evidence: Optional[Dict[str, Any]]) -> bool:
+    """Emit the supervisor's outcome for a navigation its cancel already closed."""
+    global _CANCELLED_NAVIGATION
+    cancelled, _CANCELLED_NAVIGATION = _CANCELLED_NAVIGATION, None
+    if not cancelled or time.monotonic_ns() - cancelled["cancelled_ns"] > _OUTCOME_LINK_NS:
+        return False
+    fields: Dict[str, Any] = {
+        "navigation_id": cancelled["navigation_id"],
+        "route": cancelled["route"],
+        "outcome": str(outcome),
+        "cancel_source": cancelled["cancel_source"],
+    }
+    if isinstance(evidence, dict):
+        fields["evidence"] = evidence
+    emit_event("navigation_outcome", **fields)
     return True
 
 

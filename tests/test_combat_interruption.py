@@ -8,7 +8,7 @@ from baritone_client.common import combat, combat_interruption, navigation, neth
 def _state(x=8, **changes):
     return {
         "world_identity": {"server_address": "test.invalid"},
-        "world_time": 400,
+        "snapshot_tick": 400,
         "entity_uuid": "player",
         "entity_id": 2,
         "dimension": "minecraft:the_nether",
@@ -27,7 +27,7 @@ def _state(x=8, **changes):
 
 
 def _snapshot(state):
-    return {"snapshot_version": 1, "tick": 901, "radius": 16, "count": 0,
+    return {"snapshot_version": 1, "tick": state["snapshot_tick"], "radius": 16, "count": 0,
             "skipped_count": 0, "entities": [], "player": state}
 
 
@@ -38,18 +38,20 @@ def test_interrupted_arrival_reissues_exact_goal_and_checks_fresh_state(monkeypa
     checks = iter([True, False, False])
     before = [_state(), _state()] if kind != "nether_goto" else [_state()]
     resumed = {"navigation": {"goal_id": 7}}
-    frames = iter(before + [_state(30, world_time=411, **resumed),
-                            _state(world_time=412, **resumed), _state()])
+    arrived = _state(snapshot_tick=412, **resumed)
+    frames = iter(before + [_state(30, snapshot_tick=411, **resumed), arrived, arrived, arrived])
 
     def dispatch(route, payload, **_kwargs):
         calls.append((route, dict(payload)))
         if route == "get_state":
             return next(frames)
         if route == "get_combat_snapshot":
-            return _snapshot(_state(12, world_time=410))
+            return _snapshot(_state(12, snapshot_tick=410))
         if route == "goto":
+            resumed_goal = sum(command == "goto" for command, _ in calls) == 2
             return {**payload, "radius": payload.get("radius", 0), "applied": True,
-                    "accepted": True, "goal_id": 7, "applied_tick": 901}
+                    "accepted": True, "goal_id": 7 if resumed_goal else 6,
+                    "applied_tick": 410 if resumed_goal else 400}
         return {"cancelled": True}
 
     monkeypatch.setattr(combat, "defend_or_flee", lambda *_args, **_kwargs: next(checks))
@@ -75,41 +77,44 @@ def test_interrupted_arrival_reissues_exact_goal_and_checks_fresh_state(monkeypa
 
 @pytest.mark.parametrize("changes", [
     {"dimension": "minecraft:overworld"}, {"world_identity": {}},
-    {"entity_id": 3}, {"world_time": 390}, {"health": 10},
+    {"entity_id": 3}, {"snapshot_tick": 390}, {"health": 10},
     {"is_pathing": True}, {"block_position": {"x": 40, "y": 64, "z": 0}},
 ])
 def test_resume_fails_closed_on_changed_or_unsafe_observation(changes):
     def dispatch(_route, _payload):
         assert _route == "get_combat_snapshot"
-        return _snapshot(_state(**{"world_time": 410, **changes}))
+        return _snapshot(_state(**{"snapshot_tick": 410, **changes}))
 
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
     interruption = combat_interruption.RouteInterruption(client, "goto", {"x": 8, "y": 64, "z": 0})
+    assert interruption.acknowledge({
+        "x": 8, "y": 64, "z": 0, "radius": 0, "accepted": True, "applied": True,
+        "goal_id": 6, "applied_tick": 400,
+    })
     assert not interruption.recover(
         _state(), permitted=True, within_deadline=lambda: True,
         verify=navigation._verified_navigation_state, route_safe=lambda _: True,
     )
 
 
-@pytest.mark.parametrize("generation, dimension, cancel", [
-    (7, "minecraft:the_nether", True), (8, "minecraft:the_nether", False),
-    (7, "minecraft:overworld", False),
+@pytest.mark.parametrize("generation, dimension", [
+    (6, "minecraft:the_nether"), (7, "minecraft:the_nether"), (6, "minecraft:overworld"),
 ])
-def test_unacknowledged_replan_cancels_only_its_possible_generation(generation, dimension, cancel):
+def test_replacement_cancels_only_an_acknowledged_goal(generation, dimension):
     calls = []
 
     def dispatch(route, _payload):
         calls.append(route)
-        if route == "get_combat_snapshot":
-            return _snapshot(_state(world_time=410))
         if route == "get_state":
             return _state(dimension=dimension, navigation={"goal_id": generation})
-        return {}
+        return {"cancelled": True}
 
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
     interruption = combat_interruption.RouteInterruption(client, "goto", {"x": 8, "y": 64, "z": 0})
-    assert not interruption.recover(
-        _state(), permitted=True, within_deadline=lambda: True,
-        verify=navigation._verified_navigation_state, route_safe=lambda _: True,
-    )
-    assert ("cancel" in calls) is cancel
+    assert interruption.acknowledge({
+        "x": 8, "y": 64, "z": 0, "radius": 0, "accepted": True, "applied": True,
+        "goal_id": 6, "applied_tick": 400,
+    })
+    owned = generation == 6 and dimension == "minecraft:the_nether"
+    assert interruption.cancel_owned(_state()) is owned
+    assert ("cancel" in calls) is owned

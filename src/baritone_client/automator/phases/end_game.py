@@ -6,6 +6,7 @@ from math import dist, hypot, isfinite
 
 from ..blaze_resupply import clear_resupply, pending, request_resupply, service_resupply
 from ..gameplay_plan import GATEWAY_PEARLS, EyeNeeds, eye_needs
+from .. import village_trading, warped_expedition
 from ..expedition_observation import expedition_identity, observed_data, verified_active_portal
 from ..phase_executor import PhaseHandler
 from ..resource_manager import ResourceManager
@@ -49,6 +50,8 @@ class WorldUnlockHandler(PhaseHandler):
         if snapshot is None:
             return TaskResult.fail("Player dimension unavailable for End Unlock")
         ensure_alive(client, snapshot)
+        warped_expedition.resume(client, state)
+        village_trading.resume(client, state)
         active_portal = verified_active_portal(client, state, snapshot)
         if active_portal:
             clear_resupply(state)
@@ -115,6 +118,29 @@ class WorldUnlockHandler(PhaseHandler):
         resources.refresh_inventory()
         state.save_checkpoint(resources.get_summary()["inventory"])
 
+    @staticmethod
+    def _continue_under_cover(client, state):
+        """Stay at an occupied roof between hunts. Rotate only in clear daylight."""
+        from ...common import pearl_shelter
+        from ...common.path_lighting import _read
+
+        data = getattr(state, "custom_data", {})
+        roof = data.get("pearl_shelter")
+        if not isinstance(roof, dict) or roof.get("complete") is not True:
+            return False
+        center = pearl_shelter.saved_center(state)
+        if not center or not pearl_shelter.covered(client, center):
+            return False
+        scout = data.get("pearl_scout", {})
+        dry = scout.get("dry", 0) if isinstance(scout, dict) else None
+        if type(dry) is not int or dry < 0:
+            raise PacingHoldRequired("pearl shelter rotation state unverified")
+        if dry < 2:
+            return True
+        if not pearl_shelter.build_window(_read(client, "get_state"), starting=True):
+            raise PacingHoldRequired("pearl shelter rotation needs clear daylight")
+        return False
+
     def _craft_eyes(
         self, client, state: StateManager, resources: ResourceManager, *,
         queue_resupply: bool = False, active_portal: bool = False,
@@ -127,14 +153,21 @@ class WorldUnlockHandler(PhaseHandler):
         bank_requirements = {"minecraft:ender_pearl": pearl_target}
         if plan.rods_missing:
             bank_requirements["minecraft:blaze_rod"] = plan.rods_needed
-        withdraw_required_from_catalog(
-            client,
-            bank_requirements,
-            state=state,
-            max_containers=3,
-            max_travel_distance=96.0,
-            max_vertical_distance=32.0,
-        )
+        from ...common.pearl_shelter import at_partial_site
+        needs_hunt = not plan.rods_missing and pearls < pearl_target
+        resume = needs_hunt and at_partial_site(client, state)
+        # Only a partial build may use the reduced local pack requirement.
+        # A completed roof skips the catalog walk but still needs the full kit.
+        under_cover = needs_hunt and not resume and self._continue_under_cover(client, state)
+        if not resume and not under_cover:
+            withdraw_required_from_catalog(
+                client,
+                bank_requirements,
+                state=state,
+                max_containers=3,
+                max_travel_distance=96.0,
+                max_vertical_distance=32.0,
+            )
         plan, pearls = self._eye_material_needs(client, active_portal)
         if plan.rods_missing:
             return self._blaze_shortfall(state, plan, queue_resupply)
@@ -144,7 +177,23 @@ class WorldUnlockHandler(PhaseHandler):
             # actually wearing after a death, and the hunt itself now refuses
             # to provoke an Enderman while naked. Without this the refusal
             # would simply stall the phase at 0 pearls forever.
-            if not self._ensure_combat_readiness(client, state):
+            from ..pearl_armor import prepare_home_armor
+            # A partial roof can overlap the home storage radius. Keep the
+            # catalog skip but allow the regular daylight restock path.
+            if resume and state.custom_data.get("pearl_build_shortage") is True:
+                from ...common.path_lighting import _read
+                from ...common.pearl_shelter import build_window
+
+                if not build_window(_read(client, "get_state"), starting=True):
+                    raise PacingHoldRequired("shelter restock needs clear daylight")
+                resume = False
+            if not prepare_home_armor(client, state):
+                return False
+            if resume and not at_partial_site(client, state):
+                resume = False
+            ready = (self._ensure_combat_readiness(client, state, local_only=True) if resume
+                     else self._ensure_combat_readiness(client, state))
+            if not ready:
                 print(
                     "  Pearl hunting deferred until armor, food, and health "
                     "are restored."
@@ -155,13 +204,23 @@ class WorldUnlockHandler(PhaseHandler):
             return self._blaze_shortfall(state, plan, queue_resupply)
         pearl_target = plan.eyes_needed + GATEWAY_PEARLS
         if pearls < pearl_target:
+            if under_cover and not self._continue_under_cover(client, state):
+                return False
             print(f"  Acquiring Ender pearls for Eyes and gateway travel ({pearls}/{pearl_target}).")
-            hunt_endermen(client, target_count=pearl_target, timeout=1200)
+            village_result = False
+            if resume:
+                hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state, local_only=True)
+            else:
+                village_result = village_trading.attempt(client, state, pearl_target)
+                if not village_result and (under_cover or not warped_expedition.attempt(client, state, resources, pearl_target)):
+                    hunt_endermen(client, target_count=pearl_target, timeout=1200, state=state)
             plan, pearls = self._eye_material_needs(client, active_portal)
             if plan.rods_missing:
                 return self._blaze_shortfall(state, plan, queue_resupply)
             pearl_target = plan.eyes_needed + GATEWAY_PEARLS
             if pearls < pearl_target:
+                if village_result == village_trading.PRODUCTIVE:
+                    raise PacingHoldRequired("verified village trades returned, recheck pearl needs")
                 print(f"  Eye crafting blocked: Ender pearls remain {pearls}/{pearl_target}.")
                 return False
         if plan.eyes_needed and not ensure_supplies(
@@ -207,15 +266,11 @@ class WorldUnlockHandler(PhaseHandler):
         return False
 
     @staticmethod
-    def _ensure_combat_readiness(client, state: StateManager) -> bool:
-        """Restore armor, weapon, food, and health before hostile overworld work.
+    def _ensure_combat_readiness(client, state: StateManager, *, local_only=False) -> bool:
+        """Rearm locally and let the scheduler handle iron shortfalls."""
+        from ..pearl_armor_kit import ready_to_hunt
 
-        ``NETHER_AND_BLAZE`` already refuses to enter a fortress naked; the
-        same protection never existed for ``WORLD_UNLOCK``, so a bot that died
-        and respawned with 0/4 armor walked back into the cave hostiles that
-        had just killed it.
-        """
-        return combat_readiness.ensure_combat_readiness(client, state)
+        return ready_to_hunt(client, state, local_only=local_only)
 
     def _record_eyes_ready(
         self,

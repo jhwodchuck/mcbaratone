@@ -3,7 +3,7 @@
 Breeding wild animals failed for months on A1 (2026-09-27..11-26): herds
 wander, and the nearest pigs were often 50-60 m from home. A pen keeps a
 breeding pair where the bot lives. This module builds it and inspects it
-every ``DONE_RECHECK_SECONDS``; between inspections each pass tends it
+before each tending pass. Tending covers stocking and breeding
 (``pen_herd``: lead animals in, breed them), and no hunt kills an animal
 inside it (``common.pen_guard``).
 
@@ -65,7 +65,7 @@ FAIL_RETRY_SECONDS = 3600.0
 NO_SITE_RETRY_SECONDS = 86400.0
 #: Bumped when the site search changes: a no-site back-off from an older search is retried.
 SITE_RULE = 2
-DONE_RECHECK_SECONDS = 6 * 3600.0
+REPAIR_RETRY_SECONDS = 300.0
 STICK = "minecraft:stick"
 
 
@@ -448,7 +448,7 @@ def _fetch_fill(client: Any, state: Any, wanted: int) -> None:
     fetch_fill(client, state, wanted, "ANIMAL PEN")
 
 
-def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -> Tuple[int, str]:
+def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off, *, repair=False) -> Tuple[int, str]:
     """Dig, fill and fence up to one batch; ``(done, stop reason)``."""
     from ..common import base
     from ..common.build_safety import has_build_survival_margin
@@ -459,8 +459,22 @@ def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -
     if fill_cells:
         _fetch_fill(client, state, fill_cells)
     fences = sum(role == "fence" for _cell, role in batch)
+    wall = "minecraft:cobbled_deepslate_wall"
+    use_wall = False
     if fences and _ensure_fences(client, state, fences) <= 0:
-        return 0, "no fences, and too few planks at home to craft them"
+        # Walls do not reliably join wooden fence panels. Use one only
+        # between two existing walls, never as a gap in a wooden run.
+        if repair:
+            for (x, y, z), role in batch:
+                if role == "fence" and sum(_block(client, (x + dx, y, z + dz)).endswith("_wall")
+                                           for dx, dz in ((1, 0), (-1, 0), (0, 1), (0, -1))) < 2:
+                    return 0, "no matching wooden fence available"
+        if repair and not _carried(client, wall) and _carried(client, "minecraft:cobbled_deepslate") >= 6:
+            from ..common.inventory import craft
+            craft(client, wall, fences)
+        use_wall = repair and _carried(client, wall) > 0
+        if not use_wall:
+            return 0, "no fences, and too few planks at home to craft them"
     done = 0
     client.transport.dispatch("chat", {"message": "#set allowBreak false"})
     try:
@@ -469,7 +483,7 @@ def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -
                 return done, "health or hunger fell below the construction margin"
             if role == "fence":
                 carried = _carried_fences(client)
-                material = carried[0][1] if carried else None
+                material = carried[0][1] if carried else (wall if use_wall and _carried(client, wall) else None)
             elif role != "dig":
                 material = next(iter(_carried_fill(client)), None)
             else:
@@ -484,6 +498,8 @@ def _lay(client: Any, state: Any, batch: List[Tuple[Position, str]], keep_off) -
                 return done, f"unverified pen cell at {cell}"
             if _matches(current, role):
                 continue
+            if repair and current not in {"minecraft:air", "minecraft:cave_air"}:
+                return done, f"pen boundary changed at {cell}"
             if role == "dig" or not (_soft(current) or "water" in current):
                 break_house_block(client, *cell, current)
                 cleared = _block(client, cell)
@@ -508,11 +524,34 @@ def guard_pen(client: Any, state: Any) -> None:
     pen_guard.remember(client, origin_of(state), SIZE)
 
 
+def _repair_stock(client, state, wanted):
+    from ..common.food_supply import _base_anchor
+    from ..common.home_respawn import withdraw_from_home_containers
+    from .spent_gear import HOME_RADIUS, HOME_VERTICAL
+
+    from .pack_upkeep import WOODS
+
+    anchor = _base_anchor(state)
+    if _carried_fences(client) or anchor is None:
+        return
+    # A pack tidy banks every wood's fences; a wood with none at home costs only a catalog lookup.
+    for wood in WOODS:
+        have = sum(n for n, _item in _carried_fences(client))
+        if have >= wanted:
+            break
+        withdraw_from_home_containers(client, state, f"minecraft:{wood}_fence", wanted - have,
+                                      origin=anchor, radius=HOME_RADIUS, max_vertical=HOME_VERTICAL,
+                                      recovery=True)
+
+
 def _tend(client: Any, state: Any, record: dict, origin: Position, current: float) -> Tuple[bool, str, int, int]:
     from . import pen_herd
 
     progress, detail, before, after = pen_herd.tend_pen(client, state, origin, SIZE, gate_cell(origin), record, current)
-    record["next_check"] = current + (pen_herd.TEND_SOON if progress else pen_herd.TEND_IDLE)
+    delay = pen_herd.TEND_SOON if progress else pen_herd.TEND_IDLE
+    if progress and record.get("herd", {}).get("last_action") == "breed":
+        delay = pen_herd.BREED_COOLDOWN
+    record["next_check"] = current + delay
     print(f"ANIMAL PEN: {detail}")
     return progress, detail, before, after
 
@@ -553,7 +592,37 @@ def run_animal_pen(client: Any, state: Any, *, now: Optional[float] = None) -> T
         record.update(origin=list(origin), low=[list(c) for c in low], high=[list(c) for c in high],
                       finished=False, started_at=current)
         print(f"ANIMAL PEN: site chosen at {origin} ({len(high)} column(s) to cut, {len(low)} to fill)")
-    if record.get("finished") and current - _number(record, "inspected_at") < DONE_RECHECK_SECONDS:
+    structures = _custom(state).get("structures")
+    registered = structures.get(KEY) if isinstance(structures, dict) else None
+    if record.get("finished") or (isinstance(registered, dict) and _xyz(registered.get("origin")) == origin):
+        from . import pen_repair
+
+        # Persist a short retry even if an interrupted repair never gets
+        # as far as the tending step. Do not replay the initial earthwork.
+        record["next_check"] = current + REPAIR_RETRY_SECONDS
+
+        result = pen_repair.secure(client, state, origin, house[1])
+        if result is not None:
+            return result
+        # A cached finished flag does not prove the fence still holds stock.
+        # Repair only missing panels. Never dig through a later structure.
+        panels = [(cell, role) for cell, role in pen_plan(origin) if role == "fence"]
+        missing, intact, error = _survey(client, panels)
+        if error:
+            return False, error, intact, intact
+        if missing:
+            from .storehouse import _block
+            if any(_block(client, cell) not in {"minecraft:air", "minecraft:cave_air"} for cell, _ in missing):
+                return False, "unexpected block on the pen boundary", intact, intact
+            _repair_stock(client, state, min(BATCH, len(missing)))
+            placed, stop = _lay(client, state, missing[:BATCH], fence_tops(origin), repair=True)
+            if stop or placed != len(missing):
+                return placed > 0, f"pen repairs: {placed} panels; {stop}", intact, intact + placed
+            result = pen_repair.secure(client, state, origin, house[1])
+            if result is not None:
+                return result
+        record.update(finished=True, inspected_at=current)
+        _register(state, origin)
         return _tend(client, state, record, origin, current)
     plan = pen_plan(origin, record.get("low", ()), record.get("high", ()))
     goto(client, origin[0] + GATE_DX, origin[1] + 1, origin[2] - 2, timeout=60, tolerance=4.0)

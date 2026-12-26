@@ -344,6 +344,17 @@ def _supervise_approach(
     return False
 
 
+def _shield_before_strike(client, snapshot, target, state, shield, opening):
+    """Defer the first shield pulse only for a ready, verified contact strike."""
+    from .contact_defense import strike_first
+
+    if opening and strike_first(client, snapshot, target):
+        api.combat_telemetry.record_combat_action(
+            client, "contact_defense", outcome="strike_first", target=target)
+        return False
+    return _prepare_combat_shield(client, target, state, shield)
+
+
 @_mark_supervised_combat
 def execute_safe_combat(
     client,
@@ -359,17 +370,10 @@ def execute_safe_combat(
     """Fight one target while preserving survival and truthful outcomes."""
     intervention = {"reason": None}
     shielding = {"active": False}
-    shield = {
-        "checked": False,
-        "ready": False,
-        "blocked_until": 0.0,
-        "refresh_at": 0.0,
-    }
+    shield = {"checked": False, "ready": False, "blocked_until": 0.0, "refresh_at": 0.0}
 
     def finish(reason: str, result: bool = False) -> bool:
-        api.combat_telemetry.get_combat_telemetry(
-            client
-        ).set_disengagement_reason(reason)
+        api.combat_telemetry.get_combat_telemetry(client).set_disengagement_reason(reason)
         return result
 
     navigation_watchdog = partial(
@@ -388,6 +392,7 @@ def execute_safe_combat(
 
     started_at = time.time()
     approach_failures = 0
+    opening = True
     while time.time() - started_at < max_duration:
         snapshot = api._get_combat_snapshot(
             client,
@@ -463,11 +468,11 @@ def execute_safe_combat(
         if target_health is not None and float(target_health) <= 0:
             return finish("verified_health_zero", True)
         distance = target.get("distance", 999)
-        if distance >= 7.0 and _is_ranged_target(target, state):
-            from .combat_ranged import (
-                fire_best_ranged_attack,
-                ranged_attack_in_flight,
-            )
+        # Tunnel bow shots already went through the bounded EVADE policy.
+        if api.tunnel_guard.active(client) and not 0 <= distance < 4.5:
+            return finish("tunnel_pursuit_refused")
+        if not shielded_blaze and distance >= 7.0 and _is_ranged_target(target, state):
+            from .combat_ranged import fire_best_ranged_attack, ranged_attack_in_flight
 
             if ranged_attack_in_flight(client) or fire_best_ranged_attack(
                 client, target
@@ -475,6 +480,11 @@ def execute_safe_combat(
                 time.sleep(0.05)
                 continue
 
+        if distance >= 4.5 and api.pearl_watch_guard.incidental(client, snapshot, target=target):
+            from .combat_intent import current_combat_intent
+            intent = current_combat_intent(client)
+            if intent and intent.purpose == "hostile_defense" and intent.authorizes(target):
+                return finish("pearl_watch_hold")
         if stationary_pursuit_refused(client, distance, target, state):
             client.transport.dispatch("cancel", {})
             return finish("cornered_pursuit_refused")
@@ -482,8 +492,8 @@ def execute_safe_combat(
             client.transport.dispatch("cancel", {})
             return finish("weapon_unavailable")
 
-        # Shield any target, including inside 4.5m -- see _prepare_combat_shield.
-        shielding["active"] = _prepare_combat_shield(client, target, state, shield)
+        shielding["active"] = _shield_before_strike(client, snapshot, target, state, shield, opening)
+        opening = False
         if shielded_blaze and not shielding["active"]:
             client.transport.dispatch("cancel", {})
             return finish("shield_unavailable")

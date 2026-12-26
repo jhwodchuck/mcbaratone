@@ -5,7 +5,7 @@ Combat utilities - Mob engagement, retreat logic, and healing.
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional
-from . import combat_telemetry, pen_guard
+from . import combat_telemetry, pen_guard, pearl_watch_guard, tunnel_guard
 from .food_recovery import (
     bounded_exploration_origin,
     collect_edible_drop,
@@ -43,6 +43,8 @@ from .airborne_threat_confirmation import check_villager_descent, handle_transie
 from ..core.exceptions import TransportError
 
 from .defense_evidence import snapshot_skipped_count as _snapshot_skipped_count
+from .nether_safety import has_night
+from .ranged_defense import open_hunt_with_arrows
 from .defense import (
     AttackStyle,
     DefenseDecision,
@@ -1001,7 +1003,7 @@ def hunt_mobs(
         if time.time() - last_time_check > 10:
             last_time_check = time.time()
             state = live_state
-            if day_time >= 13000:
+            if day_time >= 13000 and has_night(live_state):
                  print("  Night detected! Aborting hunt.")
                  exploration.stop(client)
                  return TaskResult.fail("Night detected")
@@ -1062,7 +1064,7 @@ def hunt_mobs(
             if assess_threats([entity], live_state)
             else "passive_hunt"
         )
-        defeated = safe_combat(
+        defeated = open_hunt_with_arrows(client, entity, live_state, target_purpose) or safe_combat(
             client,
             target_id,
             retreat_health=heal_threshold - 2,
@@ -1344,6 +1346,9 @@ def _handle_defense_recovery(
     if allow_safe_recovery_movement and decision.primary is None:
         client._last_defense_intervention = "recovery_movement"
         return False
+    from .defence_walks import idle_hysteresis
+    if idle_hysteresis(client, decision):
+        return False  # fed and healthy: #stop would only end the walk
     print(f"DEFENSE: Recovery mode ({decision.reason})")
     _stop_for_defense(client)
     # Wait for the bite; restarting asynchronous use each tick prevents
@@ -1481,6 +1486,8 @@ def defend_or_flee(
     from .standoff import hold_alerts
     from .buried_creeper import check_buried_creeper
     decision = hold_alerts(client, decision, state, assessments)
+    decision = pearl_watch_guard.hold_watch(client, decision, snapshot, assessments)
+    decision = tunnel_guard.hold_corridor(client, decision, snapshot, assessments)
     if observed_snapshot is None:
         decision = check_buried_creeper(client, decision, snapshot, assessments)
         decision = check_villager_descent(client, decision, snapshot, assessments)
@@ -1525,11 +1532,13 @@ def defend_or_flee(
         if escaped:
             runtime.hold_recovery(8.0)
             return True
-        from .cornered_defense import fight_if_no_escape
+        from .contact_defense import counter_before_relocation
+        if counter_before_relocation(client, primary, assessments):
+            return True
+        tunnel_guard.shield_if_cornered(client, primary, assessments)
+        from .cornered_defense import fight_if_no_escape, handle_non_engageable_escape_failure
         if fight_if_no_escape(
-            client,
-            primary,
-            runtime,
+            client, primary, runtime,
             equip_weapon=equip_best_weapon, fight=_fight_defensive_target,
         ):
             record_strategy(client, TacticalStrategy.CORNERED, decision, "handled")
@@ -1538,8 +1547,6 @@ def defend_or_flee(
             # The attacker is still present. Recovery hysteresis after a failed escape made the bot
             # stand still and heal while being hit; retry defense immediately on the next tick.
             return True
-        from .cornered_defense import handle_non_engageable_escape_failure
-
         if handle_non_engageable_escape_failure(
             client,
             primary,
@@ -1550,12 +1557,10 @@ def defend_or_flee(
         ):
             record_strategy(client, TacticalStrategy.CORNERED, decision, "handled")
             return True
-        # Failed evasion permits in-place last-resort defense, not pursuit.
         print(
             f"DEFENSE: evasion failed {runtime.evade_failures}x against "
             f"{primary.entity.get('type')}; defending in place as a last resort"
         )
-        # Allow adjacent strikes even below the ordinary retreat floor.
         record_strategy(client, TacticalStrategy.CORNERED, decision, "selected")
         record_strategy(client, TacticalStrategy.CORNERED, decision, "attempted")
         defeated = fight_without_pursuit(
@@ -1592,9 +1597,11 @@ def defend_or_flee(
         latest = _get_combat_snapshot(client)
         if latest is not None:
             updated = exclude_authorized_threats(
-                client,
-                assess_threats(latest["entities"], latest["player"]),
+                client, assess_threats(latest["entities"], latest["player"]),
             )
+            if (pearl_watch_guard.incidental(client, latest, updated, target=primary.entity)
+                    or tunnel_guard.incidental(client, latest, updated, primary.entity)):
+                return False
             if updated:
                 escape_target = updated[0].entity
         record_strategy(client, TacticalStrategy.ESCAPE, decision, "selected", target=escape_target)

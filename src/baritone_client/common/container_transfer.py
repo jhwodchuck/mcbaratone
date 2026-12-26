@@ -255,6 +255,7 @@ def withdraw_bounded_items(
     open_attempts: int = 3,
     allow_recovery_access: bool = True,
     require_plain_feed: bool = False,
+    require_single_chest: bool = False,
 ) -> int:
     """Withdraw only enough accepted items to reach ``target_total``.
 
@@ -277,6 +278,11 @@ def withdraw_bounded_items(
         opened = _screen_data(client, screen=screen, complete=True)
         if opened is None:
             return -1
+        if require_single_chest:
+            from .chest_pairs import _block
+
+            if opened[1] != 27 or _block(client, chest)[:2] != ("minecraft:chest", "single"):
+                return -1
         carried = before
         moved = 0
         while carried < target_total:

@@ -18,7 +18,7 @@ for brewing, enchanting, crafting, and validation examples.
 | Command | Inputs and outcome |
 |---|---|
 | `get_version` | Read mod and protocol versions, artifact digest, process identity, registered_handlers and capability flags. |
-| `get_state` | Read position, health, hunger, experience, effects, path state and world identity. |
+| `get_state` | Read position, health, hunger, experience, effects, path state and world identity. With `sleep_v1`, `is_sleeping` reports the player state. `can_sleep_here` checks the local environmental bed rule only, excluding bed access and hostile checks. `is_raining` and `is_thundering` describe weather. `world_time` is the Overworld clock in ticks. |
 | `get_entities` | Survey nearby entities within radius. Use a fresh entity ID before interaction. |
 | `get_combat_snapshot` | Read player and nearby entity evidence together, optionally set radius. |
 | `get_player_pos` | Read player coordinates. |
@@ -90,6 +90,7 @@ for brewing, enchanting, crafting, and validation examples.
 | `edit_sign` | Submit four lines in the matching open sign editor using x,y,z, front, expected_lines and lines. Wait for observed text. |
 | `select_enchantment` | Spend on one observed offer using index, sync_id and workstation_token. |
 | `select_trade` | Choose merchant index. For a purchase pass count, sync_id and the full expected_offer from get_screen to reject a changed offer before spending. |
+| `wake_up` | No arguments. Request departure from bed only while asleep. Check a fresh `get_state.is_sleeping` for wake confirmation. |
 | `close_screen` | Close the current interface. Check cursor and inputs first. |
 | `select_slot` | Select hotbar slot 0 through 8. |
 | `equip` | Request item and slot. Inspect equipped slots afterward. |
@@ -147,3 +148,21 @@ inventory before retrying.
 | `mission_reset` | Reset mission state. Confirm ownership and intent first. |
 | `sequence` | Run sequence or commands. Rollback is partial and cannot guarantee restoring consumed resources. |
 | `debug_reset_circuit` | Operator action that resets the dispatcher circuit breaker. |
+
+## Preventive sleep
+
+The controller offers preventive_sleep near a recorded Overworld home bed
+when the bridge reports a legal sleep window. A thunderstorm also qualifies.
+It checks ground threats first and approaches within one block. It waits
+at least ten minutes after verified rest and a minute after a failed walk
+or bed use. A busy controller retries after five seconds. Nearby phantoms
+or an unreadable local scan defer mining without charging a failed trip.
+
+Inspect job_history.jsonl by attempt_id. sleep_status reports the window,
+reason and seconds since verified sleep (null if unknown) on changes or
+after five minutes. sleep_mining_hold records blocked departures.
+sleep_attempt, bed_entered, bed_exited and sleep_outcome distinguish
+intent, actual player state, waking and final result. Success needs two
+one-second sleeping samples followed by an awake observation. After eight
+seconds the client can request waking even if other players stayed awake.
+This confirms individual rest, not that the whole world skipped the night.

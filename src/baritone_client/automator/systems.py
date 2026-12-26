@@ -79,6 +79,9 @@ class SafetySystem(BackgroundSystem):
     ):
         super().__init__(client, coordination_hub, "SafetySystem", interval=1.0, resources=resources)
         self.state_manager = state_manager
+        from ..common.shield_stats import ShieldStats
+
+        self._shield_stats = ShieldStats()
         self.low_health_threshold = 8.0  # 4 hearts
         self._last_health = 20.0
 
@@ -150,6 +153,11 @@ class SafetySystem(BackgroundSystem):
             # tool (not a weapon) in hand, always mid stationary work rather
             # than inside a supervised goto or combat loop.
             self.try_defend()
+            # Reuse the live player identity after urgent safety work.
+            self._shield_stats.sample(state)
+            from ..common.offhand import recover_shield
+
+            recover_shield(self.client, state)
 
         except Exception as e:
             logger.error(f"Safety Check Failed: {e}")

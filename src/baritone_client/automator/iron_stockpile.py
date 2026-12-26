@@ -610,7 +610,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     from .armor_recovery import _home, _smelt_raw_iron
     from .gold_branch import GOLD_MIN_Y, MiningRoute
     from .mining_checkpoint import checkpoint_progress
-    from .mining_gates import refill_target
+    from .mining_gates import _repairing, refill_target, repair_quota
 
     current = time.time() if now is None else float(now)
     rec = _record(state)
@@ -646,9 +646,13 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         return done(False, reason, retry_after=600.0)
     if trip.kind == "gold" and _gold_pickaxe_ready(client) is None:
         return done(False, "gold trip pickaxe durability unverified", retry_after=600.0)
-    if made := _ensure_iron_pickaxe(client, state):
+    urgent = trip.kind == "iron" and _repairing(state)
+    if not urgent and (made := _ensure_iron_pickaxe(client, state)):
         print(f"IRON SUPPLY: {made}")
-    if _count(client, TORCH) <= MIN_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0):
+    from ..observability import emit_diagnostic
+    torch_before = _count(client, TORCH)
+    refill = torch_before < WANT_TORCHES and anchor is not None and current >= float(rec.get("torch_retry", 0) or 0)
+    if refill:
         from .base_lighting import ensure_torches
 
         rec["torch_retry"] = current + TORCH_RETRY_SECONDS  # never loop on this
@@ -663,15 +667,25 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         if early_gold:
             reason += f" and {IRON_PICKAXE_MIN_INGOTS} carried iron ingots"
         return done(False, reason, retry_after=600.0)
-    lit = _count(client, TORCH) >= MIN_TORCHES
+    torch_after = _count(client, TORCH)
+    if torch_after >= WANT_TORCHES:
+        rec.pop("torch_retry", None)  # A successful refill must not delay the next trip's supplies.
+    lit = torch_after >= MIN_TORCHES
     saved_spine = rec.get("spine", [])
-    if not lit and saved_spine and min(c[1] for c in saved_spine) < saved_spine[0][1] - 12:
+    deep_dark = not lit and saved_spine and min(c[1] for c in saved_spine) < saved_spine[0][1] - 12
+    if deep_dark:
         # The miner refuses deep unlit work. Do not spend the entire trip
         # walking down a saved route whose prerequisite is still missing.
         rec["torch_retry"] = min(float(rec.get("torch_retry", current) or current), current + 600.0)
+    emit_diagnostic("mining_torches", kind=trip.kind, before=torch_before, after=torch_after,
+                    target=WANT_TORCHES, attempted=refill, retry_at=rec.get("torch_retry"))
+    if deep_dark:
         return done(False, "deep saved mine needs torches before descent; route preserved", retry_after=600.0)
     if not lit:
         print("IRON SUPPLY: no torches; running a shorter dark trip")
+    from .mining_departure import prepare_reserve
+    if reason := prepare_reserve(client, state, trip.kind, early_gold):
+        return done(False, reason, retry_after=180.0)
     entrance = rec.get("entrance")
     entrance = tuple(entrance) if isinstance(entrance, (list, tuple)) and len(entrance) == 3 else choose_entrance(client, state)
     if entrance is None:
@@ -697,7 +711,9 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         # Walk to the intact part; the entrance height still anchors the miner.
         print(f"IRON SUPPLY: saved route lost its floor near the entrance; starting at step {start} {spine[start]}")
         spine = spine[start:]
-    if not goto(client, *spine[0], timeout=150, tolerance=0.8) or not _at_cell(client, spine[0]):
+    from ..common.defence_walks import walk_resuming
+    if not walk_resuming(client, lambda t: goto(client, *spine[0], timeout=t, tolerance=0.8), 150,
+                         label="mine entrance approach") or not _at_cell(client, spine[0]):
         rec["approach_failures"] = int(rec.get("approach_failures", 0) or 0) + 1
         # Interrupted travel does not establish bad terrain or depleted ore.
         # Retain the proven route; fresh navigation/terrain checks still gate it.
@@ -710,31 +726,33 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
 
     from ..common.inventory import count_item
     from ..common.incidental_ores import dug_detail, wanted_ores
-    from ..common.piglin_ward import GOLD, GOLD_ORES, RAW_GOLD, WARD_GOLD, _banked_near_home, gold_wanted, stock_ward
+    from ..common.piglin_ward import GOLD, GOLD_ORES, RAW_GOLD, WARD_GOLD, WARD_STOCK, _banked_near_home, gold_wanted, stock_ward
 
     gold_trip = trip.kind == "gold"
-    iron_tier = has_iron_tier_pickaxe(client)
-    incidental = not gold_trip and iron_tier and gold_wanted(client, state)
+    iron_tier = not urgent and has_iron_tier_pickaxe(client)
+    extras = frozenset() if urgent else wanted_ores(client, state, iron_tier=iron_tier)
+    if not gold_trip and iron_tier and gold_wanted(client, state):
+        extras = extras | GOLD_ORES
     route = MiningRoute(skipped, spine, rec, gold=gold_trip)
     save = checkpoint_progress(client, state, rec)
-    miner = TunnelMiner(
-        client, surface_y=entrance[1],
+    miner = TunnelMiner(client, surface_y=entrance[1],
         deadline=time.monotonic() + route_travel_seconds(route.spine),
         spine=route.spine, entrance=entrance, min_y=GOLD_MIN_Y if gold_trip else MIN_Y,
         patience=12.0 if lit else DARK_PATIENCE,
         on_progress=lambda trail: save(route.complete(trail)),
-        gold_trip=gold_trip, extra_ores=(GOLD_ORES if incidental else frozenset()) | wanted_ores(client, state, iron_tier=iron_tier),
+        gold_trip=gold_trip, extra_ores=extras, prefer_stone=urgent,
     )
-    miner.protect_floors(spine)
+    miner.reserve_escape_pick = True
+    miner.protect_floors(skipped + spine)
     trip.stats = miner.stats
     raw_start = count_item(client, RAW_IRON)
     target_item = RAW_GOLD if gold_trip else RAW_IRON
     trip.raw_before = count_item(client, RAW_GOLD) if gold_trip else raw_start
     if gold_trip:
         rec["gold_retry"] = current + GOLD_RETRY  # Pace interrupted descents too.
-        goal = max(0, WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
+        goal = max(0, WARD_STOCK * WARD_GOLD - count_item(client, GOLD) - _banked_near_home(state, (GOLD,)))
     else:
-        goal = raw_start + max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before))
+        goal = raw_start + repair_quota(client, state, raw_start, max(1, min(MAX_RAW_PER_TRIP, TARGET_STOCK - before)))
     reason = ""
     try:
         miner.descend(route.spine)
@@ -748,7 +766,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     trip.mine_stop = reason or "done"
     returned = reason != "died" and miner.retreat()
     rec["return_pending"] = not returned and reason != "died" and len(rec["spine"]) > 1
-    rec["return_attempts"] = 0
+    rec.update(return_attempts=0, return_best_index=len(rec["spine"]))
     trip.returned = returned
     raw_end = count_item(client, RAW_IRON)
     trip.raw_after = count_item(client, RAW_GOLD) if gold_trip else raw_end
@@ -776,9 +794,8 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     detail = (f"mined {mined} raw iron ({reason or 'done'}); smelted {smelted}; banked {banked}; "
               f"{miner.stats.moves} tunnel moves{gold_detail}{'; ' + ward if ward else ''}{return_detail}")
     return done(trip.raw_after > trip.raw_before and returned, detail,
-                quota_met=gold_trip and trip.raw_after >= goal,
+                quota_met=gold_trip and trip.raw_after >= goal and "crafted a golden helmet" not in ward,  # WARD_STOCK
                 retry_after=600.0 if reason != "no reachable iron" else None)
-
 
 __all__ = [
     "GOLD_TRIP_REST", "LOW_STOCK", "banked_iron", "choose_entrance", "gold_trip_due", "iron_stock",

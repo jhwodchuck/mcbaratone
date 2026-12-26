@@ -38,6 +38,9 @@ class Bot(FakeWorld):
 @pytest.fixture
 def bot(monkeypatch):
     w = Bot()
+    monkeypatch.setattr("baritone_client.automator.mining_departure.prepare_reserve", lambda *_: "")
+    monkeypatch.setattr("baritone_client.common.mining_reserve._select_working", lambda *_: True)
+    monkeypatch.setattr("baritone_client.common.mining_reserve.check_after_use", lambda *_: None)
     monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for",
                         lambda *_a: SimpleNamespace(list_containers=lambda: []))
     monkeypatch.setattr("baritone_client.common.navigation.goto", w.goto)
@@ -835,11 +838,24 @@ def _gold_trip(bot, monkeypatch, dug_gold, mined_iron):
 
 def test_a_gold_trip_targets_only_the_missing_ward_gold_and_then_rests(bot, gold, monkeypatch):
     bot.gold_ingots, bot.raw_gold = 1, 1
-    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=3, mined_iron=0)
-    assert goals == [4]
-    assert "raw gold 1->4 (goal 4)" in detail
-    assert ok and "dug 3 gold ore" in detail  # gold alone is a successful trip
+    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=8, mined_iron=0)
+    assert goals == [9]  # a helmet and a spare, less the carried ingot
+    assert "raw gold 1->9 (goal 9)" in detail
+    assert ok and "dug 8 gold ore" in detail  # gold alone is a successful trip
     assert rec["gold_next"] == 1000 + iron_stockpile.GOLD_TRIP_REST
+
+
+def test_a_crafted_helmet_skips_the_long_gold_rest(bot, gold, monkeypatch):
+    """Live A1 2026-12-16: a helmet worn out in the Nether waited 95 min for a gold trip."""
+    from baritone_client.common import piglin_ward
+
+    monkeypatch.setattr(piglin_ward, "stock_ward",
+                        lambda _c, _s: "smelted 9 gold; crafted a golden helmet for piglins")
+    bot.gold_ingots, bot.raw_gold = 1, 1
+    ok, detail, goals, rec = _gold_trip(bot, monkeypatch, dug_gold=8, mined_iron=0)
+    assert ok and goals == [9] and "crafted a golden helmet" in detail
+    assert "gold_next" not in rec
+    assert rec["gold_retry"] == 1000 + iron_stockpile.SUCCESS_REST
 
 
 def test_a_gold_trip_that_finds_nothing_is_not_a_success(bot, gold, monkeypatch):
@@ -884,10 +900,16 @@ def test_resume_preserves_unrelated_gold_rest(bot, gold, changed):
     assert not iron_stockpile.supply_due(bot, st, now=2000)
 
 
+def piglin_ward_gold():
+    from baritone_client.common.piglin_ward import WARD_GOLD
+
+    return WARD_GOLD
+
+
 def test_gold_quota_accounts_for_ingots_near_home(bot, gold, monkeypatch):
     monkeypatch.setattr("baritone_client.common.piglin_ward._banked_near_home", lambda *_: 3)
     ok, _, goals, _ = _gold_trip(bot, monkeypatch, dug_gold=2, mined_iron=0)
-    assert ok and goals == [2]
+    assert ok and goals == [2 * piglin_ward_gold() - 3]
 
 
 def test_an_iron_refill_keeps_its_target_and_sets_no_gold_rest(bot, gold, monkeypatch):
@@ -997,3 +1019,42 @@ def test_a_trip_digs_wanted_ore_it_passes_and_says_so(bot, monkeypatch, pickaxe)
     assert ok and lapis <= seen[0] and "dug 3 lapis ore" in detail
     assert asked == [pickaxe == "minecraft:iron_pickaxe"], "diamond/emerald only with an iron-tier pickaxe"
     assert not piglin_ward.GOLD_ORES & seen[0]
+
+@pytest.mark.parametrize("start", [6, 11, 12])
+def test_mining_tops_up_below_target_and_rechecks_next_trip(bot, monkeypatch, start):
+    bot.torches = start
+    requests, events = [], []
+
+    def refill(client, state, wanted, anchor):
+        requests.append(wanted)
+        client.torches = wanted
+
+    monkeypatch.setattr("baritone_client.automator.base_lighting.ensure_torches", refill)
+    monkeypatch.setattr("baritone_client.observability.emit_diagnostic",
+                        lambda event, **fields: events.append(fields) if event == "mining_torches" else None)
+    st = state()
+    iron_stockpile.run_supply_trip(bot, st, now=1000.0)
+    assert events[0]["before"] == start and events[0]["after"] == 12
+    assert events[0]["attempted"] == (start < 12)
+    assert events[0]["retry_at"] is None
+    bot.pos, bot.torches = ENTRANCE, 6
+    iron_stockpile.run_supply_trip(bot, st, now=2000.0)
+    assert requests == ([12, 12] if start < 12 else [12])
+
+
+def test_a_defence_abort_on_the_entrance_approach_walks_again(bot, monkeypatch):
+    """Live A1 2026-12-15: every 'could not reach the mine entrance' followed a DEFENSE line."""
+    with_ore(bot, 64)
+    real_goto, approaches = bot.goto, []
+    monkeypatch.setattr("baritone_client.common.defence_walks._settle", lambda *_a: True)
+
+    def interrupted(client, x, y, z, **kwargs):
+        if kwargs.get("tolerance") == 0.8 and not approaches:
+            approaches.append((x, y, z))
+            client._last_navigation_outcome = "defense_abort"
+            return False
+        return real_goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr("baritone_client.common.navigation.goto", interrupted)
+    ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000.0)
+    assert approaches and ok and "mined" in detail

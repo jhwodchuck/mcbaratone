@@ -34,16 +34,18 @@ def complete_tactical_snapshot(snapshot):
         return False
     entities = snapshot.get("entities")
     return (
-        snapshot.get("snapshot_version") == 1
+        type(snapshot.get("snapshot_version")) is int and snapshot["snapshot_version"] == 1
+        and all(snapshot.get(flag, True) is True for flag in ("complete", "success", "snapshot_valid"))
         and type(snapshot.get("tick")) is int
         and type(snapshot.get("skipped_count")) is int
         and snapshot["skipped_count"] == 0
         and not snapshot.get("serialization_errors")
         and isinstance(snapshot.get("player"), dict)
         and isinstance(entities, list)
-        and snapshot.get("count") == len(entities)
-        and all(isinstance(entity, dict) and entity.get("id") is not None
+        and type(snapshot.get("count")) is int and snapshot["count"] == len(entities)
+        and all(isinstance(entity, dict) and type(entity.get("id")) is int
                 for entity in entities)
+        and len({entity["id"] for entity in entities}) == len(entities)
     )
 
 
@@ -61,16 +63,25 @@ def _on_safe_footing(player):
     )
 
 
+def identified_player(player):
+    world = player.get("world_identity")
+    dimension = player.get("dimension")
+    uuid = player.get("entity_uuid")
+    if (not isinstance(dimension, str) or not dimension or not isinstance(uuid, str) or not uuid
+            or not isinstance(world, dict) or type(world.get("version")) is not int
+            or world["version"] != 1 or world.get("dimension_context") != dimension):
+        return False
+    if world.get("scope") == "multiplayer":
+        return isinstance(world.get("server_address"), str) and bool(world["server_address"].strip())
+    return world.get("scope") == "singleplayer" and type(world.get("seed")) is int
+
+
 def _player_scope(player):
     world = player.get("world_identity")
     uuid = player.get("entity_uuid")
     entity_id = player.get("entity_id")
     dimension = player.get("dimension")
-    if (
-        not isinstance(world, dict) or world.get("dimension_context") != dimension
-        or not isinstance(uuid, str) or not uuid or type(entity_id) is not int
-        or not isinstance(dimension, str)
-    ):
+    if not identified_player(player) or type(entity_id) is not int:
         return None
     return dimension, world, uuid, entity_id
 

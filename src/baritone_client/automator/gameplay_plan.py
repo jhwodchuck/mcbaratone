@@ -25,7 +25,7 @@ def eye_needs(eyes: int, pearls: int, powder: int, rods: int) -> EyeNeeds:
 
 
 EXPEDITIONS = (Phase.NETHER_AND_BLAZE, Phase.WORLD_UNLOCK)
-URGENT = frozenset((Kind.SELF_DEFENSE, Kind.FOOD_RECOVERY))
+URGENT = frozenset((Kind.SELF_DEFENSE, Kind.FOOD_RECOVERY, Kind.PREVENTIVE_SLEEP))
 
 
 def focus_frontier(planner, candidates, completed, role):
@@ -139,8 +139,12 @@ def plan_turn(phase, signals, *, focused, optional_spent, resupply, food_check, 
         ward = ward_check()
         if ward:
             return TurnPlan(phase, "gold", ward, providers("gold"), "held", eyes)
-    # A full pack merits one eligible tidy, never an indefinite departure hold.
-    if signals.free_pack_slots == 0 and not optional_spent:
+    # Keep verification first, then allow one tidy before seeking pearls.
+    from .iron_stockpile import ROOM_WANTED
+
+    free = signals.free_pack_slots
+    crowded = type(free) is int and 0 <= free < ROOM_WANTED
+    if not optional_spent and (free == 0 or (not need_blaze_trip and crowded)):
         return TurnPlan(phase, "make_room", allowed=providers("space"), eyes=eyes)
     if need_blaze_trip:
         # Optional equipment work needs a verified pack observation. A
@@ -204,7 +208,10 @@ def remember_action(runtime, plan, outcome, elapsed):
         history = runtime["expedition_actions"] = {}
     prior = history.get(kind.value)
     stalls = prior.get("stalls", 0) if isinstance(prior, dict) else 0
-    progressed = outcome.success and outcome.after > outcome.before
+    # A tidy reports the missing slots, which shrink on success.
+    shrinks = kind is Kind.PACK_UPKEEP
+    progressed = (outcome.success is True and type(outcome.before) is int and type(outcome.after) is int
+                  and (outcome.before - outcome.after if shrinks else outcome.after - outcome.before) > 0)
     history[kind.value] = {
         "stalls": 0 if progressed else min(8, 1 + (stalls if type(stalls) is int else 0)),
         "elapsed_ms": max(0, int(elapsed * 1000)),

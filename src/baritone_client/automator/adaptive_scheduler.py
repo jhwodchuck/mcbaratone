@@ -10,6 +10,7 @@ import time
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
+from ..common import nether_activity
 from ..common.combat import get_nearby_entities
 from ..common.standoff import reaching_threats
 from ..common.husbandry import BREEDING_FOOD, breed_nearby
@@ -20,7 +21,7 @@ from ..common.piglin_ward import nether_ward_hold_reason
 from ..common.storage_organizer import run_quartermaster_cycle
 from ..observability import job_attempt
 from .expedition_observation import observed_data
-from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs
+from . import gameplay_plan, goal_reservations, local_upkeep, station_jobs, utility_jobs, verification_backoff, unlock_recovery
 from . import animal_pen, bow_kit, gear_recycling, home_works, iron_stockpile, mining_prep, storm_rest
 from .end_readiness import (
     FleetRole, allows_local_work, fleet_role, record_readiness,
@@ -42,12 +43,7 @@ from .state_manager import Phase
 from .specialty_scheduler import select_profile_specialty_opportunities, select_specialty_opportunity
 from .work_progress import productive_snapshot, record_productive_attempt
 from .work_retry import prioritize_recovery, retry_cooldown
-CROP_BLOCKS = (
-    "minecraft:wheat",
-    "minecraft:carrots",
-    "minecraft:potatoes",
-    "minecraft:beetroots",
-)
+CROP_BLOCKS = ("minecraft:wheat", "minecraft:carrots", "minecraft:potatoes", "minecraft:beetroots")
 _ROLE_OPPORTUNITY_KINDS = frozenset({OpportunityKind.END_SUPPLY, OpportunityKind.NETHER_SUPPLY,
     OpportunityKind.ENCHANTING_XP, OpportunityKind.DIMENSION_ENTRY, OpportunityKind.ENCHANTING_MATERIAL,
     OpportunityKind.END_FRONTIER, OpportunityKind.END_CITY_ROUTE})
@@ -169,7 +165,7 @@ def _position(snapshot: Mapping[str, Any]) -> Tuple[int, int, int]:
     try:
         return (
             int(float(raw.get("x", 0) or 0)),
-            int(float(raw.get("y", 64) or 64)),
+            int(float(raw.get("y", 64))),
             int(float(raw.get("z", 0) or 0)),
         )
     except (TypeError, ValueError):
@@ -481,10 +477,18 @@ class AdaptiveScheduler:
             ward_check=lambda: nether_ward_hold_reason(self.client, self.state, signals.dimension),
         )
         goal_reservations.set_goal(self.state, objective.phase if objective else None)
+        plan = verification_backoff.pace(self.state, objective, signals, plan)
+        plan = unlock_recovery.pace(self.state, signals, plan)
         trace.plan, trace.ward_gate, hold = plan, plan.ward_gate, plan.hold
         if allows_local_work(role):
             opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace, plan=plan)
-            if opportunity is not None:
+            # Pace a blocked departure without charging a trip failure or cooldown.
+            if (opportunity and opportunity.kind in (OpportunityKind.GOLD_TRIP, OpportunityKind.IRON_REFILL,
+                                                      OpportunityKind.IRON_MINE)
+                    and storm_rest.defer_mining(self.client, self.state)):
+                hold = f"{opportunity.kind.value} deferred for sleep or nearby phantoms"
+                trace.mining_reasons[opportunity.kind.value] = "sleep_or_phantoms"
+            elif opportunity is not None:
                 trace.emit(local=opportunity)
                 start = time.monotonic()
                 outcome = self.run_local_opportunity(opportunity)
@@ -560,10 +564,21 @@ class AdaptiveScheduler:
             recovery_only=preparing and plan.step != "meals",
         )
         specialty_candidates = trace.offers if trace is not None else []
-        if primary is not None and primary.kind in (OpportunityKind.SELF_DEFENSE, OpportunityKind.FOOD_RECOVERY):
+        if primary is not None and primary.kind is OpportunityKind.FOOD_RECOVERY:
+            return primary
+        if signals.observed and "overworld" in str(signals.dimension):
+            if reason := storm_rest.sleep_due(self.client, self.state):
+                return LocalOpportunity(OpportunityKind.PREVENTIVE_SLEEP, 300, reason)
+        if primary is not None and primary.kind is OpportunityKind.SELF_DEFENSE:
             return primary
         if preparing and not plan.allowed:
+            if plan.step == "rearm" and role is FleetRole.BALANCED:
+                return local_upkeep.rearm_work(self.state, signals, current_time, self._cooldown_ready,
+                                               trace, client=self.client)
             return None
+        if preparing and plan.step == "unlock_recovery":
+            return unlock_recovery.choose(self.client, self.state, signals, current_time,
+                                          self._cooldown_ready, trace, plan)
         if preparing and plan.step in ("make_room", "blaze_supply"):
             return local_upkeep.departure_work(self.client, self.state, signals, current_time,
                                                self._cooldown_ready, trace, plan)
@@ -716,7 +731,7 @@ class AdaptiveScheduler:
             elif opportunity.kind is OpportunityKind.GEAR_RECYCLING:
                 result = OpportunityResult(opportunity, *gear_recycling.run_gear_recycling(self.client, self.state))
             elif opportunity.kind is OpportunityKind.HOUSE_UPKEEP:
-                options = {"lighting": True} if opportunity.target_item == "minecraft:torch" else {}
+                options = house_upkeep.job_options(opportunity.target_item)
                 result = OpportunityResult(opportunity, *house_upkeep.run_house_upkeep(self.client, self.state, **options))
             elif opportunity.kind is OpportunityKind.PACK_UPKEEP:
                 tidy = (pack_upkeep.make_pack_space if opportunity.target_item == "pack_space"
@@ -724,6 +739,8 @@ class AdaptiveScheduler:
                 result = OpportunityResult(opportunity, *tidy(self.client, self.state))
             elif opportunity.kind is OpportunityKind.BOW_KIT:
                 result = OpportunityResult(opportunity, *bow_kit.run_bow_kit(self.client, self.state))
+            elif opportunity.kind is OpportunityKind.PREVENTIVE_SLEEP:
+                result = OpportunityResult(opportunity, *storm_rest.run_sleep(self.client, self.state))
             elif opportunity.kind is OpportunityKind.SELF_DEFENSE:
                 rested = storm_rest.rest_from_phantoms(self.client, self.state)
                 result = OpportunityResult(opportunity, *(rested or run_self_defense(self.client, self.observe)))
@@ -737,12 +754,13 @@ class AdaptiveScheduler:
                 )
                 result = OpportunityResult(opportunity, success, detail, before_total, after_total)
         except Exception as exc:
-            result = OpportunityResult(
-                opportunity,
-                False,
-                f"{type(exc).__name__}: {exc}",
-            )
+            # A death swallowed here never reaches the phase executor's handler.
+            nether_activity.emit_if_death(exc, self.client, self.state)
+            result = OpportunityResult(opportunity, False, f"{type(exc).__name__}: {exc}")
         self._record_opportunity_result(result)
+        if opportunity.kind is OpportunityKind.PREVENTIVE_SLEEP:
+            # Rest neither produces resources nor advances the stalled-work relocation counter.
+            return result
         if (
             opportunity.assigned_role
             and opportunity.assigned_role != fleet_role(self.state).value

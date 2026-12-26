@@ -97,6 +97,28 @@ def report(records):
                             crafts["observed_input_loss"][input_item] += amount
                 else:
                     crafts["unknown_input_loss"] += 1
+        elif event == "furnace_station":
+            entry = job("furnace_bank")
+            status = row.get("status")
+            if isinstance(status, str):
+                entry.setdefault("station_checks", Counter())[status] += 1
+        elif event == "pen_yield":
+            entry = job("animal_pen")
+            entry["last_pen_check"] = {k: row[k] for k in (
+                "unix_time", "action", "family", "success", "gate_closed", "after", "detail") if k in row}
+            if row.get("success") is True and row.get("gate_closed") is True:
+                action = row.get("action")
+                if action == "lure":
+                    count = row.get("secured")
+                    if type(count) is int and count > 0:
+                        entry["animals_secured"] = entry.get("animals_secured", 0) + count
+                elif action == "breed":
+                    add("animal_pen", "offspring", row.get("offspring"))
+                elif action == "cull":
+                    meat = {"pig": "porkchop", "cow": "beef", "chicken": "chicken",
+                            "sheep": "mutton"}.get(str(row.get("family")))
+                    if meat:
+                        add("animal_pen", "minecraft:" + meat, row.get("meat_collected"))
         elif event == "production_yield":
             for item, count in row.get("items", {}).items():
                 add(row.get("source"), item, count)

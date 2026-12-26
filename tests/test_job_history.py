@@ -116,3 +116,15 @@ def test_phase_selection_does_not_claim_completion(directory, monkeypatch):
     assert records(directory)[0]["outcome"] == "phase"
     monkeypatch.setattr(obs, "emit_event", lambda *args, **kw: 1 / 0)
     assert choose() is result
+
+
+def test_history_preserves_both_mining_and_return_failures(directory):
+    obs.emit_diagnostic("tunnel_dig_controls", outcome="busy", duration_ms=5000, attempts=10)
+    obs.emit_event("mining_trip", mining_stop_reason="controls busy", stop_reason="off route", returned=False)
+    obs.emit_diagnostic("tunnel_rejoin", position=(1, 2, 3), target=(2, 2, 3), steps=1)
+    obs.emit_diagnostic("pearl_egress", reason="tunnel_verified", detail="verified return")
+    wait, trip, rejoin, recovery = records(directory)
+    assert wait["duration_ms"] == 5000 and wait["attempts"] == 10
+    assert (trip["mining_stop_reason"], trip["stop_reason"]) == ("controls busy", "off route")
+    assert rejoin["steps"] == 1 and rejoin["target"] == [2, 2, 3]
+    assert recovery["detail"] == "verified return"

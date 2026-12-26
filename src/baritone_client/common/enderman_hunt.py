@@ -1,59 +1,32 @@
-"""Ender pearl acquisition via Enderman hunting.
-
-Split out of :mod:`nether` so the hunt's safety logic has room to live under
-the repository size budgets.
-
-This hunt is deliberately provocative -- looking at an Enderman is what aggroes
-it -- and it parks the bot in dark, low-altitude cave pockets. Bot07 died three
-times in one session here, every time shot by a skeleton sharing those caves,
-because the loop had no health check, no hostile defense, never fought what it
-provoked, and could not perceive its own death. Keep the defensive tick in
-every wait path.
-"""
+"""Bounded Enderman scouting, shelter preparation and pearl collection."""
 
 import logging
+import math
 import time
-from typing import Any, Dict
+from types import SimpleNamespace
 
-from .combat import (
-    defend_or_flee,
-    eat_until_hunger,
-    ensure_alive,
-    heal_if_needed,
-    hunt_mobs,
-    safe_combat,
-)
+from . import defence_walks, pearl_combat, pearl_recovery, pearl_shelter, pearl_sites
+from .combat import defend_or_flee, eat_until_hunger, ensure_alive, heal_if_needed
 from .inventory import count_item, get_equipped_armor
 from .navigation import goto as _supervised_goto
-from .nether import _block_id, _entities, _found_blocks, _world_difficulty
-from .tasks import PlayerDeathDetected
+from .nether import _world_difficulty
+from .pearl_telemetry import Hunt
+from .pearl_rotation import note_watch, rested_sites
+from .tasks import (PlayerDeathDetected, SurvivalRecoveryRequired, ProgressRecoveryRequired,
+                    IncrementalProgressRequired, PacingHoldRequired)
 
+PEARL = "minecraft:ender_pearl"
 logger = logging.getLogger(__name__)
 
-
-# Enderman hunting deliberately provokes a 40-health mob and parks the bot in
-# dark, low-altitude cave pockets. In practice the fatal damage came from the
-# unrelated hostiles sharing those caves (skeletons every time), so the hunt
-# needs the ordinary defensive reflexes rather than Enderman-specific tactics.
-# An unarmored bot takes full damage from every hostile sharing the cave. The
-# fleet's 20 deaths on 2026-08-06 were 8 zombies, 7 skeletons, 4 creepers and
-# only 1 Enderman, and the defense telemetry read "only 0/4 armor pieces" every
-# time. Provoking a 40-health mob while naked cannot be made survivable by any
-# amount of combat tuning.
 _ENDERMAN_MIN_ARMOR_PIECES = 3
 _ENDERMAN_MIN_HEALTH = 12.0
 # Natural regeneration stops entirely below 18 food, so a hunt started under it
 # cannot heal from the fight it is about to start.
 _ENDERMAN_MIN_FOOD = 18
-_ENDERMAN_RETREAT_HEALTH = 8.0
-# Consecutive visited spawn locations that yield no pearl before the hunt is
-# abandoned. Overworld cave Enderman rates are low enough that an unbounded
-# hunt burns its whole timeout at 0/12 without this.
-_ENDERMAN_BARREN_VISITS = 6
-# Travel legs run through the supervised navigator so hostile defense and the
-# death check fire every half second while walking, not only between loop
-# iterations.
-_ENDERMAN_TRAVEL_TIMEOUT = 60
+# A damaged roof or regrowing plants must not buy unlimited free retries.
+_MAX_BUILD_HOLDS = 3
+# One full 11,000-tick hunting window at 20 TPS, even if the world clock stalls.
+_MAX_NIGHT_WATCH = 550
 
 
 def _enderman_safety_tick(client) -> bool:
@@ -63,7 +36,8 @@ def _enderman_safety_tick(client) -> bool:
     that actually kill a bot standing in a cave, and it raises
     ``PlayerDeathDetected`` so a dead player can never keep hunting.
     """
-    defend_or_flee(client)
+    if defend_or_flee(client):
+        return False
     heal_if_needed(client, threshold=_ENDERMAN_MIN_HEALTH)
     eat_until_hunger(client, minimum_food=_ENDERMAN_MIN_FOOD)
 
@@ -80,8 +54,8 @@ def _enderman_safety_tick(client) -> bool:
         )
         return False
 
-    health = float(state.get("health", 20) or 0)
-    food = int(state.get("food", 20) or 0)
+    health = float(state.get("health", 0) or 0)
+    food = int(state.get("food_level", state.get("food", 0)) or 0)
     if health < _ENDERMAN_MIN_HEALTH or food < _ENDERMAN_MIN_FOOD:
         logger.warning(
             "Pausing Enderman hunt: health %.1f food %d below the %.1f/%d "
@@ -95,290 +69,424 @@ def _enderman_safety_tick(client) -> bool:
     return True
 
 
-def _engage_enderman(client, entity: Dict[str, Any]) -> bool:
-    """Provoke one Enderman and then actually fight it.
-
-    Looking at an Enderman is what aggroes it, so the previous provoke-then-
-    sleep loop reliably started fights it never joined.
-    """
-    entity_pos = entity.get("position", {})
-    entity_id = entity.get("id")
-    if entity_pos.get("x") is None or entity_id is None:
-        return False
-
-    client.transport.dispatch(
-        "look_at",
-        {
-            "x": entity_pos.get("x", 0),
-            "y": entity_pos.get("y", 0) + 1.5,
-            "z": entity_pos.get("z", 0),
-        },
-    )
-    return bool(
-        safe_combat(
-            client,
-            entity_id,
-            retreat_health=_ENDERMAN_RETREAT_HEALTH,
-            purpose="ender_pearl_hunt",
-            source="hunt_endermen",
-            target_metadata=entity,
-        )
-    )
+def _live(client):
+    live = client.transport.dispatch("get_state", {})
+    ensure_alive(client, live)
+    if (live.get("error") or live.get("success") is False
+            or live.get("dimension") != "minecraft:overworld"):
+        raise ValueError("not in observed Overworld")
+    return live
 
 
-def _scan_spawn_locations(
-    client,
-    current_x: int,
-    current_z: int,
-    *,
-    scan_radius: int,
-    min_ceiling_height: int,
-) -> list:
-    """Return up to five candidate Enderman spawn spots near the player.
-
-    Candidates need open space overhead (Endermen are three blocks tall) and,
-    lacking a light-level route on the bridge, are restricted to low altitudes
-    as a proxy for darkness.
-    """
-    logger.debug(
-        "Scanning for optimal Enderman spawn locations from (%d, %d)",
-        current_x,
-        current_z,
-    )
-    blocks = _found_blocks(
-        client.transport.dispatch(
-            "find_blocks",
-            {
-                "blocks": [
-                    "minecraft:stone",
-                    "minecraft:dirt",
-                    "minecraft:grass_block",
-                ],
-                "radius": min(scan_radius, 32),
-                "limit": 256,
-            },
-        )
-    )
-    if not blocks:
-        return []
-
-    potential_spawns = []
-    for block in blocks:
-        bx, by, bz = block.get("x", 0), block.get("y", 0), block.get("z", 0)
-
-        # Check for high ceiling (open space above)
-        ceiling_height = 0
-        for height in range(1, min_ceiling_height + 2):
-            block_type = _block_id(
-                client.transport.dispatch(
-                    "get_block",
-                    {"x": bx, "y": by + height, "z": bz},
-                )
-            )
-            if block_type in ["minecraft:air", "minecraft:cave_air"]:
-                ceiling_height += 1
-            else:
-                break
-
-        if ceiling_height >= min_ceiling_height and by < 60:
-            potential_spawns.append((bx, by, bz, ceiling_height))
-
-    # Higher ceilings are better for Enderman spawning.
-    potential_spawns.sort(key=lambda spawn: spawn[3], reverse=True)
-    return potential_spawns[:5]
+def _position(live):
+    pos = tuple(live["block_position"][k] for k in "xyz")
+    if not all(type(v) is int for v in pos):
+        raise ValueError("unreadable position")
+    return pos
 
 
-def hunt_endermen(client, target_count: int = 12, timeout: int = 900) -> int:
-    """
-    Enhanced Enderman hunting with optimal spawn location detection and mob luring tactics.
+def _travel(client, goal, hunt, deadline):
+    if _position(_live(client)) == goal:
+        return "arrived"
+    attempts = 0
 
-    Key optimizations:
-    - Finds dark areas with high ceilings (≥3 blocks) for optimal Enderman spawning
-    - Uses systematic area scanning to locate Enderman-rich zones
-    - Implements mob luring by looking at Endermen to provoke them
-    - Continuously monitors collection progress and adjusts strategy
-    """
+    def approach(timeout):
+        nonlocal attempts
+        if attempts:
+            if pearl_recovery._pending(client) or not _enderman_safety_tick(client):
+                return False
+            here = _position(_live(client))
+            if not pearl_shelter._safe(client, here):
+                return False
+            hunt.record("resume_approach", position=here, reason="defense settled")
+        attempts += 1
+        if time.time() >= deadline:
+            return False
+        with pearl_shelter.movement_guard(client):
+            ok = _supervised_goto(client, *goal, timeout=timeout, tolerance=0.7,
+                                  route_guard=lambda s: s.get("dimension") == "minecraft:overworld")
+        if not ok and client._last_navigation_outcome == "unknown":
+            # Other walks may retry on the requested outcome. This hunt must
+            # observe the previous goal actually stopped before moving again.
+            raise _UnconfirmedStop
+        return ok
+
     try:
-        logger.info("Starting enhanced Enderman hunt for %d pearls", target_count)
-        start_time = time.time()
-        pearls_start = count_item(client, "minecraft:ender_pearl")
+        arrived = defence_walks.walk_resuming(
+            client, approach, 35, label="pearl shelter approach",
+            hard_deadline=time.monotonic() + max(0, deadline - time.time()))
+    except _UnconfirmedStop:
+        hunt.record("navigation_stop", position=goal, reason="unconfirmed stop")
+        return "unsafe"
+    live = _live(client)
+    if arrived and _position(live) == goal and live.get("is_on_ground") is True:
+        hunt.record("arrival", position=goal)
+        return "arrived"
+    reason = client._last_navigation_outcome or "unverified"
+    stalled = reason in ("stalled", "timeout")
+    hunt.record("navigation_stall" if stalled else "navigation_stop", position=goal, reason=reason)
+    # A grass-covered center may be unreachable until the builder clears it.
+    # Survey from within the footprint. prepare() still requires exact center
+    # occupancy and a freshly verified roof before allowing any combat.
+    here = _position(live)
+    if (stalled and here in pearl_shelter._square(goal) and not pearl_recovery._pending(client)
+            and pearl_shelter._here(client) == here and pearl_shelter._safe(client, here)):
+        hunt.record("nearby_survey", position=here, reason=reason)
+        return "nearby"
+    return "stalled" if stalled else "unsafe"
 
-        # Check the cheap local precondition before any bridge traffic: an
-        # already-satisfied target must not start a hunt at all.
-        if pearls_start >= target_count:
-            logger.info(
-                "Pearl target already satisfied: %d/%d", pearls_start, target_count
-            )
-            return pearls_start
 
-        world_state = client.transport.dispatch("get_state", {})
-        if _world_difficulty(client, world_state) == "peaceful":
-            logger.error(
-                "Cannot hunt Endermen while world difficulty is Peaceful; "
-                "hostile spawning is disabled"
-            )
-            return pearls_start
+class _UnconfirmedStop(Exception):
+    """Do not retry a pearl approach until the previous walk has stopped."""
 
-        # Configuration for optimal Enderman farming
-        scan_radius = 50  # Radius to scan for potential spawn locations
-        min_ceiling_height = 3  # Minimum blocks of open space above spawn surface
-        max_light_level = 7  # Maximum light level for Enderman spawning
-        lure_timeout = 30  # Time to spend luring Endermen in an area before moving
 
-        # Track explored areas and found spawn locations
-        explored_positions = set()
-        optimal_spawn_locations = []
-        barren_visits = 0
+def _miss(record, point):
+    misses = [p for p in record.get("misses", []) if p != list(point)]
+    record["misses"] = (misses + [list(point)])[-16:]
 
-        while time.time() - start_time < timeout:
-            current_time = time.time()
-            elapsed = current_time - start_time
 
-            if not _enderman_safety_tick(client):
-                break
+def _resume(state, record, anchor, hunt):
+    """A failed site must never become its own fallback, including old checkpoints."""
+    saved = pearl_shelter.saved_center(state)
+    alternate = pearl_shelter._point(record.get("alternate"))
+    if (saved and alternate == saved and record.get("deferred", 0) >= 2
+            and state.custom_data["pearl_shelter"].get("complete") is not True):
+        record["dry"] = 2
+    if alternate == saved or not record.get("alternate_complete") or alternate in rested_sites(record):
+        alternate = None
+        record.pop("alternate", None)
+        record.pop("alternate_complete", None)
+    if saved and saved in rested_sites(record):
+        record["dry"] = 2
+    if not saved or math.dist(anchor, saved) > 96:
+        if alternate and math.dist(anchor, alternate) <= 96:
+            # A previous rotation could not build a replacement. Recheck the
+            # last completed roof instead of stranding it in the fallback slot.
+            state.custom_data["pearl_shelter"] = {"center": list(alternate), "complete": True}
+            record.pop("alternate", None)
+            record.pop("alternate_complete", None)
+            record.update(dry=0, deferred=0)
+            hunt.record("fallback", position=alternate, reason="resurvey yielded no replacement")
+            return alternate
+        return None
+    if record.get("dry", 0) < 2:
+        return saved
 
-            # Check if we have enough pearls
-            current_pearls = count_item(client, "minecraft:ender_pearl")
-            collected = current_pearls - pearls_start
-            if current_pearls >= target_count:
-                logger.info("Pearl inventory target reached: %d/%d", current_pearls, target_count)
-                break
+    current = state.custom_data.pop("pearl_shelter")
+    _miss(record, saved)
+    record.update(dry=0, deferred=0)
+    record.pop("alternate", None)
+    record.pop("alternate_complete", None)
+    if current.get("complete") is True:
+        record.update(alternate=list(saved), alternate_complete=True)
+    hunt.record("rotate", position=saved, reason="next distinct shelter" if alternate else "resurvey")
+    if alternate and math.dist(anchor, alternate) <= 96:
+        state.custom_data["pearl_shelter"] = {"center": list(alternate), "complete": True}
+        return alternate
+    return None
 
-            # Get current position
-            state = client.transport.dispatch("get_state", {})
-            pos = state.get("block_position", state.get("position", {}))
-            current_x = int(pos.get("x", 0))
-            current_y = int(pos.get("y", 64))
-            current_z = int(pos.get("z", 0))
 
-            # Periodic scanning for optimal spawn locations
-            position_key = (current_x // 20, current_z // 20)  # Grid-based exploration
-            if position_key not in explored_positions:
-                explored_positions.add(position_key)
-                optimal_spawn_locations.extend(
-                    _scan_spawn_locations(
-                        client,
-                        current_x,
-                        current_z,
-                        scan_radius=scan_radius,
-                        min_ceiling_height=min_ceiling_height,
-                    )
-                )
+def _refuge(client, state, hunt, deadline, *, local_only=False):
+    anchor = _position(_live(client))
+    record = state.custom_data.setdefault("pearl_scout", {})
+    if local_only:
+        if not pearl_shelter.at_partial_site(client, state):
+            return None, "left_site"
+        saved = pearl_shelter.saved_center(state)
+    else:
+        saved = _resume(state, record, anchor, hunt)
+    visited = {tuple(p) for p in record.get("misses", []) if isinstance(p, list)
+               and len(p) == 3 and all(type(n) is int for n in p)}
+    queue = [saved] if saved else []
+    recovery_checked = False
+    stalls = 0
+    empty_surveys = 0
+    for _ in range(6):
+        if time.time() >= deadline:
+            return None, "timeout"
+        # A remembered roof may be approached at night but must pass prepare()
+        # again. Never leave for an exposed construction site near dusk.
+        reuse = (queue and queue[0] == saved and
+                 state.custom_data.get("pearl_shelter", {}).get("complete") is True)
+        if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
+            return None, "await_daylight"
+        if not queue and local_only:
+            return None, "site_deferred"
+        # A remote unfinished plan can be missing its whole roof. Only a
+        # builder already there can safely price just the remaining blocks.
+        if not reuse and not local_only and not (queue and queue[0] == saved
+                                                 and pearl_shelter.at_partial_site(client, state)):
+            from .inventory import get_inventory
 
-            # If we have potential spawn locations, visit them systematically
-            if optimal_spawn_locations:
-                # Visit the best spawn location
-                target_x, target_y, target_z, ceiling = optimal_spawn_locations.pop(0)
-
-                logger.info("Moving to optimal spawn location (%d, %d, %d) with ceiling height %d",
-                          target_x, target_y, target_z, ceiling)
-
-                # Navigate under supervision. A raw goto plus a fixed sleep
-                # leaves the whole travel leg undefended, and that is where
-                # Bot07 actually died: 18 damage taken between two loop
-                # iterations while walking to a spawn pocket.
-                _supervised_goto(
-                    client,
-                    target_x,
-                    target_y + 1,
-                    target_z,
-                    timeout=_ENDERMAN_TRAVEL_TIMEOUT,
-                )
-
-                # Spend time in this area engaging Endermen
-                lure_start = time.time()
-                endermen_found = 0
-                pearls_before_visit = count_item(client, "minecraft:ender_pearl")
-
-                while time.time() - lure_start < lure_timeout and time.time() - start_time < timeout:
+            blocks = get_inventory(client)
+            available = sum(blocks.get(item, 0) for item in pearl_shelter.MATERIALS)
+            needed = len(tuple(pearl_shelter._build_plan(anchor)))
+            if available < needed:
+                state.custom_data["pearl_build_shortage"] = True
+                hunt.record("shortage", reason=f"need {needed} shelter blocks, have {available}")
+                return None, "shelter_materials"
+            state.custom_data.pop("pearl_build_shortage", None)
+        if not queue:
+            seen = pearl_combat.targets(client)
+            if seen is None:
+                return None, "scan_unavailable"
+            target = tuple(seen[0]["position"][k] for k in "xyz") if seen else None
+            queue = [p for p in pearl_sites.sites(client, anchor, visited, target=target)
+                     if p not in visited]
+            hunt.record("survey", position=anchor, reason=f"{len(queue)} candidates, {len(seen)} visible")
+            if not queue:
+                # Survey rotates its bounded probes through different sectors.
+                # Give a dark area beyond the lit yard a chance this hunt.
+                empty_surveys += 1
+                if empty_surveys < 3:
                     if not _enderman_safety_tick(client):
-                        break
+                        return None, "safety_stop"
+                    continue
+                record["misses"] = record.get("misses", [])[-4:]
+                return None, "no_safe_site"
+        goal = queue.pop(0)
+        if not _enderman_safety_tick(client):
+            return None, "safety_stop"
+        if not reuse and not pearl_shelter.build_window(_live(client), starting=True):
+            return None, "await_daylight"
+        if local_only:
+            if not pearl_shelter.at_partial_site(client, state):
+                return None, "left_site"
+            result = "nearby"
+        else:
+            result = _travel(client, goal, hunt, deadline)
+        if result == "unsafe":
+            _miss(record, goal)
+            if goal == saved:
+                record["interruptions"] = record.get("interruptions", 0) + 1
+                if record["interruptions"] >= 2:
+                    record.update(dry=2, interruptions=0)
+            return None, "travel_interrupted"
+        if result == "stalled":
+            stalls += 1
+            recovery = False
+            if not recovery_checked:
+                recovery_checked = True
+                recovery = pearl_recovery.recover(client, stalled=True)
+            if recovery is None:
+                if saved == goal:
+                    record["dry"] = 2
+                return None, "recovery_unverified"
+            if recovery:
+                anchor = _position(_live(client))
+                hunt.record("pillar_recovered", position=anchor)
+                queue = [goal]
+                continue
+            if stalls >= 3:
+                return None, "route_stalls"
+        else:
+            if not _enderman_safety_tick(client):
+                return None, "safety_stop"
+            record["interruptions"] = 0
+            client._pearl_build_progress = 0
+            client._pearl_build_stop = None
+            center = (pearl_shelter.prepare(client, state, goal, fixed_site=True) if local_only
+                      else pearl_shelter.prepare(client, state, goal))
+            if center:
+                state.custom_data.pop("pearl_build_shortage", None)
+                record["misses"] = [p for p in record.get("misses", []) if p != list(center)]
+                if saved != center:
+                    record["dry"] = 0
+                record["deferred"] = 0
+                record.pop("build_holds", None)
+                hunt.record("shelter_use", position=center, reason="reused" if saved == center else "ready")
+                return center, "ready"
+            partial = pearl_shelter.saved_center(state)
+            reason = client._pearl_build_stop
+            if reason == "insufficient_blocks":
+                state.custom_data["pearl_build_shortage"] = True
+                hunt.record("shortage", position=goal, reason=reason)
+                return None, "shelter_materials"
+            if reason == "await_daylight":
+                return None, reason
+            if partial and math.dist(partial, goal) <= 5:
+                # prepare resets this counter each visit and increments it only
+                # after observing the changed block. Keep the retry budget across
+                # checkpoint reloads and site rotation until cover is verified.
+                changes = client._pearl_build_progress
+                holds = record.get("build_holds", 0)
+                if (type(changes) is int and changes > 0
+                        and state.custom_data["pearl_shelter"].get("complete") is False):
+                    record.update(deferred=0, dry=0)
+                    hunt.record("construction_progress", position=partial,
+                                reason=f"{changes} changes before {reason}")
+                    if type(holds) is int and 0 <= holds < _MAX_BUILD_HOLDS:
+                        record["build_holds"] = holds + 1
+                        return None, "construction_progress"
+                    return None, "shelter_deferred"
+                record["deferred"] = record.get("deferred", 0) + 1
+                if reason != "no_clear_site" and record["deferred"] < 3:
+                    return None, "shelter_deferred"
+                _miss(record, partial)
+                state.custom_data.pop("pearl_shelter", None)
+                record.update(deferred=0, dry=0)
+                hunt.record("site_deferred", position=partial, reason=reason or "no progress")
+                if reason == "no_clear_site":
+                    visited.update((partial, goal))
+                    queue.clear()
+                    saved = None
+                    if not _enderman_safety_tick(client):
+                        return None, "safety_stop"
+                    continue
+                return None, "site_deferred"
+            if reason and reason != "no_clear_site":
+                return None, reason
+        if goal == saved:
+            record["dry"] = 2
+        visited.add(goal)
+        _miss(record, goal)
+    return None, "survey_exhausted"
 
-                    # Look for nearby Endermen
-                    entities_response = client.transport.dispatch("get_entities", {
-                        "radius": 32,
-                        "types": ["enderman"]
-                    })
 
-                    entities = _entities(entities_response)
+def _return_after_survey(client, state, hunt, reason, deadline):
+    """Avoid spending the next retry interval exposed beside a rejected site."""
+    from .food_supply import _base_anchor
+    from .navigation import recovery_goto
 
-                    for entity in entities:
-                        endermen_found += 1
-                        # Provoke and fight one at a time; aggroing every
-                        # Enderman in range at once was unwinnable.
-                        _engage_enderman(client, entity)
-                        if not _enderman_safety_tick(client):
-                            break
-                        if count_item(client, "minecraft:ender_pearl") >= target_count:
-                            break
+    home = _base_anchor(state)
+    if not home or pearl_recovery._pending(client):
+        return
+    here = _position(_live(client))
+    if not 24 < math.dist(here, home) <= 128 or abs(here[1] - home[1]) > 18:
+        return
+    if pearl_shelter.covered(client, here):
+        return
+    timeout = min(90, int(deadline - time.time()))
+    if timeout < 1 or pearl_shelter._safety_failure(client, here, standing_cell=True):
+        hunt.record("return_deferred", position=here, reason=reason)
+        return
+    hunt.record("return_start", position=here, reason=reason)
+    with pearl_shelter.movement_guard(client):
+        moved = recovery_goto(client, *home, radius=3, tolerance=3, timeout=timeout,
+                              route_guard=lambda s: s.get("dimension") == "minecraft:overworld")
+    end = _position(_live(client))
+    arrived = bool(moved and math.dist(end, home) <= 4
+                   and not pearl_shelter._safety_failure(client, end, standing_cell=True))
+    hunt.record("return_home", position=end, reason=reason, success=arrived)
 
-                    time.sleep(2)  # Scan for entities every 2 seconds
 
-                logger.debug("Spent %.1f seconds engaging in area, found %d Endermen",
-                           time.time() - lure_start, endermen_found)
+def _watch(client, center, hunt, target, deadline):
+    last_seen = {}
+    night_start = None
+    next_report = 0
+    living, visible, eligible = set(), set(), set()
+    while time.time() < deadline:
+        if not _enderman_safety_tick(client):
+            return "safety_stop"
+        live = _live(client)
+        if _position(live) != center or not pearl_shelter.covered(client, center):
+            return "cover_lost"
+        pearls = count_item(client, PEARL)
+        if pearls >= target:
+            return "target_met"
+        now = time.time()
+        tick = live["world_time"] % 24000
+        if live.get("is_raining") is not False:
+            return "weather"
+        if not 12500 <= tick < 23500:
+            if night_start is not None:
+                return "dawn"
+            if now >= next_report:
+                hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                            reason=f"day tick {tick}, waiting for night")
+                next_report = now + 60
+            time.sleep(2)
+            continue
+        if night_start is None:
+            night_start = now
+            next_report = now
+        if now - night_start >= _MAX_NIGHT_WATCH:
+            return "barren"
+        scan = pearl_combat.scan_targets(client)
+        if scan is None:
+            hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                        reason=f"night tick {tick}, scan unavailable")
+            return "scan_unavailable"
+        nearby, seen = scan
+        living.update(e["uuid"] for e in nearby)
+        visible.update(e["uuid"] for e in nearby if e["can_see_player"])
+        eligible.update(e["uuid"] for e in seen)
+        if now >= next_report:
+            hunt.record("watch", position=center, pearls=pearls, health=live["health"],
+                        reason=(f"night tick {tick}, distinct Endermen within 60m since last report: "
+                                f"living={len(living)} visible={len(visible)} eligible={len(eligible)}"))
+            living.clear()
+            visible.clear()
+            eligible.clear()
+            next_report = now + 60
+        entity = next((e for e in seen if last_seen.get(e["uuid"], 0) <= now), None)
+        if entity is not None:
+            last_seen[entity["uuid"]] = now + 30
+            hunt.record("encounter", mob_id=entity["id"], distance=entity["distance"])
+            result = pearl_combat.engage(client, entity, center, hunt=hunt)
+            if result == "busy":
+                last_seen[entity["uuid"]] = now + 1
+            after = count_item(client, PEARL)
+            hunt.record("engagement", reason=result, pearls=after)
+            if result in ("gained", "confirmed_kill"):
+                hunt.record("confirmed_kill", mob_id=entity["id"])
+            if after > pearls:
+                hunt.record("pickup", pearls=after)
+            if after >= target:
+                return "target_met"
+            if result in ("unsafe", "no_weapon", "pack_full", "unverified"):
+                return result
+        time.sleep(1)
+    return "timeout"
 
-                if count_item(client, "minecraft:ender_pearl") > pearls_before_visit:
-                    barren_visits = 0
-                else:
-                    barren_visits += 1
-                    if barren_visits >= _ENDERMAN_BARREN_VISITS:
-                        logger.warning(
-                            "Abandoning Enderman hunt: %d consecutive spawn "
-                            "locations yielded no pearl. This location is not "
-                            "producing Endermen.",
-                            barren_visits,
-                        )
-                        break
 
-            else:
-                # No optimal locations found yet, do general exploration
-                # Random walk to find new areas
-                offset_x = (time.time() * 1000 % 200) - 100  # Random offset -100 to 100
-                offset_z = (time.time() * 1000 % 200) - 100
-
-                explore_x = current_x + int(offset_x)
-                explore_z = current_z + int(offset_z)
-                explore_y = current_y
-
-                logger.debug("Exploring new area at (%d, %d)", explore_x, explore_z)
-                _supervised_goto(
-                    client,
-                    explore_x,
-                    explore_y,
-                    explore_z,
-                    timeout=_ENDERMAN_TRAVEL_TIMEOUT,
-                )
-
-            # Check progress periodically
-            if elapsed > 60 and elapsed % 60 < 2:  # Every minute
-                current_pearls = count_item(client, "minecraft:ender_pearl")
-                collected = current_pearls - pearls_start
-                logger.info("Progress: %d/%d pearls collected (%.1f%%), %.1f minutes elapsed",
-                          collected, target_count, (collected / target_count) * 100, elapsed / 60)
-
-        # Final count
-        final_pearls = count_item(client, "minecraft:ender_pearl")
-        collected = final_pearls - pearls_start
-        logger.info("Enderman hunt completed. Collected %d/%d pearls in %.1f minutes",
-                  collected, target_count, (time.time() - start_time) / 60)
-
-        return final_pearls
-
-    except PlayerDeathDetected:
-        # Death belongs to top-level recovery. Swallowing it here is what let a
-        # dead bot keep logging hunt progress for minutes and then restart the
-        # same hunt through the fallback below.
+def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=None, local_only=False) -> int:
+    """Collect a total inventory target. A hunt never enters another dimension."""
+    state = state if state is not None else SimpleNamespace(custom_data={})
+    initial = count_item(client, PEARL)
+    if initial >= target_count:
+        return initial
+    hunt = Hunt(client, target_count, initial)
+    center = None
+    deadline = time.time() + timeout
+    try:
+        live = _live(client)
+        if pearl_recovery._pending(client):
+            reason = "pending_dig_stop_unverified"
+        elif _world_difficulty(client, live) == "peaceful":
+            reason = "peaceful"
+        elif live.get("is_raining") is True:
+            reason = "weather"
+        elif not _enderman_safety_tick(client):
+            reason = "safety_stop"
+        else:
+            center, reason = _refuge(client, state, hunt, deadline, local_only=local_only)
+            if center:
+                from .pearl_watch_guard import guard_watch
+                with guard_watch(client, center, pearl_shelter.covered):
+                    reason = _watch(client, center, hunt, target_count, deadline)
+            elif not local_only and reason in ("shelter_materials", "site_deferred", "no_safe_site",
+                                                "await_daylight", "survey_exhausted"):
+                _return_after_survey(client, state, hunt, reason, deadline)
+        final = count_item(client, PEARL)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired, ProgressRecoveryRequired,
+            IncrementalProgressRequired, PacingHoldRequired) as exc:
+        hunt.finish(None, type(exc).__name__)
         raise
     except Exception as exc:
-        logger.error("Enhanced Enderman hunt failed: %s", exc)
-        # Fallback to basic hunt_mobs
-        logger.info("Falling back to basic Enderman hunting")
-        result = hunt_mobs(
-            client,
-            mob_types=["enderman"],
-            required_loot={"minecraft:ender_pearl": target_count},
-            search_radius=72,
-            timeout=timeout,
-            heal_threshold=12.0,
-        )
-        return count_item(client, "minecraft:ender_pearl")
+        hunt.finish(None, type(exc).__name__)
+        logger.exception("Stopping pearl hunt after an unverified observation")
+        raise
+    record = state.custom_data.setdefault("pearl_scout", {})
+    if final > initial:
+        record["dry"] = 0
+    elif reason in ("barren", "dawn", "timeout"):
+        record["dry"] = record.get("dry", 0) + 1
+    note_watch(record, center, reason, hunt, final > initial)
+    hunt.finish(final, reason)
+    if reason == "construction_progress" and final < target_count:
+        raise PacingHoldRequired("pearl shelter advanced, recheck partial cover")
+    if reason == "await_daylight":
+        raise PacingHoldRequired("pearl shelter construction needs clear daylight")
+    logger.info("Enderman hunt stopped (%s), %d/%d pearls held", reason, final, target_count)
+    return final

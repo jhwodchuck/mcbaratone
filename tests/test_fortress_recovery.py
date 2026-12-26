@@ -145,7 +145,8 @@ def test_travel_records_observed_stall_but_preserves_survival(sample, defense, e
             nether._travel_to(client, FAILED, radius=4, on_stall=lambda: stalls.append(True))
     else:
         assert not nether._travel_to(client, FAILED, radius=4, on_stall=lambda: stalls.append(True))
-    assert cancellations and bool(stalls) is recorded
+    assert bool(cancellations) is (not defense)
+    assert bool(stalls) is recorded
 
 @pytest.mark.parametrize("armor, block, hunts, had_prior_stall", [
     (False, "minecraft:spawner", 0, True),
@@ -346,7 +347,7 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
     state = _state()
     state.get_locations = lambda key: {key: [dict(x=190, y=64, z=0, dimension="the_nether")]}
     rods = 0
-    scoped = dict(SNAPSHOT, entity_uuid="fixture-player", world_seed=18, world_time=70,
+    scoped = dict(SNAPSHOT, entity_uuid="fixture-player", world_seed=18, snapshot_tick=70,
                   navigation={"goal_id": 6})
 
     def dispatch(route, payload):
@@ -354,10 +355,10 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
             goals.append(payload.copy())
             assert len(goals) <= attempts
             return {**payload, "accepted": True, "applied": True,
-                    "goal_id": 5 + len(goals), "applied_tick": 80}
+                    "goal_id": 5 + len(goals), "applied_tick": 70 if len(goals) == 1 else 81}
         if route == "get_state":
             if len(goals) == 2:
-                return dict(scoped, block_position=goals[-1], world_time=82,
+                return dict(scoped, block_position=goals[-1], snapshot_tick=82,
                             navigation={"goal_id": 7})
             return scoped
         if route == "cancel":
@@ -367,14 +368,14 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
         if route == "get_combat_snapshot":
             if case == "deadline":
                 now[0] += 60
-            player = dict(scoped, world_time=81, health=20, food_level=20, is_dead=case == "death",
+            player = dict(scoped, snapshot_tick=81, health=20, food_level=20, is_dead=case == "death",
                           is_pathing=case == "path_active", path_calculating=False,
                           is_on_ground=True, on_fire=case == "burning", eyes_in_water=False)
             if case == "wrong_world":
                 player["dimension"] = "minecraft:overworld"
             entities = [{"type": "minecraft:small_fireball", "distance": 3}] if case == "threat" else []
             return dict(player=player, entities=entities, skipped_count=int(case == "incomplete"),
-                        count=len(entities), snapshot_version=1, tick=80, radius=16)
+                        count=len(entities), snapshot_version=1, tick=81, radius=16)
         if route == "get_block" and case == "spawner":
             return {"id": "minecraft:spawner"}
         if route == "find_blocks" and case == "fortress":
@@ -409,8 +410,179 @@ def test_defended_hunt_retries_same_goal_once_only_when_safe(monkeypatch, case, 
     assert goals[0]["x"] == (190 if case == "fortress" else FAILED[0])
     if attempts == 2:
         assert cancellations == [1, 2]
-    elif case in ("cancel_failed", "death"):
-        assert cancellations == [1]
-    else:
+    elif case == "wrong_world":
         assert cancellations == []
+    else:
+        assert cancellations == [1]
     assert not BlazeApproachRecovery(state, SNAPSHOT).targets
+
+
+def _deadly_camp(recovery, monkeypatch):
+    def hunt(*_, **__):
+        raise PlayerDeathDetected("slain by Blaze")
+
+    def dispatch(route, _):
+        if route == "get_state":
+            return SNAPSHOT
+        if route == "get_block":
+            return {"id": "minecraft:spawner"}
+        pytest.fail(route)
+
+    monkeypatch.setattr(blaze_spawners, "has_full_armor", lambda *_, **__: True)
+    monkeypatch.setattr(blaze_spawners, "hunt_mobs", hunt)
+    monkeypatch.setattr(blaze_spawners, "count_item", lambda *_: 0)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    with pytest.raises(PlayerDeathDetected):
+        blaze_spawners.camp_blaze_spawner(
+            client, FAILED, target_count=6, deadline=nether.time.time() + 20,
+            travel_to=lambda *_, **__: True, recovery=recovery,
+        )
+
+
+def test_two_deaths_at_a_spawner_rest_it_across_reload(monkeypatch):
+    """Live A1 2026-12-16: six deaths at one open spawner in 22 minutes, no rods."""
+    state = _state()
+    recovery = BlazeApproachRecovery(state, SNAPSHOT)
+    _deadly_camp(recovery, monkeypatch)
+    assert not recovery.deadly(FAILED)  # one death is not yet a pattern
+    _deadly_camp(BlazeApproachRecovery(state, SNAPSHOT), monkeypatch)
+    reloaded = BlazeApproachRecovery(_state(json.loads(json.dumps(state.custom_data))), SNAPSHOT)
+    assert reloaded.deadly(FAILED) and not reloaded.deadly(ALTERNATE)
+
+
+def test_spawner_death_rest_expires_and_is_per_world(monkeypatch):
+    from baritone_client.common import fortress_recovery
+
+    state = _state()
+    now = {"t": 10_000.0}
+    monkeypatch.setattr(fortress_recovery.time, "time", lambda: now["t"])
+    recovery = BlazeApproachRecovery(state, SNAPSHOT)
+    recovery.record_death(FAILED)
+    recovery.record_death(FAILED)
+    assert recovery.deadly(FAILED)
+    assert not BlazeApproachRecovery(_state(state.custom_data, seed=19), SNAPSHOT).deadly(FAILED)
+    now["t"] += fortress_recovery.DEATH_WINDOW + 1
+    assert not BlazeApproachRecovery(state, SNAPSHOT).deadly(FAILED)
+
+
+def test_hunt_skips_a_deadly_shared_spawner(monkeypatch):
+    state = _state()
+    recovery = BlazeApproachRecovery(state, SNAPSHOT)
+    recovery.record_death(FAILED)
+    recovery.record_death(FAILED)
+    camped = []
+    monkeypatch.setattr(nether, "_shared_blaze_spawners", lambda *_: [FAILED])
+    monkeypatch.setattr(nether, "_camp_blaze_spawner", lambda _c, position, **_: camped.append(position))
+    from baritone_client.common import nether_travel
+
+    monkeypatch.setattr(nether_travel, "fortress_search_center", lambda *_: None)
+    monkeypatch.setattr(nether, "scan_blaze_blocks", lambda *_: [])
+    monkeypatch.setattr(nether, "count_item", lambda *_: 0)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda route, _: SNAPSHOT))
+    nether.hunt_blazes(client, target_count=6, timeout=5, state=state)
+    assert camped == []
+
+
+@pytest.mark.parametrize("results, health, expected, walks", [
+    ([False, True], 20.0, True, 2),           # defended once, then reached
+    ([False, False, False], 20.0, False, 3),  # bounded
+    ([False, True], 9.0, False, 1),           # too hurt to walk again
+])
+def test_portal_approach_survives_a_defence_cancel(monkeypatch, results, health, expected, walks):
+    """Live A1 2026-12-16: one defence cancel ended each walk to the return portal."""
+    queue = iter(results)
+    calls = []
+    monkeypatch.setattr(nether, "_leave_water_before_travelling", lambda *_: None)
+    monkeypatch.setattr(nether, "_travel_to", lambda *_a, **_k: calls.append(1) or next(queue))
+    from baritone_client.common import nether_safety
+
+    monkeypatch.setattr(nether_safety.time, "sleep", lambda _s: None)
+    client = SimpleNamespace(transport=SimpleNamespace(
+        dispatch=lambda route, _p: dict(SNAPSHOT, health=health)))
+    assert nether._approach_and_relocate(client, (-50, 82, -7)) is expected
+    assert len(calls) == walks
+
+
+def _camp_spies(monkeypatch, rods, hunt_ok=True):
+    """Record hunts, surveys and activity marks around one camp."""
+    from baritone_client.common import fortress_shelter, nether_activity
+
+    hunts, surveys, marks = [], [], []
+
+    def hunt(client, **kwargs):
+        hunts.append(kwargs)
+        rods[0] += 2
+        return TaskResult.ok("loot acquired") if hunt_ok else TaskResult.fail("unsafe recovery")
+
+    monkeypatch.setattr(blaze_spawners, "hunt_mobs", hunt)
+    monkeypatch.setattr(blaze_spawners, "count_item", lambda *_: rods[0])
+    monkeypatch.setattr(fortress_shelter, "survey_shelter",
+                        lambda *args, **kwargs: surveys.append((args, kwargs)))
+    monkeypatch.setattr(nether_activity, "mark", lambda activity, **kwargs: marks.append((activity, kwargs)))
+    return hunts, surveys, marks
+
+
+@pytest.mark.parametrize("hunt_ok, rods_after, expected, marks_seen", [
+    (True, 6, True, ["camp_fight", "camp_done"]),
+    (False, 6, False, ["camp_fight", "camp_left"]),
+    (True, 2, False, ["camp_fight", "camp_return"]),
+])
+def test_camp_surveys_after_each_hunt_and_marks_its_activity(hunt_ok, rods_after, expected, marks_seen,
+                                                             monkeypatch):
+    spawner, approach = (0, 64, 40), (0, 64, 0)
+    recovery = BlazeApproachRecovery(_state(), SNAPSHOT)
+    rods = [rods_after - 2]
+    hunts, surveys, marks = _camp_spies(monkeypatch, rods, hunt_ok)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: pytest.fail("no bridge call")))
+    assert blaze_spawners._camp(client, spawner, target_count=6, deadline=nether.time.time() + 20,
+                                travel_to=lambda *_a, **_k: False, approach=approach,
+                                recovery=recovery) is expected
+    anchor = blaze_spawners._retreat_anchor(spawner, approach)
+    assert anchor == (0, 64, 16)
+    assert surveys == [((client, recovery, spawner), {})]
+    assert [activity for activity, _ in marks] == marks_seen
+    assert all(kwargs == {"spawner": spawner} for _, kwargs in marks)
+    assert hunts == [dict(
+        mob_types=["blaze"], required_loot={"minecraft:blaze_rod": 8 - rods_after}, search_radius=20,
+        timeout=hunts[0]["timeout"], heal_threshold=16.0, explore_when_empty=False, no_retreat=True,
+        recover_after_combat=True, recovery_anchor=anchor,
+    )]
+
+
+def test_camp_passes_its_recovery_to_every_survey(monkeypatch):
+    recovery = BlazeApproachRecovery(_state(), SNAPSHOT)
+    rods = [4]
+    hunts, surveys, marks = _camp_spies(monkeypatch, rods)
+    monkeypatch.setattr(blaze_spawners, "has_full_armor", lambda *_, **__: True)
+
+    def dispatch(route, _):
+        if route == "get_state":
+            return SNAPSHOT
+        if route == "get_block":
+            return {"id": "minecraft:spawner"}
+        pytest.fail(route)
+
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+    assert blaze_spawners.camp_blaze_spawner(
+        client, FAILED, target_count=6, deadline=nether.time.time() + 20,
+        travel_to=lambda *_a, **_k: True, recovery=recovery,
+    )
+    # Once from the approach, before walking in, and once after the hunt.
+    assert surveys == [((client, recovery, FAILED), {})] * 2 and len(hunts) == 1
+    assert [activity for activity, _ in marks] == ["spawner_approach", "camp_fight", "camp_done"]
+
+
+def test_a_raising_survey_leaves_the_camp_result_unchanged(monkeypatch):
+    from baritone_client.common import fortress_shelter
+
+    def broken(*_args):
+        raise RuntimeError("view unavailable")
+
+    real = fortress_shelter.survey_shelter
+    _camp_spies(monkeypatch, [4])
+    monkeypatch.setattr(fortress_shelter, "survey_shelter", real)
+    monkeypatch.setattr(fortress_shelter, "_survey", broken)
+    recovery = BlazeApproachRecovery(_state(), SNAPSHOT)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: pytest.fail("no bridge call")))
+    assert blaze_spawners._camp(client, (0, 64, 40), target_count=6, deadline=nether.time.time() + 20,
+                                travel_to=lambda *_a, **_k: False, approach=(0, 64, 0), recovery=recovery)

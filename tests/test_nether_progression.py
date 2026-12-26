@@ -10,6 +10,7 @@ from baritone_client.automator import adaptive_scheduler as scheduler
 from baritone_client.automator import bow_kit, iron_stockpile as mine, nether_kit, spent_gear
 from baritone_client.automator.phases import nether_prep
 from baritone_client.common import nether, piglin_ward, resources, tunnel_miner
+from baritone_client.common.tasks import PacingHoldRequired
 from tests.test_adaptive_scheduler import _post_food_planner, _signals
 from tests.test_bow_kit import crafting, home
 from tests.test_iron_stockpile import bot, gold, state, home as mining_home, crafted
@@ -39,9 +40,9 @@ def test_ward_trip_survives_dispatch_with_low_iron(bot, gold, monkeypatch):
     monkeypatch.setattr(tunnel_miner.TunnelMiner, "mine", mine_gold)
     result = worker.next_step(_post_food_planner()).opportunity_result
     assert result.opportunity.kind is Kind.GOLD_TRIP
-    assert result.success and (result.before, result.after) == (0, 3)
+    assert result.success and (result.before, result.after) == (0, 8)
     (ores, goal, start), = goals
-    assert tunnel_miner.GOLD_ORES <= ores and (goal, start) == (3, 0)
+    assert tunnel_miner.GOLD_ORES <= ores and (goal, start) == (8, 0)  # a helmet and a spare
     assert "gold_next" in st.custom_data[mine.KEY] and "next_trip" not in st.custom_data[mine.KEY]
 
 
@@ -77,7 +78,8 @@ def test_no_portal_entry_after_unverified_swap(monkeypatch):
     monkeypatch.setattr(nether_prep, "put_on_ward", lambda *_: False)
     monkeypatch.setattr(handler, "_persisted_portal_candidates", lambda *_: [(2, 64, 4)])
     monkeypatch.setattr(nether_prep, "enter_portal", lambda *a, **k: pytest.fail("unsafe departure"))
-    assert not handler._enter_nether(None, None)
+    with pytest.raises(PacingHoldRequired):
+        handler._enter_nether(None, None)
 
 
 @pytest.mark.parametrize("failure,empty,expected", [(1, True, True), (1, False, False), (2, True, False)])

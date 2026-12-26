@@ -5,6 +5,7 @@ import time
 from typing import Callable, Optional
 
 from . import nether as api
+from . import nether_activity
 from .combat_action import exclusive_combat_action
 from .combat_interruption import RouteInterruption
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
@@ -51,12 +52,13 @@ def fortress_search_center(client, state, deadline):
     # The scan radius is 20. A centroid inside solid brick is not a waypoint
     # we need to stand on when already within range.
     if math.dist(here, center) > 20:
+        nether_activity.mark("fortress_walk", target=center)
         if not blaze_travel(client, center, radius=12, timeout=120, deadline=deadline):
             return None
     return center
 
 
-def _dispatch_travel_goal(client, goal):
+def _dispatch_travel_goal(client, goal, interruption):
     try:
         response = api._unwrap(client.transport.dispatch("goto", goal))
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -69,11 +71,35 @@ def _dispatch_travel_goal(client, goal):
     ):
         api.logger.warning("Travel dispatch rejected the goal: %s", goal)
         return False
+    interruption.acknowledge(response)
     return True
 
 
 class FortressDefenseInterrupted(Exception):
     """Stop the hunt before it can dispatch an alternate goal into danger."""
+
+
+# Allow a won fight to recover through food and regeneration.
+RECOVER_SECONDS = 45.0
+_RECOVER_POLL = 3.0
+_RESUME_FOOD = 14
+
+
+def _recover_after_defense(client, deadline, observe):
+    """Wait out low health or hunger while fresh snapshots remain safe."""
+    from .combat import eat_until_hunger
+
+    limit = min(deadline, time.time() + RECOVER_SECONDS)
+    api.logger.info("Recovering health after defense before resuming the fortress approach")
+    while time.time() < limit:
+        eat_until_hunger(client, minimum_food=18)
+        remaining = limit - time.time()
+        if remaining <= 0:
+            break
+        time.sleep(min(_RECOVER_POLL, remaining))
+        if time.time() < limit and observe():
+            return True
+    return False
 
 
 def _arrived(client, require_nether, defense_retried):
@@ -112,15 +138,16 @@ def execute_nether_travel(
     deadline = time.time() + timeout
     interval = max(0.1, float(defense_check_interval))
     goal = {"x": x, "y": y, "z": z, "radius": int(radius)}
+    interruption = RouteInterruption(client, "nether_goto", goal)
     with exclusive_combat_action(client, blocking=False) as acquired:
-        if not acquired or not _dispatch_travel_goal(client, goal):
+        if not acquired or not _dispatch_travel_goal(client, goal, interruption):
             return False
 
     best_distance = math.inf
     stalled = 0
     egress_attempted = False
     approach_stalled = False
-    interruption = RouteInterruption(client, "nether_goto", goal)
+    state = None
     while time.time() < deadline:
         # Own the entire decision, including any cancel, safety recheck and
         # retry. The navigation callback takes the same reentrant transport lock.
@@ -137,7 +164,10 @@ def execute_nether_travel(
                     from .navigation import _verified_navigation_state, run_navigation_defense
 
                     if survival_tick(client, state):
-                        client.transport.dispatch("cancel", {})
+                        if interruption.resumed:
+                            interruption.cancel_owned(state)
+                        else:
+                            client.transport.dispatch("cancel", {})
                         if require_nether and interruption.resumed:
                             raise FortressDefenseInterrupted("survival intervention after retry")
                         return False
@@ -151,26 +181,40 @@ def execute_nether_travel(
                             verify=_verified_navigation_state,
                             route_safe=lambda fresh: not require_nether or nether_position(fresh) is not None,
                             confirm_stop=require_nether,
+                            food_floor=_RESUME_FOOD if require_nether else 18,
+                            wait_for_recovery=(
+                                (lambda observe: _recover_after_defense(client, deadline, observe))
+                                if require_nether else None
+                            ),
                         ):
                             best_distance = math.inf
                             stalled = 0
                             continue
+                        if interruption.reason not in (
+                            "cancellation_unconfirmed", "world_or_player_changed", "goal_or_tick_changed",
+                        ):
+                            interruption.cancel_owned(state)
                         if require_nether:
-                            raise FortressDefenseInterrupted("defense retry unavailable")
-                        client.transport.dispatch("cancel", {})
+                            raise FortressDefenseInterrupted(f"defense retry unavailable ({interruption.reason})")
                         return False
                 except FortressDefenseInterrupted:
                     raise
                 except (PlayerDeathDetected, SurvivalRecoveryRequired):
                     try:
-                        client.transport.dispatch("cancel", {})
+                        if interruption.goal_id is not None:
+                            interruption.cancel_owned(state)
+                        else:
+                            client.transport.dispatch("cancel", {})
                     except Exception:
                         pass
                     raise
                 except Exception as exc:
                     api.logger.warning("Travel supervision failed: %s", exc)
                     try:
-                        client.transport.dispatch("cancel", {})
+                        if interruption.goal_id is not None:
+                            interruption.cancel_owned(state)
+                        else:
+                            client.transport.dispatch("cancel", {})
                     except Exception:
                         pass
                     if require_nether:
@@ -199,7 +243,7 @@ def execute_nether_travel(
         if stalled >= limit:
             # A stale fortress waypoint on another deck does not justify
             # descending through the floor, even if pathing appears idle.
-            if not require_nether and not egress_attempted and not pathing:
+            if not require_nether and not interruption.resumed and not egress_attempted and not pathing:
                 egress_attempted = True
                 landing = api.try_lower_surface_egress(
                     client, state, minimum_altitude=0, allow_upward_excavation=False,
@@ -208,7 +252,7 @@ def execute_nether_travel(
                     if time.time() >= deadline:
                         break
                     api.logger.info("Recovered marooned travel via lower surface %s", landing)
-                    if not _dispatch_travel_goal(client, goal):
+                    if not _dispatch_travel_goal(client, goal, interruption):
                         break
                     best_distance = math.inf
                     stalled = 0
@@ -220,7 +264,10 @@ def execute_nether_travel(
     with exclusive_combat_action(client, blocking=False) as acquired:
         if acquired:
             try:
-                client.transport.dispatch("cancel", {})
+                if interruption.goal_id is not None:
+                    interruption.cancel_owned(state)
+                else:
+                    client.transport.dispatch("cancel", {})
             except (PlayerDeathDetected, SurvivalRecoveryRequired):
                 raise
             except Exception as exc:

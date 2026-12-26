@@ -1334,8 +1334,11 @@ def test_forced_ranged_approach_equips_and_raises_carried_shield(monkeypatch):
     ) in transport.calls
 
 
-def test_close_ranged_target_raises_shield_before_melee(monkeypatch):
+@pytest.mark.parametrize("shielded_blaze", [False, True])
+def test_close_ranged_target_raises_shield_before_melee(monkeypatch, shielded_blaze):
     """A blaze spawning in melee range must not bypass the carried shield."""
+    from baritone_client.common import combat_loadout, inventory
+
     blaze = {
         "id": 42,
         "type": "minecraft:blaze",
@@ -1386,8 +1389,13 @@ def test_close_ranged_target_raises_shield_before_melee(monkeypatch):
 
     def snapshot(*_args, **_kwargs):
         target = {**blaze, "health": 0} if transport.attacked else blaze
-        return {"player": {"health": 20.0}, "entities": [target]}
+        return {
+            "snapshot_version": 1, "tick": 1, "count": 1, "skipped_count": 0,
+            "player": {"health": 20.0, "armor_count": 4}, "entities": [target],
+        }
 
+    monkeypatch.setattr(combat_loadout, "expedition_shield_status", lambda _: (True, None, 1))
+    monkeypatch.setattr(inventory, "has_durable_full_armor", lambda *_a, **_k: True)
     monkeypatch.setattr(combat, "_get_combat_snapshot", snapshot)
     monkeypatch.setattr(combat, "equip_best_weapon", lambda _client: True)
     monkeypatch.setattr(combat, "look_at_entity", lambda *_args: True)
@@ -1400,6 +1408,7 @@ def test_close_ranged_target_raises_shield_before_melee(monkeypatch):
         blaze["id"],
         no_retreat=True,
         max_duration=2,
+        shielded_blaze=shielded_blaze,
     )
     shield_call = transport.calls.index(
         (
@@ -3080,3 +3089,75 @@ def test_deep_underground_bot_surfaces_even_with_fish_nearby(monkeypatch):
     assert emergency_food.reach_food_search_surface(
         client, {"block_position": {"x": 0, "y": 20, "z": 0}}
     ) is False
+
+
+class _NightTransport(CombatTransport):
+    def __init__(self, dimension):
+        super().__init__()
+        self.dimension = dimension
+
+    def dispatch(self, route, payload):
+        reply = super().dispatch(route, payload)
+        if route == "get_state":
+            reply = dict(reply, world_time=14000)
+            if self.dimension is not None:
+                reply["dimension"] = self.dimension
+        return reply
+
+
+@pytest.mark.parametrize("dimension, ends_for_night", [
+    ("minecraft:the_nether", False),
+    ("minecraft:overworld", True),
+    (None, True),  # unnamed dimension keeps the old caution
+])
+def test_night_ends_a_hunt_only_where_there_is_night(monkeypatch, dimension, ends_for_night):
+    """Live A1 2026-12-16: four Nether blaze camps ended as "Night detected"."""
+    client = SimpleNamespace(transport=_NightTransport(dimension))
+    clock = {"now": 1000.0}
+
+    def tick(_seconds=0):
+        clock["now"] += 11
+
+    monkeypatch.setattr(combat.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(combat.time, "sleep", tick)
+    monkeypatch.setattr(combat, "count_item", lambda *_args: 0)
+    monkeypatch.setattr(combat, "heal_if_needed", lambda *_args, **_kwargs: False)
+    monkeypatch.setattr(combat, "find_entity_by_type", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(combat.PassiveHuntNavigation, "stop", lambda *_args: None)
+
+    result = combat.hunt_mobs(
+        client, ["blaze"], {"minecraft:blaze_rod": 1}, timeout=30, explore_when_empty=False,
+    )
+    assert not result.success
+    assert (result.reason == "Night detected") is ends_for_night
+
+
+@pytest.mark.parametrize("kind, shoots", [("minecraft:blaze", True), ("minecraft:zombie", False)])
+def test_a_blaze_hunt_opens_with_arrows_from_where_it_stands(monkeypatch, kind, shoots):
+    from baritone_client.common import ranged_defense
+
+    target = {"id": 5, "type": kind, "distance": 9.0, "position": {"x": 9.0, "y": 64.0, "z": 0.0}}
+    client = SimpleNamespace(transport=CombatTransport())
+    rods = {"n": 0}
+    shot, meleed = [], []
+    monkeypatch.setattr(combat, "count_item", lambda *_a: rods["n"])
+    monkeypatch.setattr(combat, "heal_if_needed", lambda *_a, **_k: False)
+    monkeypatch.setattr(combat, "find_entity_by_type", lambda *_a, **_k: target)
+    monkeypatch.setattr(combat, "assess_threats", lambda entities, _state: list(entities))
+    monkeypatch.setattr(combat.time, "sleep", lambda _s: None)
+    monkeypatch.setattr(combat, "goto", lambda *_a, **_k: rods.__setitem__("n", 1) or True)
+
+    def shoot(_client, entity, _state):
+        shot.append(entity["id"])
+        return True
+
+    def melee(*_a, **_k):
+        meleed.append(True)
+        return True
+
+    monkeypatch.setattr(ranged_defense, "shoot_from_here", shoot)
+    monkeypatch.setattr(combat, "safe_combat", melee)
+    result = combat.hunt_mobs(client, ["blaze", "zombie"], {"minecraft:blaze_rod": 1}, timeout=30)
+    assert result.success
+    assert (shot == [5]) is shoots
+    assert bool(meleed) is not shoots

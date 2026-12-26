@@ -250,5 +250,12 @@ def record_attempt_evidence(controller, objective, success, inventory_baselined)
         success = False
         interruption = "player_death" if isinstance(exc, PlayerDeathDetected) else "survival_recovery"
         evidence = objective_evidence_fingerprint(controller, objective, False)
+    progress = bool(evidence and objective.last_evidence and evidence != objective.last_evidence)
+    if progress:
+        from .verification_backoff import clear
+        clear(controller.state, objective.phase, "progress")
+    if objective.phase is Phase.WORLD_UNLOCK:
+        from .unlock_recovery import record
+        record(controller.state, success, progress, interruption)
     controller.planner.record_evidence(objective, evidence)
     return success, interruption

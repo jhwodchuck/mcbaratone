@@ -106,21 +106,32 @@ def _place(client, here, cell, reserve, *, measured=False):
         return "busy"
     if inventory.count_item(client, TORCH) <= reserve:
         return "reserve"
-    if not inventory.select_item(client, TORCH, allow_swap=True):
-        return "unavailable"
-    if not _safe_stop(client, here):
-        return "unsafe"
-    spot = _read(client, "get_block", x=x, y=y, z=z)
-    if (_read(client, "get_block", x=x, y=y - 1, z=z).get("id") not in STONE
-            or spot.get("id") not in AIR or block_light(spot)
-            or (measured and block_light(spot) is None)):
-        return "changed"
-    client.transport.dispatch("place_block", {"x": x, "y": y, "z": z, "block": TORCH})
+    from .offhand_place import try_place
+
+    def refusal():
+        if not _safe_stop(client, here):
+            return "unsafe"
+        spot = _read(client, "get_block", x=x, y=y, z=z)
+        if (_read(client, "get_block", x=x, y=y - 1, z=z).get("id") not in STONE
+                or spot.get("id") not in AIR or block_light(spot)
+                or (measured and block_light(spot) is None)):
+            return "changed"
+        return None
+
+    placed = try_place(client, cell, TORCH, guard=lambda: refusal() is None)
+    if placed is False:
+        return "unverified"
+    if placed is None:
+        if not inventory.select_item(client, TORCH, allow_swap=True):
+            return "unavailable"
+        if reason := refusal():
+            return reason
+        client.transport.dispatch("place_block", {"x": x, "y": y, "z": z, "block": TORCH})
     actual = _read(client, "get_block", x=x, y=y, z=z)
     return "placed" if actual.get("id") == TORCH and (not measured or block_light(actual)) else "unverified"
 
 
-def check_path_light(client, live=None):
+def check_path_light(client, live=None, *, previous=None):
     """One bounded check between jobs or during a verified outbound tunnel stop."""
     traffic = getattr(client, "_path_traffic", None)
     if not isinstance(traffic, PathTraffic):
@@ -129,7 +140,7 @@ def check_path_light(client, live=None):
     if here is None or (live is not None and live.get("is_pathing") is not False):
         return
     now = time.time()
-    claim = traffic.claim(here, now, outbound=live is not None)
+    claim = traffic.claim(here, now, outbound=live is not None, previous=previous)
     if claim is None:
         return
     from ..automator.iron_stockpile import MIN_TORCHES

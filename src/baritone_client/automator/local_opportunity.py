@@ -47,6 +47,7 @@ class OpportunityKind(str, Enum):
     BOW_KIT = "bow_kit"
     CLEAR_HOSTILES_AID = "clear_hostiles_aid"
     SELF_DEFENSE = "self_defense"
+    PREVENTIVE_SLEEP = "preventive_sleep"
 
 
 @dataclass(frozen=True)
@@ -96,8 +97,8 @@ JOB_COOLDOWNS = {
     OpportunityKind.MACHINE_SITE: 300.0,
     OpportunityKind.GEAR_RECYCLING: 300.0,
     OpportunityKind.BASE_WALL: 300.0,
-    OpportunityKind.ANIMAL_PEN: 300.0,
-    OpportunityKind.FURNACE_BANK: 120.0,
+    OpportunityKind.ANIMAL_PEN: 90.0,
+    OpportunityKind.FURNACE_BANK: 60.0,
     OpportunityKind.FARM_PLOT: 300.0,
     OpportunityKind.CHARCOAL_SUPPLY: 600.0,
     OpportunityKind.COMPOSTING: 300.0,

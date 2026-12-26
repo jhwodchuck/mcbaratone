@@ -28,6 +28,8 @@ def _threat(kind="skeleton", distance=12.0, see=True, entity_id=7):
     (_threat("creeper", 9.9), [], STATE, "out of bow range"),
     (_threat("creeper", 10.0), [], STATE, ""),
     (_threat("blaze", 12.0), [], STATE, ""),
+    (_threat("blaze", 4.0), [], STATE, ""),
+    (_threat("blaze", 3.9), [], STATE, "out of bow range"),
     (_threat("ghast", 12.0), [], STATE, ""),
     (_threat("ghast", 9.0), [], STATE, "out of bow range"),
     (_threat("ghast", 12.0), [_threat("zombie", 6.0)], STATE, "flying target is not isolated"),
@@ -214,3 +216,74 @@ def test_defence_shoots_before_it_flees(monkeypatch):
 
 def test_defence_still_flees_when_it_cannot_shoot(monkeypatch):
     assert _defend(monkeypatch, False) == ([7], ["evade"])
+
+
+# --- blazes from cover (live A1 2026-12-16) -----------------------------------
+# Blazes were evade-only; with no terrain-safe escape in the fortress the bot
+# meleed in place and died ten times without a rod.
+
+
+def test_a_blaze_is_a_bow_target():
+    threat = _threat("blaze", 8.0)
+    assert ranged.shot_allowed(threat, [threat], STATE) == ""
+
+
+def _here_client(bow, health=20.0):
+    def dispatch(route, _payload):
+        if route == "get_state":
+            return dict(STATE, health=health)
+        return {"entities": [bow.entity] if bow.entity else [], "skipped_count": 0}
+    return SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+
+
+def _blaze(distance=10.0, see=True):
+    return dict(_threat("blaze", distance, see).entity)
+
+
+def test_shoot_from_here_kills_a_blaze_without_moving(bow):
+    bow.entity = dict(_blaze(), health=10.0)
+    client = _here_client(bow)
+    kills = iter([dict(_blaze(), health=10.0), dict(_blaze(), health=0.0)])
+
+    def dispatch(route, _payload):
+        if route == "get_state":
+            return STATE
+        bow.entity = next(kills)
+        return {"entities": [bow.entity], "skipped_count": 0}
+
+    client.transport.dispatch = dispatch
+    assert ranged.shoot_from_here(client, _blaze(), STATE, sleep=lambda _s: None)
+    assert bow.fired == [7, 7]
+    assert bow.outcomes == ["damage_observed", "target_dead"]
+
+
+@pytest.mark.parametrize("target, state", [
+    (_blaze(distance=3.0), STATE),
+    (_blaze(see=False), STATE),
+    (_blaze(), dict(STATE, health=13.0)),
+    (_blaze(), dict(STATE, armor_count=2)),
+    (dict(_threat("hoglin").entity), STATE),
+])
+def test_shoot_from_here_never_fires_unsafely(bow, target, state):
+    assert not ranged.shoot_from_here(_here_client(bow), target, state, sleep=lambda _s: None)
+    assert bow.fired == []
+
+
+def test_shoot_from_here_needs_a_bow(bow):
+    bow.ready = False
+    assert not ranged.shoot_from_here(_here_client(bow), _blaze(), STATE, sleep=lambda _s: None)
+    assert bow.fired == []
+
+
+def test_shoot_from_here_gives_up_without_progress(bow):
+    bow.entity = dict(_blaze(), health=20.0)
+    assert not ranged.shoot_from_here(_here_client(bow), dict(_blaze(), health=20.0), STATE,
+                                      sleep=lambda _s: None)
+    assert len(bow.fired) == ranged.MAX_SHOTS_WITHOUT_PROGRESS
+
+
+def test_shoot_from_here_stops_when_health_drops(bow):
+    bow.entity = dict(_blaze(), health=15.0)
+    assert not ranged.shoot_from_here(_here_client(bow, health=10.0), dict(_blaze(), health=20.0),
+                                      STATE, sleep=lambda _s: None)
+    assert bow.fired == [7]

@@ -46,6 +46,18 @@ def has_durable_bow(client: Any) -> bool:
     return choose_combat_bow(_entries(client), durable=True) is not None
 
 
+def _needs_bow(client: Any) -> bool:
+    from .weapon_upkeep import observed_entries
+
+    entries = observed_entries(client)
+    if entries is None:
+        return False
+    if any(entry.get("id") == BOW and "max_damage" not in entry and "damage" not in entry
+           for entry in entries):
+        return False  # Legacy inventory cannot prove a carried bow needs replacement.
+    return choose_combat_bow(entries, durable=True) is None
+
+
 def banked(client: Any, state: Any, item_id: str) -> int:
     """Count of ``item_id`` catalogued in storage around home."""
     from ..common.storage_catalog import catalog_for
@@ -68,7 +80,7 @@ def banked(client: Any, state: Any, item_id: str) -> int:
 
 def kit_needs(client: Any, state: Any, *, arrow_min=ARROW_MIN) -> Tuple[bool, bool]:
     """(craft a bow, craft arrows), each only when its materials exist."""
-    bow = not has_durable_bow(client) and _carried(client, STRING) + banked(client, state, STRING) >= 3
+    bow = _needs_bow(client) and _carried(client, STRING) + banked(client, state, STRING) >= 3
     arrows = _carried(client, ARROW) < arrow_min and all(
         _carried(client, item) + banked(client, state, item) >= 1 for item in (FEATHER, FLINT)
     )
@@ -150,7 +162,8 @@ def run_bow_kit(client: Any, state: Any, *, expedition=False) -> Tuple[bool, str
     made = []
     if bow:
         _withdraw(client, state, anchor, STRING, 3)
-        if _carried(client, STRING) >= 3 and _craft(client, BOW, 1) and has_durable_bow(client):
+        if (_carried(client, STRING) >= 3 and _needs_bow(client)
+                and _craft(client, BOW, 1) and has_durable_bow(client)):
             made.append("bow")
     if arrows:
         _withdraw(client, state, anchor, FEATHER, batches)

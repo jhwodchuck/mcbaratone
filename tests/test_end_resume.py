@@ -397,7 +397,7 @@ def test_completed_eyes_still_require_round_trip_gateway_pearls(monkeypatch, tmp
     inventory = {"minecraft:ender_eye": 12, "minecraft:ender_pearl": 1}
     targets = []
 
-    def hunt(_, *, target_count, timeout):
+    def hunt(_, *, target_count, timeout, state):
         targets.append(target_count)
         inventory["minecraft:ender_pearl"] = target_count
         return target_count

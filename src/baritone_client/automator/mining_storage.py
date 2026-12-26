@@ -11,7 +11,7 @@ AIR = {"minecraft:air", "minecraft:cave_air"}
 def _block(client, cell):
     data = client.transport.dispatch("get_block", dict(zip(("x", "y", "z"), cell)))
     while isinstance(data, dict):
-        if (data.get("success") is False or data.get("error")
+        if (data.get("loaded") is False or data.get("success") is False or data.get("error")
                 or str(data.get("status", "")).lower() in {"error", "failed", "failure"}):
             raise ValueError("mining storage block read failed")
         if "data" not in data:
@@ -61,17 +61,28 @@ def _house_cells(state, anchor):
     return cells
 
 
-def _spot(client, state, anchor, *, reserved=()):
+def _isolated(client, cell):
+    """A fallback chest must have its own inventory and reachable floor."""
+    from ..common.container_reads import _safe_stand
+
+    x, y, z = cell
+    adjacent = ((x + 1, y, z), (x - 1, y, z), (x, y, z - 1), (x, y, z + 1))
+    return (all(_block(client, p) not in {"minecraft:chest", "minecraft:void_air", ""} for p in adjacent)
+            and any(_safe_stand(client, p) for p in adjacent))
+
+
+def _spot(client, state, anchor, *, reserved=(), isolated=False):
     from ..common.base import _ALL_PLANKS
 
-    house_blocks = {"minecraft:cobblestone", "minecraft:stone"} | set(_ALL_PLANKS)
+    house_blocks = {"minecraft:cobblestone", "minecraft:stone", "minecraft:polished_andesite"} | set(_ALL_PLANKS)
     for cell, wall in _house_cells(state, anchor):
         if cell in reserved:
             continue
         if (_block(client, cell) in AIR
                 and _block(client, (cell[0], cell[1] + 1, cell[2])) in AIR
                 and _block(client, (cell[0], cell[1] - 1, cell[2])) in house_blocks
-                and _block(client, wall) in house_blocks):
+                and _block(client, wall) in house_blocks
+                and (not isolated or _isolated(client, cell))):
             return cell
     return None
 
@@ -107,9 +118,27 @@ def _full(client, chest):
         close_container(client)
 
 
+def _capacity_proven(client, catalog, full, saved):
+    """Count only independent, managed single chests actually opened as full."""
+    from ..common.chest_pairs import _block as chest_state
+    from .spent_gear import reserved_home_cells
+
+    if saved is not None and tuple(saved) not in full:
+        return False
+    managed = {(row["x"], row["y"], row["z"]) for row in catalog.list_containers()
+               if row.get("dimension") == "minecraft:overworld"
+               and row.get("container_type") == "minecraft:chest"
+               and row.get("purpose") in {"general_storage", "checkpointed_storage", "mining_overflow"}
+               and row.get("status") not in ("missing", "legacy_empty")}
+    allowed = (full & managed) - reserved_home_cells(catalog)
+    return sum(chest_state(client, p)[:2] == ("minecraft:chest", "single") for p in allowed) >= 2
+
+
 @protect_home_route(surface_work=True, safe_movement=True)
 def _bank(client, state, x, y, z, required, items, retains):
     from ..core.exceptions import CommandError
+    from ..common.chest_pairs import chest_partner
+    from ..common.container_reads import observe_access
     from ..common.harness_ops import place_block_exact
     from ..common.inventory import count_item, craft, deposit_excess_to_chest, get_inventory, drop_items
     from ..common.resources import LOG_TO_PLANKS, PLANK_ITEMS
@@ -122,19 +151,29 @@ def _bank(client, state, x, y, z, required, items, retains):
     record = state.custom_data.setdefault("mining_storage", {})
     reserved = reserved_home_cells(catalog_for(client, state))
     may_expand = True
+    observed_full = set()
+    full = set()
+    refused = []
     for chest in _local_chests(client, state, anchor, record.get("chest")):
-        if chest in reserved:
+        if chest in reserved or chest in observed_full:
             continue  # Protected storage is outside the usable capacity pool.
         if not _at_home(client, anchor):
             return False
         try:
-            deposited = deposit_excess_to_chest(client, chest, deposit_items=items, retain_counts=retains, state=state)
+            with observe_access() as access:
+                deposited = deposit_excess_to_chest(client, chest, deposit_items=items, retain_counts=retains, state=state)
         except CommandError as exc:
             print(f"IRON PREPARATION: local chest interaction rejected ({exc})")
             may_expand = False
             continue
         if deposited < 0:
-            may_expand = False
+            if (getattr(client, "_storage_survival_abort", False)
+                    or getattr(client, "_last_navigation_survival_abort", False)):
+                return False
+            if access == [(chest, "approach_refused")]:
+                refused.append(chest)
+            else:
+                may_expand = False
             continue  # Never reopen a refused chest for gear or a fullness check.
         if free_slots(client) < required and _at_home(client, anchor):
             from .spent_gear import bank_spent_gear
@@ -153,11 +192,29 @@ def _bank(client, state, x, y, z, required, items, retains):
         # uncertain interaction must never justify building more capacity.
         if not _full(client, chest):
             may_expand = False
+        else:
+            # Only reciprocal live states identify a second access point
+            # to the exact inventory just observed as full.
+            observed_full.add(chest_partner(client, chest))
+            full.add(chest)
     if not may_expand:
         return False
+    pending = record.get("pending_full")
+    if pending is not None and tuple(pending) not in full:
+        return False
+    record.pop("pending_full", None)
+    if refused:
+        from ..observability import emit_diagnostic
+
+        proven = (len(refused) == 1 and _at_home(client, anchor)
+                  and _capacity_proven(client, catalog_for(client, state), full, record.get("chest")))
+        emit_diagnostic("pack_space", outcome="capacity_verified" if proven else "capacity_deferred",
+                        refused=refused, full=sorted(full))
+        if not proven:
+            return False
     chest = None  # Retain the old checkpoint landmark until new placement is verified.
     if chest is None:
-        chest = _spot(client, state, anchor, reserved=reserved)
+        chest = _spot(client, state, anchor, reserved=reserved, isolated=bool(refused))
         if chest is None:
             return False
         if count_item(client, "minecraft:chest") < 1:
@@ -197,12 +254,14 @@ def _bank(client, state, x, y, z, required, items, retains):
                 return False
         # Recheck the target after gathering/crafting; never clear an obstruction.
         reserved = reserved_home_cells(catalog_for(client, state))
-        if _spot(client, state, anchor, reserved=reserved) != chest:
+        if _spot(client, state, anchor, reserved=reserved, isolated=bool(refused)) != chest:
             return False
         place_block_exact(client, *chest, "minecraft:chest", allow_break=False)
         if _block(client, chest) != "minecraft:chest":
             return False
         record["chest"] = list(chest)
+        if refused:
+            record["pending_full"] = list(chest)
         catalog_for(client, state).register_container(chest, dimension="minecraft:overworld", purpose="mining_overflow")
         writer = getattr(state, "save_checkpoint", None)
         if callable(writer):

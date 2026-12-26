@@ -59,6 +59,7 @@ def test_positioning_is_bounded_per_observed_attacker(monkeypatch):
     events = []
     monkeypatch.setattr(ranged_defense, "try_ranged_defense", lambda *_: choices.append("ranged") or False)
     monkeypatch.setattr(tactical_positioning, "cover", lambda *_: choices.append("cover") or True)
+    monkeypatch.setattr(tactical_guard, "_choose_guard", lambda *_: enemy)
     monkeypatch.setattr(tactical_guard, "try_shield_guard", lambda *_: choices.append("shield_guard") or False)
     monkeypatch.setattr(combat_director, "record_combat_action", lambda _, action, **fields: events.append((action, fields)))
 
@@ -115,6 +116,7 @@ def test_positioning_requires_fresh_fallback_only_after_uncertain_action(monkeyp
     monkeypatch.setattr(combat_director, "record_combat_action", lambda _, action, **fields: events.append(fields))
     monkeypatch.setattr(ranged_defense, "try_ranged_defense", lambda *_: False)
     monkeypatch.setattr(tactical_positioning, "cover", lambda *_: attempted.append("cover") or result)
+    monkeypatch.setattr(tactical_guard, "_choose_guard", lambda *_: enemy)
     monkeypatch.setattr(tactical_guard, "try_shield_guard", lambda *_: attempted.append("guard") or True)
 
     assert combat_director.try_evade_alternatives(client, decision, [enemy], state, snapshot)
@@ -157,3 +159,48 @@ def test_unverified_shot_defers_stale_cover(monkeypatch):
     assert not cover_attempts
     assert combat_director.try_evade_alternatives(client, decision, [enemy], state, {**snapshot, "tick": 11})
     assert cover_attempts == [True]
+
+
+@pytest.mark.parametrize("primary_is_contact", [True, False])
+def test_contact_threats_bypass_optional_tactics(monkeypatch, primary_is_contact):
+    skeleton = _skeleton()
+    zombie = ThreatAssessment(
+        {"id": 4, "type": "minecraft:zombie", "can_see_player": True},
+        "zombie", 2.8, 0, 9, AttackStyle.MELEE, False,
+    )
+    primary = zombie if primary_is_contact else skeleton
+    decision = DefenseDecision(DefenseMode.EVADE, "test", primary)
+    state = _player()
+    snapshot = {**_snapshot(state, skeleton), "count": 2, "entities": [skeleton.entity, zombie.entity]}
+    client = SimpleNamespace()
+
+    def unexpected(*_args):
+        pytest.fail("contact threats should bypass optional tactics")
+
+    monkeypatch.setattr(ranged_defense, "try_ranged_defense", unexpected)
+    monkeypatch.setattr(tactical_positioning, "cover", unexpected)
+    monkeypatch.setattr(tactical_guard, "try_shield_guard", unexpected)
+    assert not combat_director.try_evade_alternatives(
+        client, decision, [skeleton, zombie], state, snapshot,
+    )
+
+
+def test_guard_window_can_open_later_in_the_same_encounter(monkeypatch):
+    client = SimpleNamespace()
+    enemy = _skeleton()
+    decision = DefenseDecision(DefenseMode.EVADE, "test", enemy)
+    state = _player()
+    snapshot = _snapshot(state, enemy)
+    windows = iter([None, enemy])
+    guards = []
+    monkeypatch.setattr(ranged_defense, "try_ranged_defense", lambda *_: False)
+    monkeypatch.setattr(tactical_positioning, "cover", lambda *_: False)
+    monkeypatch.setattr(tactical_guard, "_choose_guard", lambda *_: next(windows))
+    monkeypatch.setattr(tactical_guard, "try_shield_guard", lambda *_: guards.append(True) or True)
+    monkeypatch.setattr(combat_director, "record_combat_action", lambda *_a, **_kw: None)
+
+    assert not combat_director.try_evade_alternatives(client, decision, [enemy], state, snapshot)
+    assert combat_director.try_evade_alternatives(
+        client, decision, [enemy], state, {**snapshot, "tick": 11},
+    )
+    assert guards == [True]

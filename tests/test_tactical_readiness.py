@@ -76,6 +76,7 @@ def test_safe_armor_upkeep_restocks_shield_only_with_observed_result(monkeypatch
     monkeypatch.setattr(armor_upkeep, "needs_freeze_boots", lambda _client: False)
     monkeypatch.setattr(armor_upkeep, "worn_out_pieces", lambda _client: [])
     monkeypatch.setattr("baritone_client.automator.weapon_upkeep.kit_gaps", lambda _client: [])
+    monkeypatch.setattr("baritone_client.automator.weapon_upkeep.sword_upgrade_target", lambda _client: None)
     calls = []
 
     def craft(_client, recipe, count):
@@ -90,10 +91,15 @@ def test_safe_armor_upkeep_restocks_shield_only_with_observed_result(monkeypatch
     assert job.target_item == combat_loadout.SHIELD
     assert armor_upkeep.run_opportunity(client, None, job)[0] is verified
     assert calls == [(combat_loadout.SHIELD, 1)]
+    if verified:
+        assert armor_upkeep.run_opportunity(client, None, job)[0] is False
+        assert calls == [(combat_loadout.SHIELD, 1)]
     assert all(command == "get_inventory" for command, _ in transport.calls)
 
 
-@pytest.mark.parametrize("invalid", [{"snapshot_valid": False}, {"status": "error"}, {"success": False}])
+@pytest.mark.parametrize("invalid", [
+    {"snapshot_valid": False}, {"status": "error"}, {"success": False}, {"complete": False},
+])
 def test_weapon_selection_rejects_advertised_stale_inventory(invalid):
     client = SimpleNamespace(transport=KitTransport([item("iron_sword", 0, uses=100)]))
     client.transport.inventory.update(invalid)

@@ -34,11 +34,11 @@ def local_crafting_tables(client, found_tables, *, maximum_distance: float = 12.
         tables, key=lambda entry: (float(blocked.get(entry[1], 0)) > now, entry[0]))]
 
 
-def open_local_table(client, found_tables) -> bool:
+def open_local_table(client, found_tables, *, maximum_distance=12.0) -> bool:
     """Open the nearest local table that opens, trying a few in turn."""
     from . import harness_ops
 
-    for table in local_crafting_tables(client, found_tables)[:MAX_TABLES_TRIED]:
+    for table in local_crafting_tables(client, found_tables, maximum_distance=maximum_distance)[:MAX_TABLES_TRIED]:
         if harness_ops.ensure_crafting_table_open(client, table_pos=table):
             return True
         print(f"  [Craft Debug] crafting table at {table} would not open; trying another")
@@ -161,10 +161,57 @@ def _open_table_at(client, target, point):
     return False
 
 
+def reuse_table(client, *, retry_unknown=False):
+    """True for open, False for blocked/unknown, None only for verified absence."""
+    from .crafting_grid import response_data
+    from .workstation_ledger import _snapshot, home_center
+
+    home = home_center(client)
+    if home is False:
+        return False
+    query = {"blocks": [_TABLE], "radius": 8, "limit": 16}
+    if home:
+        query.update(center=dict(zip("xyz", home)), radius=32, limit=128)
+    raw = client.transport.dispatch("find_blocks", query)
+    scan = response_data(raw)
+    if any(isinstance(data, dict) and (data.get("success") is False
+           or data.get("snapshot_valid") is False or data.get("status") in ("error", "failed", "failure"))
+           for data in (raw, scan)):
+        return False
+    found = scan.get("found")
+    if not isinstance(found, list):
+        if retry_unknown:
+            from .harness_ops import ensure_crafting_table_open
+            return ensure_crafting_table_open(client)
+        return False
+    if home:
+        if scan.get("dimension", "minecraft:overworld") != "minecraft:overworld":
+            return False
+        if any(not isinstance(row, dict) or type(row.get("y")) is not int for row in found):
+            return False
+        found = [row for row in found if abs(row["y"] - home[1]) <= 8]
+    if found:
+        return open_local_table(client, found, maximum_distance=40 if home else 12)
+    if (scan.get("complete") is not True or len(scan["found"]) >= query["limit"]
+            or type(scan.get("count")) is not int or scan["count"] != len(scan["found"])):
+        return False
+    # Only a complete scan of this exact site can authorize a new table.
+    dimension, pos = _snapshot(client)
+    if (not pos or not dimension or dimension != scan.get("dimension")
+            or (home and dimension != "minecraft:overworld")):
+        return False
+    expected = dict(zip("xyz", home or map(math.floor, pos)))
+    center = scan.get("center")
+    if center != expected or any(type(n) is not int for n in center.values()):
+        return False
+    return None
+
+
 def ensure_table_open(client, table_pos=None):
     """Verify a local table, or place a carried table on nearby supported air."""
-    from .automation_utils import _block_at, has_placement_support, place_block
-    from .crafting_grid import read_menu, response_data
+    from .automation_utils import _block_at
+    from .workstation_ledger import AIR, home_center, place_temporary, usable_floor
+    from .crafting_grid import read_menu
     from .inventory import count_item
 
     if table_pos is None and read_menu(client, player=False) is not None:
@@ -178,15 +225,16 @@ def ensure_table_open(client, table_pos=None):
     if table_pos is not None:
         return _open_table_at(client, tuple(int(axis) for axis in table_pos), point)
 
-    scan = response_data(client.transport.dispatch(
-        "find_blocks", {"blocks": [_TABLE], "radius": 8, "limit": 16}
-    ))
-    if open_local_table(client, scan.get("found") or []):
-        return True
+    reused = reuse_table(client)
+    if reused is not None:
+        return reused
     if count_item(client, _TABLE) < 1:
         return False
     point = _table_state(client)
     if point is None:
+        return False
+    home = home_center(client)
+    if home is False:
         return False
     px, py, pz = map(math.floor, point)
     offsets = sorted(
@@ -197,10 +245,12 @@ def ensure_table_open(client, table_pos=None):
     for dx, dz in offsets:
         for y in (py, py + 1, py - 1):
             target = (px + dx, y, pz + dz)
+            if home and (abs(y - home[1]) > 8 or math.hypot(target[0] - home[0], target[2] - home[2]) > 32):
+                continue
             if (
-                _block_at(client, *target) in _AIR
-                and has_placement_support(client, [target])
+                _block_at(client, *target) in AIR
+                and usable_floor(client, target)
             ):
                 # Reconcile one attempted placement before the caller can retry.
-                return place_block(client, *target, _TABLE) and _open_table_at(client, target, point)
+                return place_temporary(client, target) and _open_table_at(client, target, point)
     return False

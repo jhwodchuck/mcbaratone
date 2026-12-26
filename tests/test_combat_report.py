@@ -267,3 +267,27 @@ def test_runtime_tactics_and_interruption_survive_journal_serialization(tmp_path
     assert summary["tactical_strategy_outcomes"] == {"cover": {"selected": 1, "attempted": 1}}
     assert summary["observed_work_interruption_lifecycles"] == {"abandoned": 1}
     assert summary["uncorrelated_work_interruption_records"] == 0
+
+
+def test_close_contact_response_requires_same_mob_session_and_acknowledgement():
+    spider = {"type": "minecraft:spider", "uuid": "a", "id": 3, "distance": 2.8}
+    second = dict(spider, uuid="b", type="zombie")
+    contact = event("combat_decision", 10, purpose="hostile_defense", decision="evade",
+                    threats=[spider, second, dict(spider, uuid="c", distance=2.9),
+                             {"type": "husk", "distance": 1}, None])
+
+    def swing(time, mob, **kw):
+        return event("combat_action", time, action="melee_attack", outcome="dispatched",
+                     target=mob, bridge_result={"attacked": True}, **kw)
+
+    records = [swing(11.5, spider), contact, swing(9, second), dict(contact, unix_time=11),
+               swing(10.1, second, session="another"), swing(10.2, second, encounter="other"),
+               dict(swing(10.3, second), bridge_result={}), swing(12, spider), contact,
+               dict(swing(10.4, second), outcome="declined")]
+    summary = report(records)
+    assert summary["observed_close_contacts"] == 2
+    assert summary["contacts_with_acknowledged_swing"] == 1
+    assert summary["contacts_without_observed_swing"] == 1
+    assert summary["max_observed_contact_to_swing_s"] == 1.5
+    assert report(records, until=11.5)["max_observed_contact_to_swing_s"] is None
+    assert report(records, since=11.1)["observed_close_contacts"] == 0

@@ -2064,8 +2064,8 @@ def ensure_stone_material(client, item_id: str, qty: int = 1) -> bool:
 
 def _craft_with_table(client, item_id: str, qty: int, *, table_pos=None) -> bool:
     """Craft until the absolute carried target ``qty`` is satisfied."""
-    from .base import open_crafting_table, place_crafting_table
-    from .automation_utils import get_player_pos
+    from .base import open_crafting_table
+    from .inventory import _open_manual_crafting_table
 
     # Early exit if we already have the item
     current = count_item(client, item_id)
@@ -2093,163 +2093,9 @@ def _craft_with_table(client, item_id: str, qty: int, *, table_pos=None) -> bool
     if not open_crafting_table(client, *(table_pos or ())):
         if table_pos is not None:
             return False  # A scoped workstation refusal cannot authorize another one.
-        # Named crafting-table waypoints are mutable and can outlive the block
-        # they described.  A live run followed one outside at night and died.
-        # Stay local and repair/place a verified workstation instead.
-        print("  No verified nearby crafting table; preparing a local one...")
-
-        # No nearby table and waypoint failed, try to place one.
-        if count_item(client, "minecraft:crafting_table") == 0:
-            # Ensure we have planks
-            # Check for any planks first
-            total_planks = sum(count_item(client, p) for p in [
-                "minecraft:oak_planks", "minecraft:birch_planks", "minecraft:spruce_planks",
-                "minecraft:dark_oak_planks", "minecraft:acacia_planks", "minecraft:jungle_planks",
-                "minecraft:mangrove_planks", "minecraft:cherry_planks", "minecraft:pale_oak_planks"
-            ])
-
-            if total_planks < 4:
-                from .inventory import _ensure_raw_planks
-                if not _ensure_raw_planks(client, 4):
-                    print(
-                        "  Could not ensure 4 planks for crafting table via logs/planks."
-                    )
-                    return False
-
-            # Craft crafting table first (2x2 recipe)
-            craft(client, "minecraft:crafting_table", 1)
-            time.sleep(0.5)
-        
-        # Get player position for placement
-        pos = get_player_pos(client)
-        if not pos:
-            print(f"  Cannot get position to place crafting table")
+        if not _open_manual_crafting_table(client):
             return False
-        
-        import math
-        px, py, pz = math.floor(float(pos[0])), math.floor(float(pos[1])), math.floor(float(pos[2]))
-        
-        # Include vertical offsets for underground work.
-        offsets = [
-             # Same Y level
-             (2, 0, 0), (-2, 0, 0), (0, 0, 2), (0, 0, -2),
-             (1, 0, 1), (-1, 0, -1), (1, 0, -1), (-1, 0, 1),
-             # One block up (more likely to be air if underground)
-             (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1),
-             (1, 1, 1), (-1, 1, -1),
-             # One block down
-             (1, -1, 0), (-1, -1, 0),
-        ]
-        
-        _REPLACEABLE = {
-            "minecraft:air", "minecraft:cave_air", "minecraft:void_air",
-            "minecraft:short_grass", "minecraft:tall_grass", "minecraft:grass",
-            "minecraft:leaf_litter", "minecraft:vine", "minecraft:snow",
-            "minecraft:fern", "minecraft:large_fern", "minecraft:dead_bush",
-            "",
-        }
-        found_spot = False
-        table_pos = None
-        max_attempts = 16  # Try all offsets before mining a fallback space
-        attempts = 0
-        
-        for dx, dy, dz in offsets:
-            if attempts >= max_attempts:
-                print(f"  Max placement attempts ({max_attempts}) reached")
-                break
-                
-            tx, ty, tz = px + dx, py + dy, pz + dz
-            
-            # Check if spot is air or replaceable first
-            try:
-                block_result = client.transport.dispatch("get_block", {"x": tx, "y": ty, "z": tz})
-                block_id = block_result.get("id", "")
-                if block_id not in _REPLACEABLE:
-                    print(f"  Skip ({tx}, {ty}, {tz}) - occupied by {block_id}")
-                    continue  # Skip this spot, it's not replaceable
-            except Exception as e:
-                print(f"  Block check failed: {e}")
-                # Continue anyway if check fails
-            
-            print(f"  Attempting to place crafting table at ({tx}, {ty}, {tz})...")
-            attempts += 1
-            if place_crafting_table(client, tx, ty, tz):
-                found_spot = True
-                table_pos = (tx, ty, tz)
-                print(f"  Crafting table placed at ({tx}, {ty}, {tz})!")
-                break  # Stop trying other spots once placed!
-        
-        if not found_spot:
-            # Fallback: mine out a specific nearby block using attack_block
-            print(f"  All spots occupied - mining a space with attack_block...")
-            fallback_pos = (px + 1, py, pz)
-            try:
-                # Use attack_block to directly break the target block
-                for _ in range(10):  # Multiple attempts to break the block
-                    client.transport.dispatch("attack_block", {
-                        "x": fallback_pos[0],
-                        "y": fallback_pos[1],
-                        "z": fallback_pos[2]
-                    })
-                    time.sleep(0.3)
-                
-                time.sleep(2)  # Wait for block to fully break and drop
-                
-                # Now try to place at the mined spot
-                print(f"  Attempting placement at mined spot {fallback_pos}...")
-                if place_crafting_table(client, fallback_pos[0], fallback_pos[1], fallback_pos[2]):
-                    found_spot = True
-                    table_pos = fallback_pos
-                    print(f"  Crafting table placed at fallback {fallback_pos}!")
-            except Exception as e:
-                print(f"  Mining fallback failed: {e}")
-        
-        if not found_spot:
-            # Last resort: go to surface where there's more space
-            print(f"  Failed underground - trying to go to surface...")
-            client.transport.dispatch("chat", {"message": "#surface"})
-            _wait_for_path_completion(client, timeout=120.0)
-            # Try again on surface
-            state = _read_state_optional(
-                client, retries=3, label="Craft table surface state"
-            )
-            if state is None:
-                return False
-            pos = state.get("block_position", state.get("position", {}))
-            surface_x, surface_y, surface_z = (
-                int(pos.get("x", 0)),
-                int(pos.get("y", 64)),
-                int(pos.get("z", 0)),
-            )
-            print(f"  At surface Y={surface_y}, trying placement...")
-            if place_crafting_table(client, surface_x + 1, surface_y, surface_z):
-                found_spot = True
-                table_pos = (surface_x + 1, surface_y, surface_z)
-                print(f"  Crafting table placed at surface {table_pos}!")
-        
-        if not found_spot:
-            print(f"  Failed to place crafting table for {item_id} (all spots occupied)")
-            return False
-        
-        # Now try to open the table we just placed
-        if table_pos:
-            # Save as POI/waypoint for future use
-            print(f"  Saving crafting table as waypoint at {table_pos}...")
-            client.transport.dispatch("chat", {"message": f"#waypoint save crafting_table {table_pos[0]} {table_pos[1]} {table_pos[2]}"})
-            
-            # FIX: Blacklist to prevent breaking
-            print("  Safeguard: Blacklisting crafting tables from mining...")
-            client.transport.dispatch("chat", {"message": "#blacklist minecraft:crafting_table"})
-            
-            # Step back
-            px, py, pz = table_pos
-            print("  Stepping back from table...")
-            client.transport.dispatch("goto", {"x": px+1, "y": py, "z": pz}) 
-            time.sleep(1.0)
-            
-            if not open_crafting_table(client, table_pos[0], table_pos[1], table_pos[2]):
-                print(f"  Warning: Placed table but failed to open at {table_pos}")
-    
+
     # Now craft
     try:
         result = craft(client, item_id, missing)

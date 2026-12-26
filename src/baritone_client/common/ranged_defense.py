@@ -28,7 +28,7 @@ MIN_RANGE = {
     "creeper": 10.0, "phantom": 3.0,
     "zombie": 4.0, "husk": 4.0, "drowned": 4.0, "zombie_villager": 4.0,
     "spider": 4.0, "cave_spider": 4.0,
-    "blaze": 7.0, "ghast": 10.0,
+    "blaze": 4.0, "ghast": 10.0,
 }
 _FLYING_RANGED_TARGETS = {"blaze", "ghast"}
 MAX_RANGE = 24.0
@@ -214,7 +214,71 @@ def try_ranged_defense(
     return True
 
 
+def shoot_from_here(
+    client: Any,
+    target: Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Open on a hunted target with arrows from where the bot stands.
+
+    Never moves the bot. Fires at most ``MAX_ARROWS_PER_TARGET`` arrows and
+    stops after ``MAX_SHOTS_WITHOUT_PROGRESS`` shots with no observed damage,
+    or as soon as health, range or line of sight no longer allow a shot.
+    Returns True only when the target was observed dead.
+    """
+    from .combat_ranged import fire_best_ranged_attack, ranged_loadout_ready
+    from .combat_telemetry import record_combat_action
+    from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    entity_type = str(target.get("type") or "").split(":")[-1]
+    floor = MIN_RANGE.get(entity_type)
+    if floor is None or target.get("id") is None or not ranged_loadout_ready(client):
+        return False
+    current, current_state = dict(target), state
+    without_progress = 0
+    for fired in range(1, MAX_ARROWS_PER_TARGET + 1):
+        distance = current.get("distance")
+        if (type(distance) not in (int, float) or not floor <= distance <= MAX_RANGE
+                or current.get("can_see_player") is not True
+                or float(current_state.get("health", 0) or 0) < MIN_HEALTH
+                or int(current_state.get("armor_count", 0) or 0) < MIN_ARMOR):
+            return False
+        if not fire_best_ranged_attack(client, current):
+            return False
+        print(f"HUNT: shot {entity_type} at {float(distance):.1f}m from cover "
+              f"(arrow {fired}/{MAX_ARROWS_PER_TARGET})")
+        outcome, observed = _shot_outcome(client, current) if _await_hit(client, sleep) else ("unknown", None)
+        record_combat_action(client, "ranged_attack_observation", outcome=outcome,
+                             target=current, observed_health=_observed_health(observed or {}))
+        if outcome == "target_dead":
+            return True
+        if outcome == "damage_observed":
+            without_progress = 0
+        else:
+            without_progress += 1
+        if observed is None or without_progress >= MAX_SHOTS_WITHOUT_PROGRESS:
+            return False
+        current = dict(observed)
+        try:
+            current_state = client.transport.dispatch("get_state", {}) or {}
+        except (PlayerDeathDetected, SurvivalRecoveryRequired):
+            raise
+        except Exception:
+            return False
+    return False
+
+
+def open_hunt_with_arrows(client: Any, target: Mapping[str, Any], state: Mapping[str, Any],
+                          purpose: str) -> bool:
+    """Arrows first in a blaze hunt, so a blaze does not pull the bot into the open."""
+    if purpose != "hostile_hunt" or "blaze" not in str(target.get("type") or ""):
+        return False
+    return shoot_from_here(client, target, state)
+
+
 __all__ = [
-    "MAX_ARROWS_PER_TARGET", "MIN_RANGE", "shoot_instead_of_evading",
-    "shot_allowed", "try_ranged_defense",
+    "MAX_ARROWS_PER_TARGET", "MIN_RANGE", "open_hunt_with_arrows", "shoot_from_here",
+    "shoot_instead_of_evading", "shot_allowed", "try_ranged_defense",
 ]

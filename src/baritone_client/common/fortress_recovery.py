@@ -11,6 +11,12 @@ logger = logging.getLogger(__name__)
 _KEY = "blaze_approach_recovery"
 _RETRY_SECONDS = 600
 _MAX_TARGETS = 16
+_DEATHS_KEY = "blaze_spawner_deaths"
+#: Deaths at one spawner within ``DEATH_WINDOW`` that rest it for the window.
+#: Live A1 2026-12-16: six deaths at the same open spawner in 22 minutes, and
+#: three more after the next helmet, with no blaze rod from any of them.
+DEATHS_TO_REST = 2
+DEATH_WINDOW = 7200.0
 
 
 def fortress_cell(position):
@@ -25,6 +31,7 @@ class BlazeApproachRecovery:
         self.data = None
         self.world = None
         self.targets = {}
+        self.deaths = {}
         data = getattr(state, "custom_data", None)
         if not isinstance(data, dict) or snapshot.get("dimension") not in (
             None, "the_nether", "minecraft:the_nether",
@@ -54,6 +61,41 @@ class BlazeApproachRecovery:
                     and math.isfinite(row["expires"]) and now < row["expires"] <= now + _RETRY_SECONDS
                 }
                 self._save()
+        record = data.get(_DEATHS_KEY)
+        if isinstance(record, dict) and record.get("world") == self.world:
+            rows = record.get("spawners")
+            if isinstance(rows, dict):
+                self.deaths = {key: times for key, times in rows.items() if isinstance(times, list)}
+        self._prune_deaths()
+
+    def _prune_deaths(self):
+        now = time.time()
+        kept = {}
+        for key, times in self.deaths.items():
+            recent = sorted(t for t in times
+                            if type(t) in (int, float) and math.isfinite(t) and now - DEATH_WINDOW < t <= now)
+            if recent:
+                kept[key] = recent[-DEATHS_TO_REST:]
+        self.deaths = kept
+        if self.data is not None:
+            self.data[_DEATHS_KEY] = {"world": self.world, "spawners": dict(list(kept.items())[:_MAX_TARGETS])}
+
+    def record_death(self, position):
+        """Remember a death while camping this spawner, across respawns and restarts."""
+        if self.data is None:
+            return
+        self.deaths.setdefault(self._key(position), []).append(time.time())
+        self._prune_deaths()
+        if self.deadly(position):
+            logger.info("Resting blaze spawner %s for %ds after %d deaths there",
+                        position, int(DEATH_WINDOW), DEATHS_TO_REST)
+
+    def deadly(self, position):
+        """True while this spawner killed the bot ``DEATHS_TO_REST`` times in the window."""
+        if self.data is None:
+            return False
+        self._prune_deaths()
+        return len(self.deaths.get(self._key(position), ())) >= DEATHS_TO_REST
 
     @staticmethod
     def _key(position):

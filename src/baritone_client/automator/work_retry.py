@@ -103,7 +103,8 @@ def prioritize_recovery(runtime, offers, signals):
         return
     # A due trip includes its own preparation. Give it a turn if the
     # dedicated unload could not improve on its previous result.
-    retry_trip = free >= ROOM_WANTED or runtime.get("space_tried") is True
+    tried = runtime.get("space_tried") is True
+    retry_trip = tried or (free >= ROOM_WANTED and any(offer.kind.value in _MINING for offer in offers))
     for index, offer in enumerate(offers):
         kind = offer.kind.value
         if ((retry_trip and kind in _MINING) or

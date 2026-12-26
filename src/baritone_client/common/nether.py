@@ -348,14 +348,12 @@ def _approach_and_relocate(client, portal: PortalPosition, radius: int = 3) -> b
     """
     x, y, z = portal
     _leave_water_before_travelling(client)
-    # Use the same progress-aware primitive as fortress travel. Besides
-    # avoiding a blind 90-second wait, this gives an idle bot one bounded
-    # shelf/pillar escape before the portal candidate is rejected.
-    return _travel_to(
-        client,
-        (int(x), int(y), int(z)),
-        radius=int(radius),
-        timeout=90.0,
+    # Progress-aware fortress travel, with a bounded shelf/pillar escape.
+    from .nether_safety import approach_with_retries
+    return approach_with_retries(
+        client, portal,
+        lambda: _travel_to(client, (int(x), int(y), int(z)), radius=int(radius), timeout=90.0),
+        lambda: _unwrap(client.transport.dispatch("get_state", {})),
     )
 
 
@@ -890,7 +888,8 @@ def hunt_blazes(
 
         def eligible(position, *, locally_seen=False):
             can_retry = locally_seen and position in unobserved
-            return not recovery.cooling(position) and (position not in attempted or can_retry)
+            return (not recovery.cooling(position) and not recovery.deadly(position)
+                    and (position not in attempted or can_retry))
 
         def try_spawner(position):
             attempted.add(position)

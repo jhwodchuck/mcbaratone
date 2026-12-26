@@ -39,6 +39,47 @@ def _label(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _window_records(records, since, until):
+    """Filter and deduplicate full and compact journals before aggregation."""
+    ordered: list[tuple[float, dict[str, Any]]] = []
+    seen: set[str] = set()
+    duplicate_records = 0
+    for record in records:
+        event = _label(record.get("event"))
+        if not event or not (event.startswith("combat_") or event in {"death_state", "shield_damage", "offhand_action"}):
+            continue
+        timestamp = _timestamp(record)
+        if since is not None and (timestamp is None or timestamp < since):
+            continue
+        if until is not None and (timestamp is None or timestamp >= until):
+            continue
+        if timestamp is not None or record.get("monotonic_ns") is not None:
+            # Compact history drops thread, phase and monotonic clock metadata.
+            evidence = record
+            if event in ("shield_damage", "offhand_action"):
+                from ..observability import _HISTORY_FIELDS
+
+                keys = "event session_id pid unix_time attempt_id " + _HISTORY_FIELDS[event]
+                evidence = {k: record[k] for k in keys.split() if k in record}
+            fingerprint = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
+            if fingerprint in seen:
+                duplicate_records += 1
+                continue
+            seen.add(fingerprint)
+        ordered.append((timestamp if timestamp is not None else math.inf, record))
+    return ordered, duplicate_records
+
+
+def _contact_uuid(entity):
+    """Match the close-defense mob set without importing a live controller."""
+    if not isinstance(entity, dict):
+        return None
+    kind = (_label(entity.get("type")) or "").removeprefix("minecraft:")
+    if kind in {"spider", "cave_spider", "zombie", "husk"}:
+        return _label(entity.get("uuid"))
+    return None
+
+
 def report(
     records: Iterable[dict[str, Any]],
     *,
@@ -49,10 +90,8 @@ def report(
 
     Action counts count telemetry records. A single route can emit an
     attempted record and a subsequent verified or failed record.
-    Strategy outcomes count explicit strategy records. Other combat evidence
-    remains at encounter scope. Switches compare observed selections only.
-    Work lifecycles require a session ID and interruption ID, and may be
-    partial when a capture or time window omits a transition.
+    Strategy switches compare observed selections only. Work lifecycles
+    require a session and interruption ID and may be partial in a window.
     Death association is inferred from one recently observed open encounter
     in the same session, since death records carry no encounter ID.
     """
@@ -61,30 +100,18 @@ def report(
     if since is not None and until is not None and since >= until:
         raise ValueError("since must precede until")
     encounters: dict[tuple[str | None, str], dict[str, Any]] = {}
+    # Scope response timing to the first observed contact with each mob.
+    contacts: dict[tuple[str, str, str], float] = {}
+    response_times: dict[tuple[str, str, str], float] = {}
     previous_strategies: dict[tuple[str | None, str], str] = {}
     work_transitions: dict[str, Counter] = {}
     work_lifecycles: dict[tuple[str, str], set[str]] = {}
     uncorrelated_work_records = 0
-    ordered: list[tuple[float, dict[str, Any]]] = []
-    seen: set[str] = set()
-    duplicate_records = 0
-    for record in records:
-        event = _label(record.get("event"))
-        if not event or not (event.startswith("combat_") or event == "death_state"):
-            continue
-        timestamp = _timestamp(record)
-        if since is not None and (timestamp is None or timestamp < since):
-            continue
-        if until is not None and (timestamp is None or timestamp >= until):
-            continue
-        if timestamp is not None or record.get("monotonic_ns") is not None:
-            fingerprint = json.dumps(record, sort_keys=True, separators=(",", ":"))
-            if fingerprint in seen:
-                duplicate_records += 1
-                continue
-            seen.add(fingerprint)
-        ordered.append((timestamp if timestamp is not None else math.inf, record))
-
+    ordered, duplicate_records = _window_records(records, since, until)
+    shield_status = Counter()
+    blocked = []
+    offhand = {}
+    restoration_failures = 0
     deaths = 0
     unassigned_deaths = 0
     first_seen: dict[tuple[str | None, str], float] = {}
@@ -92,6 +119,29 @@ def report(
     for timestamp, record in sorted(ordered, key=lambda item: item[0]):
         event = record["event"]
         session = _label(record.get("session_id"))
+        if event == "shield_damage":
+            status = _label(record.get("status"))
+            if status == "measured":
+                start = _number(record.get("from_saved_at"))
+                end = _number(record.get("saved_at"))
+                amount = _number(record.get("blocked_hp"))
+                if (start is None or end is None or not 0 <= start < end <= timestamp
+                        or not math.isfinite(timestamp)
+                        or amount is None or not 0 <= amount <= 2**31 / 10):
+                    status = "invalid"
+                elif since is not None and start < since:
+                    status = "partial_window"
+                else:
+                    blocked.append(amount)
+            shield_status[status or "invalid"] += 1
+            continue
+        if event == "offhand_action":
+            context = _label(record.get("context"))
+            outcome = _label(record.get("outcome"))
+            if context and outcome:
+                offhand.setdefault(context, Counter())[outcome] += 1
+            restoration_failures += int(record.get("restored") is False)
+            continue
         if event == "combat_work_interruption":
             route = _label(record.get("route")) or "unknown"
             outcome = _label(record.get("outcome")) or "unknown"
@@ -147,6 +197,22 @@ def report(
             }
         row = encounters[key]
         row["purpose"] = row["purpose"] or _label(record.get("purpose"))
+        if session and math.isfinite(timestamp):
+            if event == "combat_decision" and record.get("purpose") == "hostile_defense":
+                observed = record.get("threats")
+                for mob in observed if isinstance(observed, list) else ():
+                    uid = _contact_uuid(mob)
+                    distance = _number(mob.get("distance")) if uid else None
+                    if distance is not None and 0 <= distance <= 2.8:
+                        contacts.setdefault((session, encounter_id, uid), timestamp)
+            elif (event == "combat_action" and record.get("action") == "melee_attack"
+                  and record.get("outcome") == "dispatched"):
+                uid = _contact_uuid(record.get("target"))
+                bridge = record.get("bridge_result")
+                contact = (session, encounter_id, uid)
+                if (uid and contact in contacts and contact not in response_times
+                        and isinstance(bridge, dict) and bridge.get("attacked") is True):
+                    response_times[contact] = timestamp - contacts[contact]
         if event == "combat_start":
             row["started"] = True
         elif event == "combat_end":
@@ -238,6 +304,14 @@ def report(
         else:
             work_lifecycle_counts["no_terminal_record"] += 1
     return {
+        "observed_close_contacts": len(contacts),
+        "contacts_with_acknowledged_swing": len(response_times),
+        "contacts_without_observed_swing": len(contacts) - len(response_times),
+        "max_observed_contact_to_swing_s": max(response_times.values(), default=None),
+        "shield_blocked_damage_points": round(sum(blocked), 1) if blocked else None,
+        "shield_save_status": dict(shield_status),
+        "offhand_outcomes": offhand,
+        "offhand_unverified_restores": restoration_failures,
         "encounters": rows,
         "outcomes": dict(outcomes),
         "failed_escape_outcomes": outcomes["escape_failed"],

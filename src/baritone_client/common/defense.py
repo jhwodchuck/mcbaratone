@@ -42,6 +42,8 @@ class DefenseRuntime:
     failed_melee_entity: Optional[int] = None
     failed_melee_attempts: int = 0
 
+    contact_counter_used: bool = False
+
     def record_melee_result(self, entity_id: Optional[int], resolved: bool) -> None:
         """Remember failed ordinary melee while its target remains a threat."""
         if resolved or entity_id is None:
@@ -98,6 +100,7 @@ class DefenseRuntime:
             self.mode = mode
             self.entered_at = now
         if mode is DefenseMode.CLEAR:
+            self.contact_counter_used = False
             self.escape_floor = None
         self.last_reason = reason
         if mode in (DefenseMode.ALERT, DefenseMode.EVADE, DefenseMode.ENGAGE):
@@ -324,6 +327,26 @@ def _settled(entity):
     return entity
 
 
+def _spider_below(entity, state, distance):
+    """Reassess a motionless, occluded spider below a grounded player every tick."""
+    if (entity.get("type") != "minecraft:spider" or state.get("is_on_ground") is not True
+            or not 4.5 < distance <= 5 or state.get("dimension") != "minecraft:overworld"
+            or any(entity.get(k) is not None for k in ("target_id", "target_type", "target_uuid"))
+            or any(entity.get(k, False) is not False for k in ("is_attacking", "angry_at_player", "hostile"))):
+        return False
+    try:
+        mob, player, speed, drift = (tuple(row[k] for k in "xyz") for row in
+                                    (entity["position"], state["position"], entity["velocity"], state["velocity"]))
+        if any(type(v) not in (int, float) or not math.isfinite(v) for v in mob + player + speed + drift):
+            return False
+        observed = math.dist(mob, player)
+        return (player[1] - mob[1] >= 2.75 and observed > 4.5 and abs(observed - distance) <= .05
+                and math.hypot(player[0] - mob[0], player[2] - mob[2]) >= 3.5
+                and speed == (0, 0, 0) and -.1 <= drift[1] <= 0 and math.hypot(drift[0], drift[2]) <= .05)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def _sealed_above(entity, state, distance):
     """A blind, calm mob standing on a ceiling over the player's head.
 
@@ -370,7 +393,7 @@ def _occluded_calm_mob(entity, state, entity_type, profile, distance, closing):
     calm_creeper = entity_type == "creeper"
     stationary_creeper = False
     vertically_separated = False
-    sealed = _sealed_above(entity, state, distance)
+    sealed = _sealed_above(entity, state, distance) or _spider_below(entity, state, distance)
     if calm_creeper and not sealed:
         # Fabric can report vanilla grounded gravity (-0.0784 Y velocity)
         # even while `is_on_ground` is true. That artificial vertical component

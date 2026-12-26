@@ -5,8 +5,11 @@ from __future__ import annotations
 import time
 
 
-def departure_stock(client, state, signals) -> tuple[int | None, str]:
-    """Return validated iron stock or a stable explanation for both trips."""
+def departure_stock(client, state, signals, *, require_pickaxe=True) -> tuple[int | None, str]:
+    """Return validated iron stock or a stable explanation for both trips.
+
+    Mining prep is what makes the iron pickaxe, so it must not wait for one.
+    """
     from ..common.tunnel_miner import TunnelMiner, IRON_TIER_PICKAXES
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..inventory_evidence import _carried_slots
@@ -48,7 +51,7 @@ def departure_stock(client, state, signals) -> tuple[int | None, str]:
         picks = [i for i in tools if i["id"] in IRON_TIER_PICKAXES or i["id"] == "minecraft:stone_pickaxe"]
         if not has_usable(tools, "weapon"):
             return None, "missing_usable_weapon"
-        if not has_usable(picks, "pickaxe"):
+        if require_pickaxe and not has_usable(picks, "pickaxe"):
             return None, "missing_usable_pickaxe"
         failed = "stock_unverified"
         carried = sum(i["count"] for i in slots if i["id"] in (trips.IRON_INGOT, trips.RAW_IRON))
@@ -59,12 +62,36 @@ def departure_stock(client, state, signals) -> tuple[int | None, str]:
         return None, failed
 
 
+def repair_quota(client, state, raw, normal):
+    """Return with enough iron for an outstanding expedition repair first."""
+    if not _repairing(state):
+        return normal
+    from .pearl_armor_kit import gaps
+    from .iron_stockpile import _count, IRON_INGOT
+
+    missing = gaps(client)
+    if missing:
+        short = sum(missing.values()) - _count(client, IRON_INGOT) - raw
+        if short > 0:
+            return min(normal, short)
+    return normal
+
+
 def refill_target(state):
     """Reserve iron for active machine builds, without moving the gold threshold."""
     from ..common.material_needs import iron_goal
     from .iron_stockpile import LOW_STOCK, TARGET_STOCK
 
-    return max(LOW_STOCK, min(iron_goal(state), TARGET_STOCK))
+    from .armor_upkeep import FULL_SET_IRON
+    floor = 2 * FULL_SET_IRON if _repairing(state) else LOW_STOCK
+    return max(floor, min(iron_goal(state), TARGET_STOCK))
+
+
+def _repairing(state):
+    from .pearl_armor import needs_resupply
+    from .blaze_resupply import pending
+
+    return needs_resupply(state) and not pending(state)
 
 
 def pending_iron(state, now):
@@ -115,6 +142,9 @@ def mining_offer(client, state, current, cooldown_ready, stock, reasons):
     target = refill_target(state)
     if iron_ready and stock >= target:
         reasons[iron.value] = "stock_met"
+    if gold_ready and _repairing(state):
+        reasons[gold.value] = "armor_resupply"
+        gold_ready = False
     if gold_ready:
         blocker = ("iron_refill_required" if stock < trips.IRON_PICKAXE_MIN_INGOTS else
                    trips._gold_blocker(client, state, reserve=stock < trips.LOW_STOCK))
@@ -125,6 +155,11 @@ def mining_offer(client, state, current, cooldown_ready, stock, reasons):
                                     target_item="minecraft:raw_gold")
         reasons[gold.value] = blocker
     if iron_ready and stock < target:
+        from .pearl_armor_kit import batch_due
+
+        if _repairing(state) and batch_due(state, current) is not None:
+            reasons[iron.value] = "armor_iron_processing"
+            return None
         pending = pending_iron(state, current)
         if stock + pending >= target:
             reasons[iron.value] = "iron_processing"

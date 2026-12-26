@@ -10,6 +10,7 @@ from .defense import AttackStyle, assess_threats
 from .home_surface import (
     _checked_response_data, _owe, below_home_surface, home_route_floor,
 )
+from .tactical_guard import complete_tactical_snapshot, identified_player
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
 _RADIUS = 24
@@ -49,17 +50,13 @@ def _snapshot(client, target, reference):
     health = player.get("health")
     if player.get("is_dead") is True or (type(health) in (int, float) and health <= 0):
         raise PlayerDeathDetected("Player died during tactical movement")
-    if (type(frame.get("snapshot_version")) is not int or frame["snapshot_version"] != 1
-            or type(frame.get("tick")) is not int or frame["tick"] < reference["tick"]
-            or type(frame.get("skipped_count")) is not int or frame["skipped_count"] != 0
-            or frame.get("serialization_errors") or not _healthy(player)
+    if (not complete_tactical_snapshot(frame) or frame["tick"] < reference["tick"]
+            or not _healthy(player)
             or health < reference["player"]["health"]
             or player.get("dimension") != reference["player"].get("dimension")
             or player.get("world_identity") != reference["player"].get("world_identity")
             or player.get("entity_uuid") != reference["player"].get("entity_uuid")
-            or not isinstance(frame.get("entities"), list)
-            or type(frame.get("count")) is not int or frame["count"] != len(frame["entities"])
-            or any(not isinstance(entity, dict) for entity in frame["entities"])):
+            or player.get("entity_id") != reference["player"].get("entity_id")):
         return None
     now = [entity for entity in frame["entities"] if entity.get("uuid") == target["uuid"]]
     if len(now) != 1 or now[0].get("id") != target.get("id"):
@@ -78,19 +75,6 @@ def _healthy(player):
     return (type(health) in (int, float) and 8 <= health <= 1024
             and player.get("is_on_ground") is True and player.get("on_fire") is False
             and player.get("eyes_in_water") is False)
-
-
-def _identified(player):
-    world = player.get("world_identity")
-    dimension = player.get("dimension")
-    uuid = player.get("entity_uuid")
-    if (not isinstance(dimension, str) or not dimension or not isinstance(uuid, str) or not uuid
-            or not isinstance(world, dict) or type(world.get("version")) is not int
-            or world["version"] != 1 or world.get("dimension_context") != dimension):
-        return False
-    if world.get("scope") == "multiplayer":
-        return isinstance(world.get("server_address"), str) and bool(world["server_address"])
-    return world.get("scope") == "singleplayer" and type(world.get("seed")) is int
 
 
 def _terrain(client, tick):
@@ -236,7 +220,7 @@ def cover(client, decision, assessments, state, snapshot) -> bool | None:
             or primary.entity.get("can_see_player") is not True or not primary.entity.get("uuid")
             or not isinstance(snapshot, dict) or type(snapshot.get("tick")) is not int
             or not isinstance(snapshot.get("player"), dict)
-            or not _healthy(state) or not _healthy(snapshot["player"]) or not _identified(state)
+            or not _healthy(state) or not _healthy(snapshot["player"]) or not identified_player(state)
             or (state["dimension"], state["world_identity"], state["entity_uuid"]) != (
                 snapshot["player"].get("dimension"), snapshot["player"].get("world_identity"),
                 snapshot["player"].get("entity_uuid"),

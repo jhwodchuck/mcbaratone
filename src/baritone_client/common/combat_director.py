@@ -50,10 +50,15 @@ def try_evade_alternatives(client, decision, assessments, state, snapshot):
     """Try mob-specific alternatives within their own gates before escaping."""
     from .mob_tactics import preferred_evade_alternatives
     from .ranged_defense import try_ranged_defense
-    from .tactical_guard import _player_scope, complete_tactical_snapshot, try_shield_guard
+    from .tactical_guard import _choose_guard, _player_scope, complete_tactical_snapshot, try_shield_guard
     from .tactical_positioning import cover
 
     if decision.mode is not DefenseMode.EVADE or decision.primary is None:
+        return False
+    # A close melee attacker needs the immediate escape and contact-counter
+    # path. Drawing a bow, moving to cover, or waiting for a shield delays it.
+    if any(threat.style is AttackStyle.MELEE and threat.distance <= 2.8
+           for threat in assessments):
         return False
     health = state.get("health")
     target_id = decision.primary.entity.get("id")
@@ -90,6 +95,11 @@ def try_evade_alternatives(client, decision, assessments, state, snapshot):
                 or decision.primary.entity.get("can_see_player") is not True
                 or not decision.primary.entity.get("uuid")
             ):
+                continue
+            if strategy is TacticalStrategy.SHIELD_GUARD and _choose_guard(
+                decision.primary, assessments, state,
+            ) is None:
+                # A valid guard window can open later in the encounter.
                 continue
             spent.add(key)
             attempt = cover if strategy is TacticalStrategy.COVER else try_shield_guard

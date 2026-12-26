@@ -55,6 +55,7 @@ def test_shortages_are_complete_and_subtract_stock_before_missing(bill, iron, du
     assert missing[DUST] == dust - 1
     assert missing[m.IRON] == m.LOW_STOCK + iron - 2
     assert needs.supplier(DUST) == "incidental_mining"
+    assert needs.supplier("minecraft:sugar_cane") == "starter_cane"
 
 
 def test_missing_ingredients_reported_without_withdrawing_or_crafting(monkeypatch):

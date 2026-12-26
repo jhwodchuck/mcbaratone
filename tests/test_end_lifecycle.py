@@ -1202,7 +1202,7 @@ def test_world_unlock_acquires_missing_pearls_before_crafting_eyes(
         staticmethod(lambda *_a, **_k: True),
     )
 
-    def hunt(_client, target_count, timeout):
+    def hunt(_client, target_count, timeout, *, state):
         calls.append(("hunt", target_count, timeout))
         inventory["minecraft:ender_pearl"] = target_count
         return target_count

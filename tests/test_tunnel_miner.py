@@ -474,7 +474,7 @@ def test_descent_and_retreat_attach_a_fresh_corridor_defense_to_each_hop(world, 
     assert all(origin != target for _goal, origin, target in callbacks)
 
 
-def _displacing_goto(world, monkeypatch, *, displace_at, off=(5, 70, 5), rejoin_works=True):
+def _displacing_goto(world, monkeypatch, *, displace_at, off=(5, 70, 5)):
     """Supervised goto whose first corridor hop to ``displace_at`` is
     hijacked by a defence that leaves the bot at ``off``."""
     real_goto = world.goto
@@ -487,8 +487,6 @@ def _displacing_goto(world, monkeypatch, *, displace_at, off=(5, 70, 5), rejoin_
         if corridor and (x, y, z) == displace_at and len(
                 [c for c in calls if c == ((x, y, z), True)]) == 1:
             world.pos = off  # e.g. chased a cave zombie 35 m off the route
-            return False
-        if not corridor and not rejoin_works:
             return False
         return real_goto(client, x, y, z, **kwargs)
 
@@ -505,7 +503,10 @@ def _open_spine(world, spine):
 def test_descent_rejoins_the_tunnel_after_a_defence_moves_the_bot_off_it(world, monkeypatch, capsys):
     spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0), (3, 67, 0)]
     _open_spine(world, spine)
-    calls = _displacing_goto(world, monkeypatch, displace_at=spine[2])
+    world.state_extra = dict(is_on_ground=True, path_calculating=False)
+    for y in (69, 70):
+        world.blocks.pop((1, y, 1), None)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[2], off=(1, 69, 1))
     miner = make_miner(world, spine=spine)
 
     miner.descend(spine)
@@ -513,7 +514,7 @@ def test_descent_rejoins_the_tunnel_after_a_defence_moves_the_bot_off_it(world, 
     assert world.pos == spine[-1] and world.allow_break == "true"
     assert calls == [
         (spine[1], True), (spine[2], True),
-        (spine[1], False),  # walk back to the last verified tunnel cell
+        (spine[1], True),  # walk back to the last verified tunnel cell
         (spine[2], True), (spine[3], True),
     ]
     assert "rejoining the tunnel at (1, 69, 0)" in capsys.readouterr().out
@@ -522,13 +523,13 @@ def test_descent_rejoins_the_tunnel_after_a_defence_moves_the_bot_off_it(world, 
 def test_an_unreachable_tunnel_after_defence_aborts_with_digging_still_off(world, monkeypatch):
     spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
     _open_spine(world, spine)
-    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1], rejoin_works=False)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1])
     miner = make_miner(world, spine=spine)
 
     with pytest.raises(tm.MineAbort, match="could not rejoin the tunnel after defence"):
         miner.descend(spine)
 
-    assert calls == [(spine[1], True), (spine[0], False)]
+    assert calls == [(spine[1], True)]
     assert world.pos == (5, 70, 5) and world.allow_break == "true"
 
 
@@ -549,12 +550,15 @@ def test_the_return_walk_also_rejoins_after_a_defence(world, monkeypatch):
     _open_spine(world, spine)
     miner = make_miner(world, spine=spine)
     miner.descend(spine)
-    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1])
+    world.state_extra = dict(is_on_ground=True, path_calculating=False)
+    for y in (68, 69):
+        world.blocks.pop((2, y, 1), None)
+    calls = _displacing_goto(world, monkeypatch, displace_at=spine[1], off=(2, 68, 1))
 
     assert miner.retreat() is True
 
     assert world.pos == spine[0]
-    assert calls == [(spine[1], True), (spine[2], False), (spine[1], True), (spine[0], True)]
+    assert calls == [(spine[1], True), (spine[2], True), (spine[1], True), (spine[0], True)]
 
 
 def test_spine_traversal_retries_a_transient_waypoint_failure_and_never_skips_cells(world, monkeypatch):
@@ -914,6 +918,7 @@ def test_rubble_is_thrown_away_when_the_pack_runs_low_and_the_trip_goes_on(world
     thrown = []
 
     def drop(_client, items, max_stacks=None, retain_counts=None):
+        assert retain_counts == {"minecraft:cobblestone": 32}
         thrown.append(set(items))
         world.used_slots = 20
         return 8
@@ -1209,3 +1214,31 @@ def test_gold_local_search_respects_minimum_on_every_step(world):
     assert miner.mine(1, lambda: miner.stats.extra_ores) == "quota"
     assert min(y for _, y, _ in miner.trail) >= miner.min_y
     assert world.blocks[(4, 65, 0)] == GOLD
+
+
+def test_a_rejoin_cut_short_by_defence_walks_again(world, monkeypatch):
+    """Live A1 2026-12-15 21:30: the rejoin was cancelled 1 s in and never retried."""
+    spine = [(0, 70, 0), (1, 69, 0), (2, 68, 0)]
+    _open_spine(world, spine)
+    world.state_extra = dict(is_on_ground=True, path_calculating=False)
+    real_goto = world.goto
+    calls = []
+
+    def supervised(client, x, y, z, **kwargs):
+        corridor = kwargs.get("on_defense") is not None
+        calls.append(((x, y, z), corridor))
+        if corridor and (x, y, z) == spine[1] and calls.count(((x, y, z), True)) == 1:
+            world.pos = (0, 70, 1)
+            return False
+        if corridor and (x, y, z) == spine[0] and calls.count(((x, y, z), True)) == 1:
+            client._last_navigation_outcome = "defense_abort"  # first defence tick
+            return False
+        return real_goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr("baritone_client.common.navigation.goto", supervised)
+    miner = make_miner(world, spine=spine)
+
+    miner.descend(spine)
+
+    assert world.pos == spine[-1]
+    assert calls[1:3] == [(spine[0], True), (spine[0], True)]

@@ -57,7 +57,7 @@ class Kitchen:
             if self.open is None:
                 return {"type": "InventoryMenu"}
             return {"type": "FurnaceMenu", "sync_id": self.sync, "slots": [
-                {"slot": i, "id": v[0], "count": v[1]} if v else {"slot": i, "id": "minecraft:air", "count": 0}
+                {"slot": i, "id": v[0], "count": v[1], "plain_for_crafting": True} if v else {"slot": i, "id": "minecraft:air", "count": 0}
                 for i, v in self._slots().items()]}
         if route == "close_screen":
             if self.cursor:
@@ -145,6 +145,7 @@ class Kitchen:
                     self.burn[pos] = 8
                 self.burn[pos] -= 1
                 product = {RAW: INGOT, GOLD: "minecraft:gold_ingot",
+                           "minecraft:porkchop": "minecraft:cooked_porkchop",
                            "minecraft:raw_copper": "minecraft:copper_ingot"}[furnace[0][0]]
                 furnace[0][1] -= 1
                 furnace[0] = furnace[0] if furnace[0][1] else None
@@ -291,3 +292,78 @@ def test_missing_output_without_matching_pack_gain_is_not_production(monkeypatch
     monkeypatch.setattr(kitchen, "_stow", lambda *a: None)
     visit = _tend(kitchen)
     assert not visit.collected and "not verified" in visit.problem
+
+
+def test_changed_screen_during_loading_never_receives_fuel_or_credit(monkeypatch):
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 8), (COAL, 1)])
+    change = kitchen._change
+
+    def switch(route, payload):
+        result = change(route, payload)
+        if route == "smelt_items":
+            kitchen.sync += 1
+        return result
+
+    kitchen._change = switch
+    visit = _tend(kitchen)
+    assert not visit.loaded and not visit.fuelled and "screen changed" in visit.problem
+    assert "inventory_click" not in kitchen.calls
+
+
+def test_unverified_transfer_gets_no_loading_credit(monkeypatch):
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 8), (COAL, 1)])
+    change = kitchen._change
+
+    def reject(route, payload):
+        change(route, payload)
+        return {"moved": False}
+
+    kitchen._change = reject
+    visit = _tend(kitchen)
+    assert not visit.loaded and not visit.fuelled and "not verified" in visit.problem
+
+
+def test_iron_plank_budget_keeps_emergency_boards(monkeypatch):
+    wood = "minecraft:oak_planks"
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 6), (wood, 8)])
+    result = furnace_tending.tend_furnace(kitchen.client, POS, load=RAW, output=INGOT, fuel=wood,
+                                          fuel_budget=4, fuel_floor=4)
+    assert result.loaded == 6 and result.fuelled == 4
+    assert kitchen.carried(wood) == 4
+
+
+def test_iron_restock_refuses_a_larger_custom_fuel_stack(monkeypatch):
+    wood = "minecraft:oak_planks"
+    kitchen = Kitchen(monkeypatch, pack=[(RAW, 6), (wood, 8), (wood, 20)])
+
+    def mixed(route, payload):
+        result = kitchen.dispatch(route, payload)
+        if route == "get_screen" and result.get("slots"):
+            result["slots"][5]["plain_for_crafting"] = False
+        return result
+
+    kitchen.client.transport.dispatch = mixed
+    result = furnace_tending.tend_furnace(kitchen.client, POS, load=RAW, output=INGOT, fuel=wood,
+                                          fuel_budget=4, fuel_floor=4)
+    assert result.problem == "iron ingredients unverified"
+    assert not result.loaded and not result.fuelled
+    assert kitchen.carried(wood) == 28 and kitchen.carried(RAW) == 6
+
+
+def test_iron_restock_leaves_other_input_and_custom_existing_fuel_alone(monkeypatch):
+    for slot, item in ((0, GOLD), (1, "minecraft:charcoal")):
+        contents = {0: None, 1: None, 2: None}
+        contents[slot] = [item, 1]
+        kitchen = Kitchen(monkeypatch, pack=[(RAW, 4), (COAL, 1)], furnaces={POS: contents})
+
+        def existing(route, payload):
+            result = kitchen.dispatch(route, payload)
+            if route == "get_screen" and slot == 1:
+                result["slots"][1]["plain_for_crafting"] = False
+            return result
+
+        kitchen.client.transport.dispatch = existing
+        visit = furnace_tending.tend_furnace(kitchen.client, POS, load=RAW, output=INGOT, fuel=COAL,
+                                             fuel_budget=3, fuel_floor=4)
+        assert visit.problem == "iron ingredients unverified"
+        assert "smelt_items" not in kitchen.calls and "inventory_click" not in kitchen.calls

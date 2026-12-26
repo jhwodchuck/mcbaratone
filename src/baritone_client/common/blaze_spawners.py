@@ -7,6 +7,7 @@ import math
 import time
 from typing import Any, Callable, List, Mapping, Tuple
 
+from . import fortress_shelter, nether_activity
 from .combat import hunt_mobs
 from .fortress_recovery import BlazeApproachRecovery
 from .inventory import count_item, has_full_armor
@@ -141,7 +142,10 @@ def camp_blaze_spawner(
             position,
         )
         return False
+    nether_activity.mark("spawner_approach", spawner=position)
     approach = _position(client.transport.dispatch("get_state", {}))
+    # The walk in usually starts on the portal side, at bunker range.
+    fortress_shelter.survey_shelter(client, recovery, position)
     remaining = deadline - time.time()
     travel_options = {}
     if recovery is not None and recovery.data is not None:
@@ -168,12 +172,24 @@ def camp_blaze_spawner(
 
     if recovery is not None:
         recovery.verified_approach(position)
+    try:
+        return _camp(client, position, target_count=target_count, deadline=deadline,
+                     travel_to=travel_to, approach=approach, recovery=recovery)
+    except PlayerDeathDetected:
+        if recovery is not None:
+            recovery.record_death(position)
+        raise
+
+
+def _camp(client, position, *, target_count, deadline, travel_to, approach, recovery=None):
     recovery_anchor = _retreat_anchor(position, approach)
     logger.info("Camping blaze spawner at %s until %d rods", position, target_count)
     while time.time() < deadline:
         current_rods = count_item(client, "minecraft:blaze_rod")
         if current_rods >= target_count:
+            nether_activity.mark("camp_done", spawner=position)
             return True
+        nether_activity.mark("camp_fight", spawner=position)
         hunt_result = hunt_mobs(
             client,
             mob_types=["blaze"],
@@ -193,14 +209,18 @@ def camp_blaze_spawner(
             recover_after_combat=True,
             recovery_anchor=recovery_anchor,
         )
+        # After a kill or a failed recovery the bot may rest at bunker range.
+        fortress_shelter.survey_shelter(client, recovery, position)
         if not hunt_result.success:
             logger.warning(
                 "Leaving blaze spawner %s after unsafe recovery: %s",
                 position,
                 hunt_result.reason,
             )
+            nether_activity.mark("camp_left", spawner=position)
             return False
         if count_item(client, "minecraft:blaze_rod") < target_count:
+            nether_activity.mark("camp_return", spawner=position)
             remaining = deadline - time.time()
             if remaining <= 0 or not travel_to(
                 client, position, radius=8, timeout=min(45.0, remaining)

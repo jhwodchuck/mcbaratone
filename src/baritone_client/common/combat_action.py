@@ -37,10 +37,20 @@ def _action_lock(client: Any) -> threading.RLock:
 
 
 @contextmanager
-def exclusive_combat_action(client: Any, *, blocking: bool = True) -> Iterator[bool]:
-    """Own selection/orientation/use as one operation on one client."""
+def exclusive_combat_action(
+    client: Any, *, blocking: bool = True, wait_seconds: float = 0.0
+) -> Iterator[bool]:
+    """Own selection/orientation/use as one operation on one client.
+
+    ``wait_seconds`` lets a non-blocking caller wait briefly for a short
+    action (an eat bite, a shield raise) to release input instead of failing
+    on the first contended attempt.
+    """
     lock = _action_lock(client)
-    acquired = lock.acquire(blocking=blocking)
+    if not blocking and wait_seconds > 0:
+        acquired = lock.acquire(timeout=float(wait_seconds))
+    else:
+        acquired = lock.acquire(blocking=blocking)
     try:
         yield acquired
     finally:

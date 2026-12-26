@@ -83,7 +83,7 @@ def test_floor_attempts_are_bounded_and_checked(roof, monkeypatch, case):
     assert len(roof.walks) == (3 if case == "stalled" else 2)
 
 
-@pytest.mark.parametrize("count", [mine.MIN_TORCHES, mine.MIN_TORCHES + 1])
+@pytest.mark.parametrize("count", [mine.MIN_TORCHES, mine.MIN_TORCHES + 1, mine.WANT_TORCHES])
 def test_restock_at_path_lighting_reserve_once_per_retry(bot, monkeypatch, count):
     bot.torches = count
     calls = []
@@ -93,4 +93,4 @@ def test_restock_at_path_lighting_reserve_once_per_retry(bot, monkeypatch, count
     st = state()
     for now in (1000, 1100):
         mine.run_supply_trip(bot, st, now=now)
-    assert calls == ([mine.WANT_TORCHES] if count == mine.MIN_TORCHES else [])
+    assert calls == ([mine.WANT_TORCHES] if count < mine.WANT_TORCHES else [])

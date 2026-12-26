@@ -195,15 +195,52 @@ def _outer_height(client, column, bounds, ground):
     return height
 
 
+def _daylight_work(live):
+    clock = live.get("world_time")
+    food = live.get("food_level")
+    health = live.get("health")
+    return (type(clock) is int and clock >= 0 and clock % 24000 < DAY_END
+            and live.get("dimension") == "minecraft:overworld"
+            and live.get("is_dead") is False and type(health) in (int, float) and health >= 16
+            and type(food) is int and 14 <= food <= 20)
+
+
+def ready_at_wall(client, state, *, interior):
+    """Only walk once. A movement acknowledgement cannot prove arrival."""
+    from . import wall_debris
+    from ..common.path_lighting import INTERRUPTS
+
+    bounds = wall_bounds(state)
+    if bounds is None:
+        return False
+    x0, z0, x1, z1, level = bounds
+
+    def nearby(cell):
+        x, y, z = cell
+        margin = -1 if interior else 3
+        return (x0 - margin <= x <= x1 + margin and z0 - margin <= z <= z1 + margin
+                and abs(y - level) <= 4)
+
+    try:
+        here = wall_debris.safe_stand(client, None)
+        if nearby(here):
+            return True
+        center = ((x0 + x1) // 2, level, (z0 + z1) // 2)
+        if not wall_debris.walk(client, center, timeout=60, radius=4, route_guard=wall_debris._day):
+            return False
+        return nearby(wall_debris.safe_stand(client, bounds if interior else None))
+    except INTERRUPTS:
+        raise
+    except Exception:
+        return False
+
+
 def _safe_to_place(client):
     """Preparing materials can take a long time. Refresh before placement."""
     try:
-        live = client.transport.dispatch("get_state", {})
-        clock = live.get("world_time")
-        return (type(clock) is int and clock >= 0 and clock % 24000 < DAY_END
-                and live.get("dimension") == "minecraft:overworld"
-                and live.get("is_dead") is False and live.get("health", 0) >= 16
-                and live.get("food_level", 0) >= 14)
+        return _daylight_work(client.transport.dispatch("get_state", {}))
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         return False
 
@@ -488,6 +525,8 @@ def wall_due_now(client: Any, state: Any, *, now: Optional[float] = None) -> boo
     """``wall_due`` against the live clock, for the pass that runs the work."""
     try:
         clock = client.transport.dispatch("get_state", {}).get("world_time")
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
     except Exception:
         clock = None
     return wall_due(state, SimpleNamespace(world_time=clock), now=now)
@@ -495,6 +534,6 @@ def wall_due_now(client: Any, state: Any, *, now: Optional[float] = None) -> boo
 
 __all__ = [
     "KEY", "SCORE", "MAINTENANCE_SCORE", "build_wall", "column_ground", "gate_columns",
-    "ring_columns", "wall_bounds", "wall_cells", "wall_due",
+    "ready_at_wall", "ring_columns", "wall_bounds", "wall_cells", "wall_due",
     "wall_due_now",
 ]

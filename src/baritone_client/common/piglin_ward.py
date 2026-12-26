@@ -42,6 +42,12 @@ GOLDEN_ARMOR: FrozenSet[str] = frozenset(
 )
 #: Gold ingots in one golden helmet.
 WARD_GOLD = 5
+#: Golden helmets a gold trip mines for: the one crafted at home plus a spare.
+#: Live A1 2026-12-16: each helmet wore out in about 30 Nether minutes, so
+#: every blaze attempt cost a 30 minute gold trip, the Nether was held 122
+#: times and the two hour quota rest kept gold trips away for 95 minutes.
+#: A trip whose gold became a helmet therefore skips that rest.
+WARD_STOCK = 2
 #: Uses left below which a ward is not put on and no longer counts as a
 #: helmet. A new golden helmet has 77, so iron's combat floor of 64 would
 #: retire it after 13.
@@ -278,7 +284,8 @@ def put_on_ward(client: Any, state: Any = None, *, provision: bool = True) -> bo
         raise
     except Exception as exc:
         logger.warning("Could not put on a golden helmet for piglins: %s", exc)
-        return False
+        # A failed optional upgrade leaves the durable helmet already worn.
+        return upgrading and _wearing_ward(client, helmet_only=provision)
     finally:
         _remember(client, None)
     return False
@@ -352,6 +359,80 @@ def gold_wanted(client: Any, state: Any) -> Optional[bool]:
     return carried + _banked_near_home(state, (GOLD,)) < WARD_GOLD
 
 
+_DEPARTURE_RETRY = 900.0
+_RETRY_KEY = "ward_departure_retry"
+_DEFERRALS_KEY = "ward_departure_deferrals"
+# Deferrals in a row before the failure is charged to the objective again, so
+# a helmet that can never be made still reaches the abandon/rearm path.
+MAX_DEFERRALS = 3
+_HOLD_SINCE_KEY = "ward_hold_since"
+
+
+def _custom(state: Any) -> Optional[Dict]:
+    custom = getattr(state, "custom_data", None)
+    return custom if isinstance(custom, dict) else None
+
+
+def defer_departure(state: Any, *, now: Optional[float] = None) -> float:
+    """Back off after a departure that could not put on a helmet.
+
+    Without this the failed craft or equip was retried on the next turn,
+    charged as a failed attempt and, after three, abandoned the objective
+    while gold sat in the pack. Returns the retry time (0 if unrecorded).
+    """
+    custom = _custom(state)
+    if custom is None:
+        return 0.0
+    retry = (time.time() if now is None else float(now)) + _DEPARTURE_RETRY
+    custom[_RETRY_KEY] = retry
+    count = custom.get(_DEFERRALS_KEY)
+    custom[_DEFERRALS_KEY] = (count if type(count) is int and count >= 0 else 0) + 1
+    return retry
+
+
+def deferrals_exhausted(state: Any) -> bool:
+    """True once enough consecutive departures failed that the failure must count."""
+    custom = _custom(state)
+    count = custom.get(_DEFERRALS_KEY) if custom is not None else None
+    return type(count) is int and count >= MAX_DEFERRALS
+
+
+def note_departed(state: Any) -> None:
+    """A helmet is worn and the trip is leaving: forget every deferral and the hold."""
+    custom = _custom(state)
+    if custom is not None:
+        for key in (_RETRY_KEY, _DEFERRALS_KEY, _HOLD_SINCE_KEY):
+            custom.pop(key, None)
+
+
+def clear_departure_deferral(state: Any) -> None:
+    custom = _custom(state)
+    if custom is not None:
+        custom.pop(_RETRY_KEY, None)
+
+
+def _departure_wait(state: Any, now: float) -> float:
+    custom = _custom(state)
+    retry = custom.get(_RETRY_KEY) if custom is not None else None
+    return retry - now if type(retry) in (int, float) and 0 < retry - now <= _DEPARTURE_RETRY else 0.0
+
+
+def ward_hold_age(state: Any, *, now: Optional[float] = None) -> Optional[float]:
+    """Seconds the Nether has been held for a missing ward, or None when not held."""
+    custom = _custom(state)
+    since = custom.get(_HOLD_SINCE_KEY) if custom is not None else None
+    if type(since) not in (int, float):
+        return None
+    return max(0.0, (time.time() if now is None else float(now)) - since)
+
+
+def _track_hold(state: Any, *, now: Optional[float] = None) -> None:
+    """Persist when the hold began, so its age spans retries and restarts."""
+    custom = _custom(state)
+    if custom is not None and type(custom.get(_HOLD_SINCE_KEY)) not in (int, float):
+        custom[_HOLD_SINCE_KEY] = time.time() if now is None else float(now)
+
+
 def nether_ward_hold_reason(client: Any, state: Any, dimension: Any) -> str:
     """Why an Overworld bot should not start a Nether trip yet; "" to go.
 
@@ -367,7 +448,20 @@ def nether_ward_hold_reason(client: Any, state: Any, dimension: Any) -> str:
     if wanted is None:
         return "waiting for verified golden helmet inventory before Nether departure"
     if not wanted:
+        # Enough gold (or a helmet) is on hand. If the last departure could not
+        # put it on, give local work a window before trying again.
+        wait = _departure_wait(state, time.time())
+        if wait > 0 and not _wearing_ward(client) and not _fresh_carried(client):
+            _track_hold(state)
+            return (f"golden helmet could not be crafted or worn; retrying the Nether "
+                    f"departure in {int(wait // 60) + 1} min")
+        clear_departure_deferral(state)
+        if _wearing_ward(client):
+            note_departed(state)
+        # Not yet worn: keep the hold's start and the deferral count, so
+        # the age and the budget span the whole failing stretch.
         return ""
+    _track_hold(state)
     return (f"no golden helmet and under {WARD_GOLD} gold to make one; holding the "
             "Nether until a gold trip finds some (piglins attack without gold)")
 

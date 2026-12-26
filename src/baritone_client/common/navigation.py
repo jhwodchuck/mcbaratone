@@ -225,11 +225,21 @@ def goto(
     ``radius`` > 0 accepts any stand within that many blocks (``GoalNear``).
     """
     from .navigation_supervision import goto as supervised_goto
+    _forget_cancelled_walk()
     return supervised_goto(
         client, x, y, z, timeout=timeout, check_interval=check_interval,
         tolerance=tolerance, on_tick=on_tick, on_defense=on_defense,
         defense_check_interval=defense_check_interval, radius=radius, route_guard=route_guard,
     )
+
+
+def _forget_cancelled_walk() -> None:
+    try:
+        from ..observability import forget_cancelled_navigation
+
+        forget_cancelled_navigation()
+    except Exception:
+        pass
 
 
 def recovery_goto(client, x: int, y: int, z: int, **kwargs) -> bool:
@@ -254,6 +264,7 @@ def goto_xz(
 ) -> bool:
     """Navigate to a horizontal column while Baritone chooses loaded terrain Y."""
     from .navigation_supervision import goto_xz as supervised_goto_xz
+    _forget_cancelled_walk()
     return supervised_goto_xz(
         client, x, z, timeout=timeout, check_interval=check_interval,
         tolerance=tolerance, on_defense=on_defense,

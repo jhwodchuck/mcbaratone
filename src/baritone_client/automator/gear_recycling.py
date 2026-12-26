@@ -139,7 +139,8 @@ def select_gear_recycling(client, state, signals, cooldown_ready):
             return None
         slots, selected = _read_pack(client)
         pair = _candidate(slots, selected, state)
-        if pair or (sum(not s["count"] for s in slots[9:45]) >= 3 and _stores(client, state, anchor)):
+        if pair or (not state.custom_data.get("pearl_return_for_space")
+                    and sum(not s["count"] for s in slots[9:45]) >= 3 and _stores(client, state, anchor)):
             return LocalOpportunity(OpportunityKind.GEAR_RECYCLING, SCORE,
                                     "combine retired matching gear at home", location=anchor)
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
@@ -304,6 +305,7 @@ def run_gear_recycling(client, state):
         _safe(client, anchor)
         slots, selected = _read_pack(client)
         if not _candidate(slots, selected, state):
+            _require(not state.custom_data.get("pearl_return_for_space"), "departure_space_reserved")
             _withdraw(client, state, anchor, slots)
         with exclusive_combat_action(client, blocking=False) as acquired:
             _require(acquired, "controls_busy")
@@ -321,3 +323,40 @@ def run_gear_recycling(client, state):
         return False, f"gear recycling deferred ({reason})", 0, 0
     emit_diagnostic("gear_recycling", item=item, outcome="verified", reason="combined", before=2, after=1)
     return True, f"combined two retired {item} into one more durable item", 0, 1
+
+
+def consolidate_carried(client, state, anchor, required):
+    """Free up to four slots by repairing only carried, retired gear at home."""
+    from ..common.path_lighting import INTERRUPTS
+    from ..common.tasks import PacingHoldRequired
+
+    with exclusive_combat_action(client, blocking=False, wait_seconds=.35) as acquired:
+        if not acquired:
+            raise PacingHoldRequired("pack controls busy")
+        for _ in range(4):
+            try:
+                _safe(client, anchor)
+                slots, selected = _read_pack(client)
+                if sum(not s["count"] for s in slots[9:45]) >= required:
+                    break
+                pair = _candidate(slots, selected, state)
+                if not pair:
+                    break
+                # A full hotbar with no safe staging slot can still be
+                # unloaded into a chest. Check before issuing any click.
+                try:
+                    for grid, source in enumerate(pair, 1):
+                        _staging_plan(slots, selected, source, grid)
+                except ValueError as exc:
+                    if str(exc) == "no_staging_slot":
+                        break
+                    raise
+                item = _combine(client, slots, selected, pair)
+            except INTERRUPTS:
+                raise
+            except Exception as exc:
+                reason = str(exc) if isinstance(exc, ValueError) and str(exc).isidentifier() else type(exc).__name__
+                emit_diagnostic("gear_recycling", outcome="deferred", reason=reason)
+                raise PacingHoldRequired("recheck pack after uncertain repair") from exc
+            emit_diagnostic("gear_recycling", item=item, outcome="verified", reason="pack_repair",
+                            before=2, after=1)

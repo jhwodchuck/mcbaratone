@@ -117,7 +117,7 @@ def test_fortress_owns_cancellation_recheck_and_single_retry(monkeypatch, second
     player = dict(dimension="the_nether", block_position=dict(x=0, y=64, z=0),
                   health=20, food_level=20, is_on_ground=True, is_dead=False,
                   is_pathing=False, path_calculating=False, on_fire=False, eyes_in_water=False,
-                  world_seed=18, world_time=100, entity_uuid="fixture-player", navigation={"goal_id": 1})
+                  world_seed=18, snapshot_tick=123, entity_uuid="fixture-player", navigation={"goal_id": 1})
 
     def dispatch(command, payload):
         calls.append(command)
@@ -127,15 +127,15 @@ def test_fortress_owns_cancellation_recheck_and_single_retry(monkeypatch, second
             if custom == "replaced" and calls.count("get_state") == 2:
                 return dict(player, navigation={"goal_id": 2})
             return player if calls.count("goto") == 1 else dict(
-                player, block_position=target, world_time=102, navigation={"goal_id": 2},
+                player, block_position=target, snapshot_tick=125, navigation={"goal_id": 2},
             )
         if command == "get_combat_snapshot":
-            return dict(player=dict(player, world_time=101), entities=[], count=0, skipped_count=0,
-                        radius=16, snapshot_version=1, tick=123)
+            return dict(player=dict(player, snapshot_tick=124), entities=[], count=0, skipped_count=0,
+                        radius=16, snapshot_version=1, tick=124)
         if command == "goto":
             assert payload == dict(target, radius=8)
             return {**payload, "accepted": True, "applied": True,
-                    "goal_id": calls.count("goto"), "applied_tick": 123}
+                    "goal_id": calls.count("goto"), "applied_tick": 122 + calls.count("goto")}
         assert command == "cancel"
         return {"cancelled": True}
 
@@ -182,3 +182,97 @@ def test_fortress_cannot_replace_or_cancel_an_ambient_goal():
 
         assert navigation.run_navigation_defense(other, ambient) is False
     assert not calls
+
+
+_CALM = dict(dimension="the_nether", block_position=dict(x=0, y=64, z=0),
+             health=20, food_level=20, is_on_ground=True, is_dead=False,
+             is_pathing=False, path_calculating=False, on_fire=False, eyes_in_water=False,
+             entity_uuid="fixture-player", entity_id=2, world_seed=18)
+
+
+def _post_fight_route(monkeypatch, players, entities_after=None):
+    """Snapshots report each queued player in turn; the last one repeats."""
+    calls = []
+    queue = list(players)
+    goals = snapshots = 0
+    target = dict(x=5, y=64, z=0, radius=8)
+
+    def dispatch(command, payload):
+        nonlocal goals, snapshots
+        calls.append(command)
+        tick = 123 + snapshots
+        if command == "cancel":
+            return {"cancelled": True}
+        if command == "goto":
+            goals += 1
+            assert payload == target
+            return {**payload, "accepted": True, "applied": True,
+                    "goal_id": goals, "applied_tick": tick}
+        if command == "get_state":
+            position = target if goals == 2 else _CALM["block_position"]
+            return dict(_CALM, block_position=position, snapshot_tick=tick,
+                        navigation={"goal_id": goals})
+        assert command == "get_combat_snapshot"
+        snapshots += 1
+        tick += 1
+        state = queue.pop(0) if len(queue) > 1 else queue[0]
+        player = dict(state, snapshot_tick=tick, navigation={"goal_id": goals})
+        entities = list(entities_after or []) if snapshots > 1 else []
+        return dict(player=player, entities=entities, count=len(entities), skipped_count=0,
+                    radius=16, snapshot_version=1, tick=tick)
+
+    monkeypatch.setattr(navigation, "run_navigation_defense", lambda *_: goals == 1)
+    monkeypatch.setattr(combat, "survival_tick", lambda *_: False)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=dispatch))
+
+    def travel():
+        return nether_travel.execute_nether_travel(
+            client, (5, 64, 0), radius=8, timeout=100, on_defense=None,
+            defense_check_interval=0.1, require_nether=True,
+        )
+
+    return travel, calls
+
+
+def test_a_won_fight_waits_for_regeneration_then_resumes_the_hunt(monkeypatch):
+    eaten = []
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda _c, minimum_food: eaten.append(minimum_food) or True)
+    monkeypatch.setattr(nether_travel.time, "sleep", lambda _s: None)
+    hurt = dict(_CALM, health=9)
+    travel, calls = _post_fight_route(monkeypatch, [hurt, hurt, _CALM])
+    assert travel()
+    assert eaten and eaten[0] == 18
+    assert calls.count("get_combat_snapshot") == 3 and calls.count("goto") == 2
+
+
+def test_recovery_wait_is_bounded(monkeypatch):
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: True)
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(nether_travel.time, "time", lambda: clock["now"])
+    monkeypatch.setattr(nether_travel.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + s))
+    travel, calls = _post_fight_route(monkeypatch, [dict(_CALM, health=9)])
+    with pytest.raises(nether_travel.FortressDefenseInterrupted, match="survival_or_path_state"):
+        travel()
+    assert calls.count("goto") == 1
+    assert clock["now"] - 1000.0 == nether_travel.RECOVER_SECONDS
+
+
+@pytest.mark.parametrize("change", [dict(on_fire=True), dict(is_on_ground=False)])
+def test_recovery_never_waits_out_fire_or_falls(monkeypatch, change):
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: pytest.fail("must not wait"))
+    travel, calls = _post_fight_route(monkeypatch, [dict(_CALM, health=9, **change)])
+    with pytest.raises(nether_travel.FortressDefenseInterrupted, match="survival_or_path_state"):
+        travel()
+    assert calls.count("goto") == 1
+
+
+def test_a_threat_during_recovery_ends_the_wait(monkeypatch):
+    monkeypatch.setattr(combat, "eat_until_hunger", lambda *_a, **_k: True)
+    monkeypatch.setattr(nether_travel.time, "sleep", lambda _s: None)
+    import baritone_client.common.defense as defense
+    monkeypatch.setattr(defense, "assess_threats", lambda entities, _state: list(entities))
+    blaze = {"type": "minecraft:blaze", "distance": 6.0}
+    travel, calls = _post_fight_route(monkeypatch, [dict(_CALM, health=9)], entities_after=[blaze])
+    with pytest.raises(nether_travel.FortressDefenseInterrupted, match="hostile_present"):
+        travel()
+    assert calls.count("goto") == 1

@@ -375,3 +375,71 @@ def test_goto_requests_a_near_goal_only_when_a_radius_is_given(
         client, 10, 64, 0, tolerance=1.5, radius=radius, on_defense=lambda: False
     )
     assert goals == [{"x": 10, "y": 64, "z": 0, **({"radius": expected} if expected else {})}]
+
+
+def _planning(x=0.0, status="calculating", ever_active=False):
+    return {**_state(x), "is_pathing": False,
+            "navigation": {"goal_id": 7, "status": status, "ever_active": ever_active}}
+
+
+def _clocked(monkeypatch):
+    _prepare(monkeypatch)
+    elapsed = [0.0]
+    monkeypatch.setattr(navigation.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(
+        navigation.time, "sleep", lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+    )
+    return elapsed
+
+
+class _Script:
+    def __init__(self, states):
+        self.states = iter(states)
+        self.last = None
+        self.calls = []
+
+    def dispatch(self, route, payload):
+        self.calls.append(route)
+        if route == "get_state":
+            self.last = next(self.states, self.last)
+            return self.last
+        return {}
+
+
+def test_goal_still_planning_is_not_a_stall(monkeypatch):
+    """Live A1 2026-12-18: fast polls cancelled a pillar climb while Baritone planned."""
+    _clocked(monkeypatch)
+    transport = _Script([_planning()] * 8 + [_state(10.0)])
+    client = SimpleNamespace(transport=transport)
+    assert navigation.goto(
+        client, 10, 64, 0, tolerance=.1, check_interval=.25, on_defense=lambda: False
+    )
+    assert client._last_navigation_outcome == "arrived"
+
+
+@pytest.mark.parametrize("lifecycle", [
+    {"status": "failed", "ever_active": False},
+    {"status": "calculating", "ever_active": True},
+    None,
+])
+def test_idle_without_planning_still_stalls_quickly(monkeypatch, lifecycle):
+    elapsed = _clocked(monkeypatch)
+    state = {**_state(), "is_pathing": False}
+    if lifecycle:
+        state["navigation"] = lifecycle
+    client = SimpleNamespace(transport=_Script([_state(), state]))
+    assert not navigation.goto(
+        client, 10, 64, 0, timeout=100, check_interval=.25, on_defense=lambda: False
+    )
+    assert elapsed[0] < 2.0
+    assert client._last_navigation_evidence.get("requested_outcome", client._last_navigation_outcome) == "stalled"
+
+
+def test_endless_planning_is_bounded_by_the_movement_watchdog(monkeypatch):
+    elapsed = _clocked(monkeypatch)
+    client = SimpleNamespace(transport=_Script([_state(), _planning()]))
+    assert not navigation.goto(
+        client, 10, 64, 0, timeout=100, check_interval=.25, on_defense=lambda: False
+    )
+    assert 30.0 <= elapsed[0] < 31.0
+    assert client._last_navigation_evidence.get("requested_outcome", client._last_navigation_outcome) == "stalled"

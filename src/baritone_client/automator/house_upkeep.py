@@ -92,19 +92,39 @@ def select_wall_opportunity(state: Any, signals: Any, cooldown_ready: bool):
     maintenance = isinstance(record, Mapping) and (record.get("finished") or record.get("stalled"))
     return LocalOpportunity(
         OpportunityKind.BASE_WALL, base_wall.MAINTENANCE_SCORE if maintenance else base_wall.SCORE,
-        "inspect and close gaps in the base wall", location=origin,
+        "inspect the base wall, repair gaps and maintain the yard", location=origin,
     )
 
 
 def run_wall_upkeep(client: Any, state: Any) -> Tuple[bool, str, int, int]:
-    from . import base_wall
+    from ..observability import emit_diagnostic
+    from . import base_wall, wall_yard
 
     if _house_origin(state) is None or not base_wall.wall_due_now(client, state):
         return False, "base wall not ready for a daylight pass", 0, 0
-    wall = state.custom_data.get(base_wall.KEY, {})
-    built = int(wall.get("built_total", 0) or 0) if isinstance(wall, dict) else 0
+    wall = state.custom_data.setdefault(base_wall.KEY, {})
+    yard_total = int(wall.get("yard_total") or 0)
+    before = int(wall.get("built_total") or 0) + yard_total
+    if not base_wall.ready_at_wall(client, state, interior=False):
+        detail = "base wall deferred: safe daylight arrival unverified"
+        emit_diagnostic("base_wall_yard", changed=0, total=yard_total, detail=detail)
+        return False, detail, before, before
+
+    # Never spend the perimeter's work budget on the interior. A survey of
+    # an already completed wall still earns a bounded yard maintenance turn.
     placed, _open, detail = base_wall.build_wall(client, state)
-    return placed > 0, detail, built, built + placed
+    changed = 0
+    yard_detail = "yard deferred: safe daylight position unverified"
+    coverage = {}
+    if (not getattr(client, "_storage_survival_abort", False)
+            and not getattr(client, "_last_navigation_survival_abort", False)
+            and base_wall.ready_at_wall(client, state, interior=True)):
+        changed, yard_detail = wall_yard.maintain(client, state)
+        yard = state.custom_data.get("wall_yard", {})
+        coverage = {k: yard[k] for k in ("cursor", "scanned", "filled", "skipped") if k in yard}
+        wall["yard_total"] = yard_total + changed
+    emit_diagnostic("base_wall_yard", changed=changed, total=yard_total + changed, detail=yard_detail, **coverage)
+    return placed + changed > 0, f"{detail}; {yard_detail}", before, before + placed + changed
 
 
 def _lighting_turn(state: Any) -> bool:
@@ -164,7 +184,15 @@ def select_house_upkeep_opportunity(
     )
 
 
-def run_house_upkeep(client: Any, state: Any, *, lighting: bool = False) -> Tuple[bool, str, int, int]:
+def job_options(target):
+    if target == "yard_light":
+        return {"yard_light": True}
+    return {"lighting": True} if target == "minecraft:torch" else {}
+
+
+def run_house_upkeep(
+    client: Any, state: Any, *, lighting: bool = False, yard_light: bool = False
+) -> Tuple[bool, str, int, int]:
     """Survey the starter house, repair what's missing, and record success.
 
     Returns the scheduler's (success, detail, before, after) contract, where
@@ -176,6 +204,10 @@ def run_house_upkeep(client: Any, state: Any, *, lighting: bool = False) -> Tupl
     from ..common.house_clearing import clear_house_interior
     from ..common.navigation import goto
 
+    if yard_light:
+        from .yard_light import maintain
+
+        return maintain(client, state)
     origin = _house_origin(state)
     if lighting or origin is None or _house_repaired(state):
         from .base_lighting import LIGHTING_KEY, light_base, lighting_due, lighting_zone

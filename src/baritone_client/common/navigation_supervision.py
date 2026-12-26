@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 import time
 
+from ..core.exceptions import BridgeResponseTimeout
 from .tasks import PlayerDeathDetected
 from .home_surface import below_home_surface, home_route_floor, protect_home_route
 from .combat_action import exclusive_combat_action
@@ -17,6 +18,23 @@ from .combat_interruption import RouteInterruption
 
 _NO_MOVEMENT_TIMEOUT_SECONDS = 30.0
 _POSITION_PROGRESS_EPSILON = 0.05
+
+
+def _idle_pathing(state) -> object:
+    """Return ``is_pathing``, except that a goal Baritone is still planning is busy.
+
+    Baritone reports ``is_pathing`` false until its first path segment is
+    computed. A hard vertical goal (dig and pillar up) can take seconds to
+    plan, so fast polling cancelled it as stalled before it ever started.
+    Live 2026-12-18: A1 sat at one cell for ten hours, every climb cancelled
+    1-4 s after dispatch with navigation status still "calculating". The
+    30-second no-movement watchdog still bounds a plan that never finishes.
+    """
+    lifecycle = state.get("navigation")
+    if (isinstance(lifecycle, dict) and lifecycle.get("status") == "calculating"
+            and lifecycle.get("ever_active") is not True):
+        return True
+    return state.get("is_pathing")
 
 
 def _finish_navigation(client, outcome: str, evidence: dict) -> None:
@@ -124,13 +142,14 @@ def _navigation_timeout(client, cancelled, last_state, defense_deferred: bool) -
         return False
 
 
-def _defense_abort(client, cancelled, state, on_defense) -> bool:
-    if on_defense is not None:
-        with exclusive_combat_action(client, blocking=False) as acquired:
-            if acquired:
-                return _end_navigation(client, cancelled, "defense_abort", last_state=state)
-    _finish_navigation(client, "defense_abort", {"cancel_status": "unverified"})
-    return False
+def _end_owned_navigation(interruption, cancelled, state, outcome, *, evidence=None) -> bool:
+    client = interruption.client
+    ended = interruption.cancel_owned(
+        state, stop=lambda fresh: _end_navigation(client, cancelled, outcome, evidence=evidence, last_state=fresh),
+    )
+    if not ended:
+        _finish_navigation(client, "unknown", {"requested_outcome": outcome, "cancel_status": "unverified"})
+    return ended and outcome == "arrived"
 
 
 @protect_home_route(safe_movement=True)
@@ -151,6 +170,12 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
     cancelled = [False]
     goal_active = False
     last_state = None
+    interruption = None
+    def end(outcome, *, evidence=None):
+        if interruption.resumed:
+            return _end_owned_navigation(interruption, cancelled, last_state, outcome, evidence=evidence)
+        return _end_navigation(client, cancelled, outcome, last_state=last_state, evidence=evidence)
+
     try:
         client._last_navigation_survival_abort = False
         try:
@@ -172,11 +197,16 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
         payload = {"x": x, "y": y, "z": z}
         if int(radius) > 0:
             payload["radius"] = int(radius)
-        def dispatch_goal():
-            navigation._dispatch_indeterminate_goal(client, "goto", payload)
-
-        dispatch_goal()
         interruption = RouteInterruption(client, "goto", payload)
+        with exclusive_combat_action(client, blocking=False) as acquired:
+            if not acquired:
+                return False
+            try:
+                interruption.acknowledge(client.transport.dispatch("goto", payload))
+            except BridgeResponseTimeout as exc:
+                if exc.route != "goto" or not exc.request_sent:
+                    raise
+                print("Navigation: goto response timed out; polling verified state")
         goal_active = True
         state_window = navigation._VerifiedStateWindow(initial_state)
         deadline = navigation.time.monotonic() + max(0.0, float(timeout))
@@ -190,6 +220,8 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
         while True:
             now = navigation.time.monotonic()
             if now >= deadline:
+                if interruption.resumed:
+                    return end("timeout")
                 return _navigation_timeout(client, cancelled, last_state, defense_deferred)
             if on_tick:
                 on_tick()
@@ -232,19 +264,17 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
                     last_position = None
                     idle_unpathing_checks = 0
                     continue
-                return _defense_abort(client, cancelled, state, on_defense)
+                return _end_owned_navigation(interruption, cancelled, state, "defense_abort")
             position = state["block_position"]
             px, py, pz = position["x"], position["y"], position["z"]
             distance = ((px - x) ** 2 + (py - y) ** 2 + (pz - z) ** 2) ** 0.5
             if distance <= tolerance and not below:
-                return _end_navigation(
-                    client, cancelled, "arrived",
-                    evidence={"observed_arrival": True, "position": dict(position),
-                              "distance": distance, "tolerance": float(tolerance)},
-                    last_state=state,
-                )
+                return end("arrived", evidence={
+                    "observed_arrival": True, "position": dict(position),
+                    "distance": distance, "tolerance": float(tolerance),
+                })
             current_position = (float(px), float(py), float(pz))
-            is_pathing = state.get("is_pathing")
+            is_pathing = _idle_pathing(state)
             if is_pathing is False and current_position == last_position:
                 idle_unpathing_checks += 1
             elif is_pathing is False:
@@ -263,15 +293,16 @@ def goto(client, x: int, y: int, z: int, timeout: int = 120,
                 return _end_navigation(client, cancelled, "stalled", last_state=state)
             _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
     except PlayerDeathDetected:
-        _end_navigation(client, cancelled, "death", last_state=last_state)
+        if goal_active:
+            end("death")
         raise
     except navigation._UnsafeNavigationTelemetry:
         if goal_active:
-            _end_navigation(client, cancelled, "telemetry_invalid", last_state=last_state)
+            end("telemetry_invalid")
         return False
     except Exception:
         if goal_active:
-            _end_navigation(client, cancelled, "error", last_state=last_state)
+            end("error")
         raise
 
 
@@ -303,10 +334,7 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
         home_guard = home_route_floor(client, x, anchor[1] if anchor else initial_y, z)
         if below_home_surface(home_guard, initial_state["block_position"], client):
             return False  # A column goal cannot prove upward egress.
-        def dispatch_goal():
-            navigation._dispatch_indeterminate_goal(client, "chat", {"message": f"#goto {x} {z}"})
-
-        dispatch_goal()
+        navigation._dispatch_indeterminate_goal(client, "chat", {"message": f"#goto {x} {z}"})
         interruption = RouteInterruption(client, "goto_xz", {"x": x, "z": z})
         goal_active = True
         state_window = navigation._VerifiedStateWindow(initial_state)
@@ -326,9 +354,6 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
             if state is None:
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
-            if not interruption.accepts(state):
-                _finish_navigation(client, "unknown", {"requested_outcome": "world_or_player_changed"})
-                return False
             last_state = state
             if route_guard and not route_guard(state):
                 return _end_navigation(client, cancelled, "route_guard_abort", last_state=state)
@@ -345,19 +370,13 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
                 _sleep_until(navigation, min(float(check_interval), defense_check_interval), deadline)
                 continue
             if defense:
-                if interruption.recover(
+                interruption.recover(
                     state, permitted=on_defense is None,
                     within_deadline=lambda: navigation.time.monotonic() < deadline,
-                    verify=navigation._verified_navigation_state,
-                    route_safe=lambda fresh: (
-                        (route_guard is None or route_guard(fresh))
-                        and not below_home_surface(home_guard, fresh["block_position"], client)
-                    ),
-                ):
-                    last_position = None
-                    idle_unpathing_checks = 0
-                    continue
-                return _defense_abort(client, cancelled, state, on_defense)
+                    verify=navigation._verified_navigation_state, route_safe=lambda _: True,
+                )
+                _finish_navigation(client, "defense_abort", {"cancel_status": "unverified"})
+                return False
             position = state["block_position"]
             px, pz = float(position["x"]), float(position["z"])
             distance = math.hypot(px - x, pz - z)
@@ -369,7 +388,7 @@ def goto_xz(client, x: int, z: int, timeout: int = 120,
                     last_state=state,
                 )
             current_position = (px, pz)
-            is_pathing = state.get("is_pathing")
+            is_pathing = _idle_pathing(state)
             if is_pathing is False and current_position == last_position:
                 idle_unpathing_checks += 1
             elif is_pathing is False:

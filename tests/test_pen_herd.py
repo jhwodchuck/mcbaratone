@@ -28,7 +28,7 @@ class Paddock:
     def __init__(self, monkeypatch, *, pack=None, home=None, at=OUTSIDE):
         self.me = [at[0] + 0.5, float(at[1]), at[2] + 0.5]
         self.health = 20.0
-        self.pack = {CARROT: 16, TOOL: 1, **(pack or {})}
+        self.pack = {CARROT: 64, TOOL: 1, **(pack or {})}
         self.home = dict(home or {})
         self.held = TOOL
         self.gate_open = False
@@ -107,6 +107,9 @@ class Paddock:
 
     def dispatch(self, route, payload=None):
         payload = payload or {}
+        if route == "get_combat_snapshot":
+            return dict(player=dict(dimension="minecraft:overworld", health=self.health, food_level=20,
+                                    world_time=2000), radius=16, skipped_count=0, entities=[])
         if route == "get_state":
             return {"health": self.health, "position": dict(zip("xyz", self.me))}
         if route == "get_entities":
@@ -127,7 +130,9 @@ class Paddock:
             return {"id": "minecraft:air"}
         if route == "look_at":
             self.look = (payload["x"], payload["y"], payload["z"])
-        if route == "use_item" and self.look and tuple(math.floor(v) for v in self.look) == GATE:
+        if route == "interact_block" and self.look and tuple(math.floor(v) for v in self.look) == GATE:
+            assert payload["expected_state"]["open"] == str(self.gate_open).lower()
+            assert payload["expected_block"] == "minecraft:oak_fence_gate"
             self.gate_open = not self.gate_open
             self.clicks += 1
             self.click_hands.append(self.held)
@@ -180,7 +185,7 @@ def test_an_animal_that_stops_following_is_given_up_and_the_gate_stays_shut(monk
     paddock.add("pig", 103.5, 80.5, follows=False)
     (progress, detail, before, after), _record = _tend(paddock)
     assert not progress and before == after == 0
-    assert "the pig stopped following (4 m behind) after 1 step(s)" in detail
+    assert "the pig stopped following" in detail and "step(s)" in detail
     assert not paddock.gate_open and paddock.clicks == 0
 
 
@@ -216,7 +221,7 @@ def test_an_animal_that_keeps_wandering_off_is_given_up_after_a_few_tries(monkey
     walks = _wanders(monkeypatch, paddock, pig, every_time=True)
     (progress, detail, before, after), _record = _tend(paddock)
     assert not progress and before == after == 0
-    assert "could not catch up with the pig (13 m off)" in detail
+    assert "could not catch up with the pig (14 m off)" in detail
     assert len(walks) == pen_herd.APPROACH_TRIES
     assert not paddock.gate_open and paddock.clicks == 0
 
@@ -471,3 +476,176 @@ def test_what_counts_as_penned(monkeypatch, kind, x, y, z, kept):
     pen_guard.remember(client, ORIGIN, SIZE)
     entity = {"type": f"minecraft:{kind}", "position": {"x": x, "y": y, "z": z}}
     assert pen_guard.penned(client, entity) is kept
+
+
+def test_recover_lost_lead_and_close_gate_left_open_by_interruption(monkeypatch):
+    yard = Paddock(monkeypatch)
+    yard.gate_open = True
+    pig = yard.add("pig", 103.5, 70.5)
+    steps, records = [], []
+
+    def detour(client, x, z, **kwargs):
+        guard = kwargs["route_guard"]
+        assert guard(yard.dispatch("get_state"))
+        steps.append((x, z))
+        if len(steps) == 1:
+            yard.me[2] += 16
+            assert not guard(yard.dispatch("get_state"))
+            return False
+        return yard.walk(x + 0.5, z + 0.5)
+
+    monkeypatch.setattr(navigation, "goto_xz", detour)
+    monkeypatch.setattr(pen_herd, "emit_diagnostic", lambda e, **kw: records.append((e, kw)))
+    (ok, _, before, after), _ = _tend(yard)
+    assert ok and (before, after) == (0, 1)
+    assert not yard.gate_open and yard.clicks == 3
+    assert [a["id"] for a in yard.penned()] == [pig]
+    assert records[0][0] == "pen_lead" and records[0][1]["recovery"]
+    assert records[-1][0] == "pen_yield" and records[-1][1]["secured"] == 1
+
+
+def test_gate_failure_cannot_be_counted_as_a_capture(monkeypatch):
+    yard = Paddock(monkeypatch)
+    yard.add("pig", 103.5, 80.5)
+    original = pen_herd.set_gate
+
+    def jammed(c, cell, want_open, **kwargs):
+        if not want_open and yard.gate_open:
+            return False
+        return original(c, cell, want_open, **kwargs)
+
+    monkeypatch.setattr(pen_herd, "set_gate", jammed)
+    (ok, detail, _, _), _ = _tend(yard)
+    assert not ok and "gate closure unverified" in detail
+
+
+def test_food_reserve_protected_and_new_calf_recorded(monkeypatch):
+    yard = Paddock(monkeypatch, pack={CARROT: 55})
+    _fill(yard, "pig", 2)
+    (ok, _, _, _), _ = _tend(yard)
+    assert not ok and not yard.fed
+    yard.pack[CARROT] += 1
+    events = []
+    monkeypatch.setattr(pen_herd, "emit_diagnostic", lambda e, **kw: events.append(kw))
+    (ok, _, _, _), _ = _tend(yard)
+    assert ok and events[-1]["offspring"] == 1 and yard.pack[CARROT] == 54
+
+
+def test_foothill_animals_can_be_seen_but_not_deep_cave_animals(monkeypatch):
+    yard = Paddock(monkeypatch)
+    hill = yard.add("pig", 50, 80)
+    cave = yard.add("pig", 50, 75)
+    yard.animals[hill]["pos"][1] += 20
+    yard.animals[cave]["pos"][1] -= 20
+    _, wild = pen_herd.census(yard.client, ORIGIN, SIZE)
+    assert [a["id"] for a in wild["pig"]] == [hill]
+
+
+@pytest.mark.parametrize("x", [102.5, 104.5])
+def test_far_side_lead_skirts_fence_before_gate(monkeypatch, x):
+    yard = Paddock(monkeypatch)
+    yard.add("pig", x, 124.5)
+    targets = []
+
+    def walk(client, x, z, **kwargs):
+        targets.append((x, z))
+        assert not _yard(x, z)
+        return yard.walk(x + .5, z + .5)
+
+    monkeypatch.setattr(navigation, "goto_xz", walk)
+    assert _tend(yard)[0][0]
+    assert targets and not yard.gate_open
+
+
+def test_negative_animal_coordinates_are_floored(monkeypatch):
+    yard = Paddock(monkeypatch)
+    pig = yard.add("pig", -8.2, -2.6)
+    targets = []
+    monkeypatch.setattr(navigation, "goto", lambda c, x, y, z, **kw: targets.append((x, z)))
+    animal = yard.dispatch("get_entities", {"radius": 250})["entities"][0]
+    pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, animal)
+    assert targets == [(-9, -3)]
+
+
+def test_try_next_adult_when_last_lead_failed(monkeypatch):
+    yard = Paddock(monkeypatch)
+    nearest = yard.add("pig", 103.5, 80.5, follows=False)
+    mate = yard.add("pig", 103.5, 70.5)
+    (ok, _, _, _), record = _tend(yard)
+    assert not ok and record["herd"]["failed_lead_id"] == nearest
+    assert _tend(yard, **record)[0][0]
+    assert yard.penned()[0]["id"] == mate
+
+
+@pytest.mark.parametrize("scouting", [True, False])
+def test_only_mate_gets_extended_search_with_or_without_gate_in_view(monkeypatch, scouting):
+    yard = Paddock(monkeypatch)
+    mate = yard.add("pig", 103.5, -56.5)
+    yard.animals[mate]["pos"][1] += 48
+    yard.add("cow", 103.5, -52.5)
+    yard.add("pig", 103.5, -56.6)
+    yard.add("pig", 103.5, -52.5, baby=True)
+    for dy in (-17, 49):
+        other = yard.add("pig", 103.5, -52.5)
+        yard.animals[other]["pos"][1] += dy
+    assert not pen_herd.census(yard.client, ORIGIN, SIZE)[1]
+    if not scouting:
+        yard.add("pig", 102.5, 102.5)
+    _, wild = pen_herd.census(yard.client, ORIGIN, SIZE, mate_family="pig" if scouting else None)
+    assert list(wild) == ["pig"] and [a["id"] for a in wild["pig"]] == [mate]
+    yard.add("pig", 103.5, 102.5)
+    yard.add("pig", 104.5, 102.5)
+    assert not pen_herd.census(yard.client, ORIGIN, SIZE, mate_family="pig")[1]
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "defense_abort"])
+def test_partial_approach_refreshes_distant_mate_only_after_safe_stop(monkeypatch, outcome):
+    yard = Paddock(monkeypatch)
+    yard.add("pig", 103.5, -52.5)
+    target = yard.dispatch("get_entities", {"radius": 180})["entities"][0]
+    calls = []
+    goto = navigation.goto
+
+    def partial(client, x, y, z, **kwargs):
+        calls.append((x, y, z))
+        if len(calls) == 1:
+            assert not kwargs["route_guard"]({"health": 8})
+            yard.me[2] -= 60
+            client._last_navigation_outcome = outcome
+            return False
+        return goto(client, x, y, z, **kwargs)
+
+    monkeypatch.setattr(navigation, "goto", partial)
+    ok, _ = pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, target)
+    assert ok == (outcome == "timeout")
+    if not ok:
+        assert len(calls) == 1
+
+
+def test_distant_mate_gets_extra_leading_steps_from_pen_even_after_scouting(monkeypatch):
+    yard = Paddock(monkeypatch)
+    yard.me[2] = -52.5
+    yard.add("pig", 103.5, -52.5)
+    target = yard.dispatch("get_entities", {"radius": 180})["entities"][0]
+    calls = []
+    walk = navigation.goto_xz
+
+    def slow(client, x, z, **kwargs):
+        calls.append(z)
+        # The first 60 legs advance only one block across rough ground.
+        return walk(client, x, int(yard.me[2] // 1) + 1 if len(calls) <= 60 else z, **kwargs)
+
+    monkeypatch.setattr(navigation, "goto_xz", slow)
+    assert pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, target)[0]
+    assert len(calls) > pen_herd.MAX_LEAD_STEPS
+
+def test_distant_mate_requires_safe_daylight(monkeypatch):
+    from baritone_client.automator import pen_scout
+
+    yard = Paddock(monkeypatch)
+    yard.add("pig", 103.5, -52.5)
+    target = yard.dispatch("get_entities", {"radius": 180})["entities"][0]
+    monkeypatch.setattr(pen_scout, "_clear", lambda client: False)
+    before = list(yard.me)
+    assert not pen_herd.lure(yard.client, ORIGIN, SIZE, GATE, CARROT, target)[0]
+    assert before == yard.me

@@ -64,14 +64,28 @@ _UNDEAD = {
 _ARTHROPODS = {"bee", "cave_spider", "endermite", "silverfish", "spider"}
 
 
-def _inventory_entries(response: Any) -> list[dict]:
+def _validated_combat_inventory(response: Any) -> dict | None:
+    from ..inventory_evidence import _carried_slots
+
     data = unwrap_inventory(response)
     if not valid_inventory(data) or not isinstance(data.get("inventory"), list):
+        return None
+    if any(row.get("complete", True) is not True or row.get("status") in ("error", "failed")
+           or row.get("snapshot_valid", True) is not True or row.get("success") is False
+           or row.get("error") for row in (response, data)):
+        return None
+    if ("snapshot_valid" in data or "snapshot_valid" in response) and _carried_slots(response) is None:
+        return None
+    return data
+
+
+def combat_inventory_entries(response: Any) -> list[dict]:
+    data = _validated_combat_inventory(response)
+    if data is None:
         return []
     return [
         item for item in data["inventory"] if item.get("id") and item.get("count", 0) > 0
     ]
-
 
 def _enchantment_level(item: dict, enchantment: str) -> int:
     best = 0
@@ -127,9 +141,14 @@ def choose_combat_bow(entries: Iterable[dict], *, durable: bool = False) -> dict
     floor = BOW_RESERVE_USES if durable else 3
     candidates = (
         (uses, item) for item in entries if item.get("id") == "minecraft:bow"
-        and item.get("count", 0) > 0 and (uses := _observed_uses(item)) is not None and uses > floor
+        and item.get("count", 0) > 0 and type(item.get("slot")) is int and 0 <= item["slot"] < 36
+        and (uses := _observed_uses(item)) is not None and uses > floor
     )
-    best = max(candidates, key=lambda candidate: candidate[0], default=None)
+    best = max(
+        candidates,
+        key=lambda candidate: (candidate[0], -candidate[1]["slot"]),
+        default=None,
+    )
     return best[1] if best else None
 
 
@@ -166,13 +185,13 @@ def observe_combat_readiness(
     except Exception:
         pass
     try:
-        data = unwrap_inventory(client.transport.dispatch("get_inventory", {}))
+        data = _validated_combat_inventory(client.transport.dispatch("get_inventory", {}))
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
     except Exception:
         data = None
 
-    if not valid_inventory(data) or not isinstance(data.get("inventory"), list):
+    if data is None:
         return CombatReadiness(health=health, food_level=food)
     carried = [item for item in data["inventory"] if item.get("count", 0) > 0]
     offhand = data.get("offhand")
@@ -219,8 +238,8 @@ def expedition_shield_status(client: Any) -> tuple[bool, int | None, int] | None
         raise
     except Exception:
         return None
-    inventory = unwrap_inventory(response)
-    if not valid_inventory(inventory):
+    inventory = _validated_combat_inventory(response)
+    if inventory is None:
         return None
     return _expedition_shield_status(inventory)
 
@@ -359,6 +378,7 @@ def _same_weapon(candidate: dict, selected: dict) -> bool:
 
     return (
         candidate.get("id") == selected.get("id")
+        and candidate.get("max_damage") == selected.get("max_damage")
         and int(candidate.get("damage", 0) or 0) == int(selected.get("damage", 0) or 0)
         and enchantments(candidate) == enchantments(selected)
     )
@@ -366,15 +386,13 @@ def _same_weapon(candidate: dict, selected: dict) -> bool:
 
 def select_exact_item(client: Any, selected: dict) -> bool:
     """Select and verify the exact observed stack, preserving its metadata."""
-    slot = int(selected.get("slot", -1))
-    if slot < 0:
+    slot = selected.get("slot")
+    if type(slot) is not int or not 0 <= slot < 36:
         return False
     before = client.transport.dispatch("get_inventory", {})
-    before_entries = _inventory_entries(before)
-    observed = next(
-        (item for item in before_entries if int(item.get("slot", -1)) == slot), {}
-    )
-    if not _same_weapon(observed, selected):
+    before_entries = combat_inventory_entries(before)
+    observed = [item for item in before_entries if item.get("slot") == slot]
+    if len(observed) != 1 or not _same_weapon(observed[0], selected):
         return False
     before_data = unwrap_inventory(before) or {}
     target_slot = slot
@@ -389,14 +407,12 @@ def select_exact_item(client: Any, selected: dict) -> bool:
         expected = dict(selected, slot=target_slot)
     client.transport.dispatch("select_slot", {"slot": target_slot})
     response = client.transport.dispatch("get_inventory", {})
-    entries = _inventory_entries(response)
-    equipped = next(
-        (item for item in entries if int(item.get("slot", -1)) == target_slot), {}
-    )
+    entries = combat_inventory_entries(response)
+    equipped = [item for item in entries if item.get("slot") == target_slot]
     data = unwrap_inventory(response) or {}
     selected_slot = data.get("selected_slot")
-    slot_verified = selected_slot == target_slot
-    return slot_verified and _same_weapon(equipped, expected)
+    return (type(selected_slot) is int and selected_slot == target_slot and len(equipped) == 1
+            and _same_weapon(equipped[0], expected))
 
 
 def equip_best_weapon(client: Any, target_type: object = "") -> bool:
@@ -406,10 +422,18 @@ def equip_best_weapon(client: Any, target_type: object = "") -> bool:
             if not acquired:
                 return False
             response = client.transport.dispatch("get_inventory", {})
-            entries = _inventory_entries(response)
+            data = unwrap_inventory(response)
+            entries = combat_inventory_entries(response)
             selected = choose_best_weapon(entries, target_type)
             if selected is None:
                 return False
+            # The fresh snapshot already proves selection. Avoid three extra
+            # bridge calls on every swing while keeping the action lock.
+            slot = data.get("selected_slot")
+            if (data.get("snapshot_valid") is True and type(slot) is int and 0 <= slot <= 8
+                    and type(selected.get("slot")) is int and selected["slot"] == slot
+                    and sum(item.get("slot") == slot for item in entries) == 1):
+                return True
             return select_exact_item(client, selected)
     except Exception:
         return False
