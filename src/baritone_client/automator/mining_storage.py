@@ -280,23 +280,68 @@ def _bank(client, state, x, y, z, required, items, retains):
     return free_slots(client) >= required
 
 
+@protect_home_route(surface_work=True, safe_movement=True)
+def _craft_chest(client, state, x, y, z):
+    from ..common.inventory import count_item, craft
+
+    if count_item(client, "minecraft:chest") > 0:
+        return True  # a stored one was fetched instead of planks
+    if not _at_home(client, (x, y, z)):
+        return False
+    craft(client, "minecraft:chest", 1)
+    return count_item(client, "minecraft:chest") > 0
+
+
+def _return_to_anchor(client, state, anchor):
+    if _at_home(client, anchor):
+        return True
+    from ..common.food_workstation import _fresh_safe_position
+    from ..common.food_return import _return
+
+    position = _fresh_safe_position(client, require_grounded=True)
+    if (position is None or math.dist(position, anchor) > 32
+            or abs(position[1] - anchor[1]) > 2):
+        return False
+    _return(client, *anchor, state)
+    return _at_home(client, anchor)
+
+
+def return_to_anchor(client, state, anchor):
+    """Stand at the home anchor, or report that it was not reached."""
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    bind_home_surface(client, state)
+    try:
+        return _return_to_anchor(client, state, anchor)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        print(f"IRON PREPARATION: return to the home anchor deferred ({exc})")
+        return False
+
+
+def craft_overflow_chest(client, state, anchor):
+    """Craft the chest ahead of the deposit; ``_bank`` retries when this fails."""
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    bind_home_surface(client, state)
+    try:
+        return _craft_chest(client, state, *anchor)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        print(f"IRON PREPARATION: overflow chest deferred ({exc})")
+        return False
+
+
 def bank_mining_overflow(client, state, anchor, required, items, retains):
     """Reuse capacity or add one verified home chest, then prove free slots."""
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 
     bind_home_surface(client, state)
     try:
-        if not _at_home(client, anchor):
-            from ..common.food_workstation import _fresh_safe_position
-            from ..common.food_return import _return
-
-            position = _fresh_safe_position(client, require_grounded=True)
-            if (position is None or math.dist(position, anchor) > 32
-                    or abs(position[1] - anchor[1]) > 2):
-                return False
-            _return(client, *anchor, state)
-            if not _at_home(client, anchor):
-                return False
+        if not _return_to_anchor(client, state, anchor):
+            return False
         return _bank(client, state, *anchor, required, items, retains)
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
