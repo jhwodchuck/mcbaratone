@@ -308,20 +308,20 @@ def _overflow_chest(state):
 def _crafting_slots_needed(plain):
     """``(wanted, least)`` free slots to turn this wood into a chest.
 
-    The chest needs one. Planks from each kind of carried log need one more,
-    in the order ``supply_capacity`` crafts them. Fetching wood needs three
-    from a tree but only two from storage, so two are still worth having.
+    The chest needs one. Planks from carried logs need one more, however many
+    kinds there are: a second kind is cut only once the first is used up,
+    which empties its slot. Fetching wood needs three from a tree but only
+    two from storage, so two are still worth having.
     """
     from ..common.resources import LOG_TO_PLANKS, PLANK_ITEMS
     from .pack_supplies import PLANK_TARGET
 
-    missing = PLANK_TARGET - sum(plain[item] for item in PLANK_ITEMS)
-    slots = 1
-    for log in LOG_TO_PLANKS:
-        if missing > 0 and plain[log]:
-            missing -= 4 * plain[log]
-            slots += 1
-    return (slots, slots) if missing <= 0 else (3, 2)
+    planks = sum(plain[item] for item in PLANK_ITEMS)
+    if planks >= PLANK_TARGET:
+        return 1, 1
+    if planks + 4 * sum(plain[log] for log in LOG_TO_PLANKS) >= PLANK_TARGET:
+        return 2, 2
+    return 3, 2
 
 
 def _free_crafting_slots(client, stacks, free, wanted, least):
@@ -375,7 +375,7 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
     from ..inventory_evidence import unwrap_inventory
     from .goal_reservations import retain_counts
     from .iron_stockpile import ROOM_WANTED
-    from .mining_storage import bank_mining_overflow, craft_overflow_chest
+    from .mining_storage import bank_mining_overflow, craft_overflow_chest, return_to_anchor
 
     if _overflow_chest(state) != previous_chest:
         return "already_expanded"
@@ -404,7 +404,9 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
         if not eligible:
             return "planks_reserved"
         wanted, least = _crafting_slots_needed(plain)
-        threw = free < wanted and _free_crafting_slots(client, stacks, free, wanted, least)
+        # Throw only from the anchor. A walk back could collect the stack.
+        threw = (free < wanted and return_to_anchor(client, state, anchor)
+                 and _free_crafting_slots(client, stacks, free, wanted, least))
         if not free and not threw:
             return "no_crafting_room"
         if sum(plain[p] for p in PLANK_ITEMS) < 12:

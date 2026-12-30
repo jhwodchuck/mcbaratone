@@ -105,6 +105,7 @@ def stuck(tidy, monkeypatch):
         return len(rows[:max_stacks])
 
     monkeypatch.setattr("baritone_client.common.inventory.drop_items", drop)
+    monkeypatch.setattr(mining_storage, "return_to_anchor", lambda *_: True)
     monkeypatch.setattr(mining_storage, "craft_overflow_chest", lambda *_: thrown.append("then crafted"))
     return raw, events, run, thrown
 
@@ -201,6 +202,26 @@ def test_nothing_is_thrown_when_it_could_not_make_enough_room(short_of_planks):
     assert not ok and "no_crafting_room" in detail and not thrown
 
 
+def test_nothing_is_thrown_away_from_the_anchor(short_of_planks, monkeypatch):
+    raw, events, run, thrown = short_of_planks
+    monkeypatch.setattr(mining_storage, "return_to_anchor", lambda *_: False)
+    assert not run()[0] and not thrown
+
+
+@pytest.mark.parametrize("carried, slots", [
+    ({"oak_planks": 12}, (1, 1)),
+    ({"oak_planks": 11, "birch_log": 1}, (2, 2)),
+    ({"oak_planks": 3, "oak_log": 1, "birch_log": 2}, (2, 2)),
+    ({"oak_planks": 3, "oak_log": 1, "birch_log": 1}, (3, 2)),
+    ({}, (3, 2)),
+])
+def test_slots_needed_follow_the_wood_carried(carried, slots):
+    from collections import Counter
+
+    plain = Counter({f"minecraft:{item}": count for item, count in carried.items()})
+    assert pack_upkeep._crafting_slots_needed(plain) == slots
+
+
 def test_feathers_are_never_thrown(short_of_planks):
     raw, events, run, thrown = short_of_planks
     raw["inventory"][3].update(id="minecraft:feather", count=7)
@@ -213,9 +234,13 @@ def test_the_chest_is_crafted_at_home_only(monkeypatch, home):
     from baritone_client.common import inventory
 
     made = []
+    carried = [0]
     monkeypatch.setattr(mining_storage, "bind_home_surface", lambda *_: None)
     monkeypatch.setattr(mining_storage, "_at_home", lambda *_: home)
     monkeypatch.setattr(inventory, "craft", lambda _client, item, count: made.append((item, count)))
-    monkeypatch.setattr(inventory, "count_item", lambda _client, item: len(made))
+    monkeypatch.setattr(inventory, "count_item", lambda _client, item: carried[0] + len(made))
     assert mining_storage.craft_overflow_chest(SimpleNamespace(), _state(), HOME) is home
     assert made == ([("minecraft:chest", 1)] if home else [])
+    made.clear()
+    carried[0] = 1  # fetched from storage: no second chest
+    assert mining_storage.craft_overflow_chest(SimpleNamespace(), _state(), HOME) and not made
