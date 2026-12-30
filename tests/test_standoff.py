@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+import pytest
+
 from baritone_client.common import combat, standoff
 from baritone_client.common.defense import AttackStyle, DefenseDecision, DefenseMode, ThreatAssessment
 
@@ -95,3 +97,50 @@ def test_the_defence_tick_uses_the_standoff_hold():
     import inspect
 
     assert "hold_alerts(client, decision, state, assessments)" in inspect.getsource(combat.defend_or_flee)
+
+
+def _engage(threat):
+    return DefenseDecision(DefenseMode.ENGAGE, "equipped for bounded melee", threat)
+
+
+@pytest.mark.parametrize("bot,mob,distance", [
+    ((-415, 72, -37), (-412.5, 67, -31.2), 8.8),  # live A1 2026-12-30 00:58
+    ((-391, 76, -20), (-394.4, 71, -12.5), 9.5),  # 01:27
+    ((-390, 75, -20), (-392.4, 71, -14.1), 7.9),  # 01:28
+])
+def test_a_zombie_in_the_cave_below_is_watched_not_chased(bot, mob, distance):
+    x, y, z = mob
+    state = {"health": 20.0, "block_position": dict(zip("xyz", bot))}
+    threat = _zombie("a", x=x, y=float(y), z=z, distance=distance)
+    decision = standoff.hold_alerts(_client(), _engage(threat), state, [threat])
+    assert decision.mode is DefenseMode.ALERT and "another level" in decision.reason
+
+
+@pytest.mark.parametrize("rise,distance", [(2.0, 8.0), (-1.0, 8.0), (3.0, 3.5)])
+def test_a_zombie_on_this_level_or_in_reach_is_still_fought(rise, distance):
+    threat = _zombie("a", y=ME["y"] + rise, distance=distance)
+    assert standoff.hold_off_level_alert(_engage(threat), _state()).mode is DefenseMode.ENGAGE
+
+
+def test_only_melee_mobs_are_left_alone_on_another_level():
+    entity = {"type": "minecraft:skeleton", "position": dict(ME, y=ME["y"] - 5), "distance": 8.0}
+    assert not standoff.off_level(entity, _state())
+    assert standoff.off_level(dict(entity, type="minecraft:spider"), _state())
+    assert not standoff.off_level(dict(entity, type="minecraft:zombie"), {})
+    assert not standoff.off_level(dict(entity, type="minecraft:zombie", distance=4.0), _state())
+
+
+@pytest.mark.parametrize("purpose,approaches", [("hostile_defense", False), ("hostile_hunt", True)])
+def test_a_defended_mob_that_drops_a_level_is_let_go(monkeypatch, purpose, approaches):
+    zombie = {"id": 7, "type": "minecraft:zombie", "health": 20.0, "distance": 6.0,
+              "position": {"x": 3, "y": 59, "z": 0}}
+    state = {"health": 20.0, "food_level": 20, "block_position": {"x": 0, "y": 64, "z": 0}}
+    walks = []
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: {}))
+    monkeypatch.setattr(combat, "_get_combat_snapshot",
+                        lambda *_a, **_k: {"player": state, "entities": [zombie]})
+    monkeypatch.setattr(combat, "equip_best_weapon", lambda *_a: True)
+    monkeypatch.setattr(combat, "goto", lambda *_a, **_k: walks.append(1) and False)
+    monkeypatch.setattr(combat.time, "sleep", lambda _s: None)
+    assert not combat.safe_combat(client, 7, purpose=purpose, target_metadata=zombie, max_duration=2)
+    assert bool(walks) is approaches

@@ -25,6 +25,9 @@ from typing import Any, Dict, Iterable, Optional, Set, Tuple
 STANDOFF_SECONDS = 180.0
 DRIFT = 2.0
 CLOSE = 5.0
+REACH = 4.5
+#: A melee mob farther above or below than this is left to come to the bot.
+LEVEL_RISE = 2.0
 #: A hostile out of sight this long is forgotten. The scheduler and the
 #: defence each see a different subset, and the scheduler alone may look only
 #: once a cycle, so absence from one call is no proof it left.
@@ -105,12 +108,39 @@ def hold_standoff_alert(client: Any, decision: Any, state: Any, assessments: Any
     return DefenseDecision(DefenseMode.ALERT, "hostiles standing off out of reach; watching", decision.primary)
 
 
+def off_level(entity: Any, state: Any) -> bool:
+    """Whether a melee mob out of reach is more than ``LEVEL_RISE`` above or below.
+
+    Live A1 2026-12-30: three deaths in thirty minutes began with the bot, at
+    full health, going after a zombie four or five blocks down in a cave below
+    the crop field. It arrived among more mobs, with no way out.
+    """
+    from .defense import AttackStyle, assess_threats
+
+    threat = next(iter(assess_threats([entity], state)), None)
+    there, here = _position(entity), _position((state or {}).get("block_position") or state)
+    return bool(threat is not None and threat.style == AttackStyle.MELEE and threat.distance >= REACH
+                and there and here and abs(there[1] - here[1]) > LEVEL_RISE)
+
+
+def hold_off_level_alert(decision: Any, state: Any):
+    """Watch a melee mob on another level instead of going to it; it can come."""
+    from .defense import DefenseDecision, DefenseMode
+
+    primary = decision.primary
+    if (decision.mode is not DefenseMode.ENGAGE or primary is None or primary.distance < REACH
+            or not off_level(primary.entity, state)):
+        return decision
+    return DefenseDecision(DefenseMode.ALERT, "hostile on another level; not chasing it", primary)
+
+
 def hold_alerts(client: Any, decision: Any, state: Any, assessments: Any):
-    """Every post-decision hold: verified shelter first, then a standoff."""
+    """Every post-decision hold: verified shelter, a standoff, then another level."""
     from . import sheltered_alert
 
     decision = sheltered_alert.hold_sheltered_alert(client, decision, state, assessments)
-    return hold_standoff_alert(client, decision, state, assessments)
+    decision = hold_standoff_alert(client, decision, state, assessments)
+    return hold_off_level_alert(decision, state)
 
 
 def reaching_threats(client: Any, entities: Iterable[Any], state: Any, *, now: Optional[float] = None) -> list:
@@ -123,4 +153,5 @@ def reaching_threats(client: Any, entities: Iterable[Any], state: Any, *, now: O
     return [threat for threat in threats if _uid(threat) not in standing]
 
 
-__all__ = ["CLOSE", "DRIFT", "STANDOFF_SECONDS", "hold_alerts", "hold_standoff_alert", "observe", "reaching_threats"]
+__all__ = ["CLOSE", "DRIFT", "LEVEL_RISE", "STANDOFF_SECONDS", "hold_alerts", "hold_off_level_alert",
+           "hold_standoff_alert", "observe", "off_level", "reaching_threats"]

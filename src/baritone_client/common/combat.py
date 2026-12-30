@@ -1478,7 +1478,7 @@ def defend_or_flee(
         client, assessments, health=health, armor_count=armor_count,
         runtime=runtime, snapshot=snapshot,
     )
-    from .standoff import hold_alerts
+    from .standoff import hold_alerts, off_level
     from .buried_creeper import check_buried_creeper
     from .ranged_defense import shoot_instead_of_evading
     decision = hold_alerts(client, decision, state, assessments)
@@ -1580,7 +1580,8 @@ def defend_or_flee(
                 client, assess_threats(latest["entities"], latest["player"]),
             )
             if (pearl_watch_guard.incidental(client, latest, updated, target=primary.entity)
-                    or tunnel_guard.incidental(client, latest, updated, primary.entity)):
+                    or tunnel_guard.incidental(client, latest, updated, primary.entity)
+                    or len(updated) == 1 and off_level(updated[0].entity, latest["player"])):
                 return False
             if updated:
                 escape_target = updated[0].entity
