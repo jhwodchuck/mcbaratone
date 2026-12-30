@@ -280,6 +280,30 @@ def _bank(client, state, x, y, z, required, items, retains):
     return free_slots(client) >= required
 
 
+@protect_home_route(surface_work=True, safe_movement=True)
+def _craft_chest(client, state, x, y, z):
+    from ..common.inventory import count_item, craft
+
+    if not _at_home(client, (x, y, z)):
+        return False
+    craft(client, "minecraft:chest", 1)
+    return count_item(client, "minecraft:chest") > 0
+
+
+def craft_overflow_chest(client, state, anchor):
+    """Craft the chest ahead of the deposit; ``_bank`` retries when this fails."""
+    from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
+
+    bind_home_surface(client, state)
+    try:
+        return _craft_chest(client, state, *anchor)
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception as exc:
+        print(f"IRON PREPARATION: overflow chest deferred ({exc})")
+        return False
+
+
 def bank_mining_overflow(client, state, anchor, required, items, retains):
     """Reuse capacity or add one verified home chest, then prove free slots."""
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired

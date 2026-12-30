@@ -80,3 +80,142 @@ def test_no_repeat_or_unfunded_expansion(tidy, monkeypatch, case):
             row.update(id="minecraft:iron_ingot", count=1)
     assert not run()[0]
     assert events[-1]["outcome"].startswith("cleanup_stalled_")
+
+
+@pytest.fixture
+def stuck(tidy, monkeypatch):
+    """Every slot taken, full home chests, and planks that cannot be crafted."""
+    raw, state, events, run = tidy
+    raw.update(pack(0))
+    for row in raw["inventory"]:
+        row["plain_for_feed"] = True
+    raw["inventory"][3].update(id="minecraft:netherrack", count=64)
+    raw["inventory"][4].update(id="minecraft:cobblestone", count=53)
+    raw["inventory"][5].update(id="minecraft:cobblestone", count=14)
+    raw["inventory"][6].update(id="minecraft:oak_planks", count=64)
+    raw["inventory"][7].update(id="minecraft:oak_door", count=17)
+    thrown = []
+
+    def drop(_client, items, max_stacks=None, retain_counts=None):
+        assert retain_counts == {"minecraft:cobblestone": 64}
+        rows = [row for row in raw["inventory"] if row["id"] in items and row["id"] != "minecraft:cobblestone"]
+        for row in rows[:max_stacks]:
+            thrown.append(row["id"])
+            row.update(id="minecraft:air", count=0)
+        return len(rows[:max_stacks])
+
+    monkeypatch.setattr("baritone_client.common.inventory.drop_items", drop)
+    monkeypatch.setattr(mining_storage, "craft_overflow_chest", lambda *_: thrown.append("then crafted"))
+    return raw, events, run, thrown
+
+
+def test_a_full_pack_throws_one_spoil_stack_to_craft_its_chest(stuck, monkeypatch):
+    raw, events, run, thrown = stuck
+
+    def overflow(_client, _state, _anchor, _required, items, _retains):
+        assert sum(row["count"] == 0 for row in raw["inventory"]) == 1
+        assert "minecraft:oak_door" in items and "minecraft:oak_planks" not in items
+        raw.update(pack(10))
+        return True
+
+    monkeypatch.setattr(mining_storage, "bank_mining_overflow", overflow)
+    assert run()[0] and thrown == ["minecraft:netherrack", "then crafted"]
+    assert "crafting_room_made" in [e["outcome"] for e in events]
+
+
+@pytest.mark.parametrize("case", ["none", "named", "throw_failed"])
+def test_a_full_pack_without_a_verified_free_slot_stays_put(stuck, monkeypatch, case):
+    raw, events, run, thrown = stuck
+    if case == "none":
+        raw["inventory"][3].update(id="minecraft:iron_ingot")
+    elif case == "named":
+        raw["inventory"][3]["plain_for_feed"] = False
+    else:
+        monkeypatch.setattr("baritone_client.common.inventory.drop_items", lambda *a, **k: 1)
+    ok, detail, *_ = run()
+    assert not ok and "no_crafting_room" in detail and not thrown
+
+
+def test_more_room_is_made_when_the_wood_must_be_fetched_too(stuck, monkeypatch):
+    raw, events, run, thrown = stuck
+    raw["inventory"][6]["count"] = 4
+    for slot, item in enumerate(("tuff", "diorite", "granite"), start=8):
+        raw["inventory"][slot].update(id=f"minecraft:{item}", count=5)
+    from baritone_client.automator import pack_supplies
+
+    monkeypatch.setattr(pack_supplies, "supply_capacity",
+                        lambda *_: sum(row["count"] == 0 for row in raw["inventory"]) == 3 and False)
+    ok, detail, *_ = run()
+    assert ok and len(thrown) == 3 and "no_spare_chest_materials" not in detail
+    assert thrown[:2] == ["minecraft:netherrack", "minecraft:tuff"]  # wall stone goes last
+
+
+@pytest.fixture
+def short_of_planks(tidy, stuck, monkeypatch):
+    """Live A1 2026-12-30: one slot free, 11 planks, ten logs, one spoil stack.
+
+    Uses the real ``supply_capacity``; only the crafts are modelled.
+    """
+    from baritone_client.automator import machine_materials, pack_supplies
+
+    raw, events, run, thrown = stuck
+    monkeypatch.setattr(tidy[1], "checkpoint_dir", "saved", raising=False)
+    # A set directory also enables the wall shelf, which is not under test.
+    monkeypatch.setattr("baritone_client.automator.home_capacity.expand_if_needed", lambda *_: False)
+    rows = raw["inventory"]
+    rows[6].update(id="minecraft:oak_planks", count=11)
+    rows[8].update(id="minecraft:birch_log", count=10)
+    rows[9].update(id="minecraft:air", count=0)
+    rows[5].update(id="minecraft:iron_ingot", count=1)  # one cobblestone stack, under its floor
+
+    def craft(_client, item, count):
+        assert item == "minecraft:birch_planks" and count == 4
+        free = [row for row in rows if not row["count"]]
+        assert len(free) >= 2, "the planks would take the chest's slot"
+        free[0].update(id=item, count=count)
+        rows[8]["count"] -= 1
+        return True
+
+    monkeypatch.setattr(pack_supplies, "craft", craft)
+    monkeypatch.setattr(pack_supplies, "_near", lambda *_: True)
+    monkeypatch.setattr(machine_materials, "_sources", lambda *a, **k: {})
+    return raw, events, run, thrown
+
+
+def test_one_free_slot_and_logs_makes_the_second_slot_the_chest_needs(short_of_planks, monkeypatch):
+    raw, events, run, thrown = short_of_planks
+
+    def overflow(*_):
+        assert sum(row["count"] == 0 for row in raw["inventory"]) == 1
+        raw.update(pack(10))
+        return True
+
+    monkeypatch.setattr(mining_storage, "bank_mining_overflow", overflow)
+    assert run()[0] and thrown == ["minecraft:netherrack", "then crafted"]
+
+
+def test_nothing_is_thrown_when_it_could_not_make_enough_room(short_of_planks):
+    raw, events, run, thrown = short_of_planks
+    raw["inventory"][9].update(id="minecraft:iron_ingot", count=1)
+    ok, detail, *_ = run()
+    assert not ok and "no_crafting_room" in detail and not thrown
+
+
+def test_feathers_are_never_thrown(short_of_planks):
+    raw, events, run, thrown = short_of_planks
+    raw["inventory"][3].update(id="minecraft:feather", count=7)
+    ok, detail, *_ = run()
+    assert not ok and "no_spare_chest_materials" in detail and not thrown
+
+
+@pytest.mark.parametrize("home", [True, False])
+def test_the_chest_is_crafted_at_home_only(monkeypatch, home):
+    from baritone_client.common import inventory
+
+    made = []
+    monkeypatch.setattr(mining_storage, "bind_home_surface", lambda *_: None)
+    monkeypatch.setattr(mining_storage, "_at_home", lambda *_: home)
+    monkeypatch.setattr(inventory, "craft", lambda _client, item, count: made.append((item, count)))
+    monkeypatch.setattr(inventory, "count_item", lambda _client, item: len(made))
+    assert mining_storage.craft_overflow_chest(SimpleNamespace(), _state(), HOME) is home
+    assert made == ([("minecraft:chest", 1)] if home else [])

@@ -14,6 +14,8 @@ cobblestone figures. ``CARRY_MINIMUMS`` tops carrots up from home storage, so
 meals draw the banked stock down instead of the crop job harvesting more.
 A crowded pack also triggers a bounded home deposit of mining leftovers
 and retired equipment, even when every individual stack is below its limit.
+Only when a new chest is needed and too few slots are left to craft it does
+the tidy throw a stack or more of plain spoil away.
 """
 
 from __future__ import annotations
@@ -36,6 +38,7 @@ BANKABLE_PICKUPS = frozenset({
     "minecraft:bone_meal",  # composter output; nothing spends it from the pack
     "minecraft:ominous_bottle", "minecraft:crimson_roots", "minecraft:warped_roots",  # no consumer
     "minecraft:magma_cream",  # brewing withdraws it from home
+    "minecraft:polished_deepslate",  # ancient building scrap; nothing crafts with it
 }) | frozenset(f"minecraft:{wood}_{kind}" for wood in WOODS for kind in ("button", "fence", "slab"))
 #: Most an item may be carried before the surplus is banked at home.
 CARRY_LIMITS: Mapping[str, int] = {
@@ -53,6 +56,7 @@ CARRY_MINIMUMS: Mapping[str, int] = {CARROT: 32}
 #: Bank only a full stack over the limit: a top-up shift-clicks whole stacks,
 #: and a pack one stack over must not send the next tidy straight back.
 STACK = 64
+SPARE_DOORS = 8
 SCORE = 115  # above the crop job's best (112) so stored carrots come first
 FAIL_RETRY_SECONDS = 3600.0
 KEY = "pack_upkeep"
@@ -290,6 +294,8 @@ def _room_items(raw, state=None):
             and any(totals.get(item, 0) >= 4 for item in PLANK_ITEMS)):
         items.update(LOG_BLOCKS)
     items.update(item for item, limit in CARRY_LIMITS.items() if totals.get(item, 0) > limit)
+    # A few doors are kit. The iron prep already banks a larger pile.
+    items.update(item for item in totals if item.endswith("_door") and totals[item] > SPARE_DOORS)
     return items
 
 
@@ -299,6 +305,69 @@ def _overflow_chest(state):
     return tuple(chest) if isinstance(chest, (list, tuple)) else ()
 
 
+def _crafting_slots_needed(plain):
+    """``(wanted, least)`` free slots to turn this wood into a chest.
+
+    The chest needs one. Planks from each kind of carried log need one more,
+    in the order ``supply_capacity`` crafts them. Fetching wood needs three
+    from a tree but only two from storage, so two are still worth having.
+    """
+    from ..common.resources import LOG_TO_PLANKS, PLANK_ITEMS
+    from .pack_supplies import PLANK_TARGET
+
+    missing = PLANK_TARGET - sum(plain[item] for item in PLANK_ITEMS)
+    slots = 1
+    for log in LOG_TO_PLANKS:
+        if missing > 0 and plain[log]:
+            missing -= 4 * plain[log]
+            slots += 1
+    return (slots, slots) if missing <= 0 else (3, 2)
+
+
+def _free_crafting_slots(client, stacks, free, wanted, least):
+    """Throw whole stacks of plain spoil so that a chest can be crafted.
+
+    Live A1 2026-12-25: most home chests were lost in one night, the rest were
+    full of stone, and all 36 slots were taken. The pack held 64 planks, but a
+    chest needs one empty slot to be crafted into. Every tidy for four days
+    ended "no_crafting_room", and iron and pearl trips waited behind it.
+    2026-12-30: one slot was free, but 11 planks and ten logs needed two.
+
+    Nothing is thrown unless it makes room for the ``least`` that can help.
+    """
+    from ..common.inventory import drop_items
+    from ..common.tunnel_miner import DIGGING_JUNK
+    from ..inventory_evidence import observed_free_slots
+    from ..observability import emit_diagnostic
+    from .iron_preparation import LAST_RESORT_JUNK
+    from .refined_stone import RAW
+
+    named = {row["id"] for row in stacks if row.get("count") and row.get("plain_for_feed") is not True}
+    # The bow kit spends feathers. Stone the walls are built from goes last.
+    spoil = (DIGGING_JUNK | LAST_RESORT_JUNK | {"minecraft:netherrack"}) - named - {"minecraft:feather"}
+    keep = {"minecraft:cobblestone": CARRY_LIMITS["minecraft:cobblestone"]}
+    totals = {}
+    for row in stacks:
+        totals[row["id"]] = totals.get(row["id"], 0) + row["count"]
+    throwable = 0
+    for row in stacks:
+        item, count = row["id"], row["count"]
+        if count and item in spoil and totals[item] - count >= keep.get(item, 0):
+            totals[item] -= count
+            throwable += 1
+    if free + throwable < least:
+        return False
+    before = free
+    for tier in (spoil.difference(RAW), spoil.intersection(RAW)):
+        if free < wanted:
+            drop_items(client, sorted(tier), max_stacks=wanted - free, retain_counts=keep)
+            free = observed_free_slots(client.transport.dispatch("get_inventory", {})) or 0
+    made = free > before
+    emit_diagnostic("pack_space", outcome="crafting_room_made" if made else "crafting_room_missing",
+                    free_before=before, free_after=free, required=wanted)
+    return made
+
+
 def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
     """Use existing storage first, then fund one verified overflow chest."""
     from collections import Counter
@@ -306,7 +375,7 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
     from ..inventory_evidence import unwrap_inventory
     from .goal_reservations import retain_counts
     from .iron_stockpile import ROOM_WANTED
-    from .mining_storage import bank_mining_overflow
+    from .mining_storage import bank_mining_overflow, craft_overflow_chest
 
     if _overflow_chest(state) != previous_chest:
         return "already_expanded"
@@ -334,20 +403,26 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
         eligible.difference_update(PLANK_ITEMS)
         if not eligible:
             return "planks_reserved"
+        wanted, least = _crafting_slots_needed(plain)
+        threw = free < wanted and _free_crafting_slots(client, stacks, free, wanted, least)
+        if not free and not threw:
+            return "no_crafting_room"
         if sum(plain[p] for p in PLANK_ITEMS) < 12:
             from .pack_supplies import supply_capacity
 
             if not supply_capacity(client, state, anchor):
                 return "no_spare_chest_materials"
-        elif not free:
-            return "no_crafting_room"
+        if threw:
+            # Fill the new slot now: visiting the full chests first can walk
+            # over the thrown stack, and it would take the slot back.
+            craft_overflow_chest(client, state, anchor)
     if not bank_mining_overflow(client, state, anchor, ROOM_WANTED, eligible, retains):
         return "overflow_insufficient"
     return "overflow_reported_ready"
 
 
 def make_pack_space(client, state, *, now=None):
-    """Re-read capacity on both sides of a non-destructive home unload."""
+    """Re-read capacity on both sides of a home unload that banks before it discards."""
     from ..common.food_workstation import _fresh_safe_position
     from ..inventory_evidence import observed_free_slots
     from ..observability import emit_diagnostic
