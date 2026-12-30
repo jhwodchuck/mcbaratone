@@ -10,7 +10,7 @@ from baritone_client.automator import gear_recycling
 from baritone_client.automator import house_upkeep, local_upkeep, unlock_recovery, yard_light
 from baritone_client.automator.local_opportunity import OpportunityKind as Kind
 from baritone_client.automator.state_manager import Phase
-from baritone_client.common import base
+from baritone_client.common import base, house_materials
 
 ORIGIN = (10, 64, 20)
 DOOR = (13, 65, 20)
@@ -258,3 +258,65 @@ def test_an_upkeep_pass_stops_between_stages_when_the_day_runs_out(monkeypatch):
     monkeypatch.setattr(base, "robust_place", slow)
     assert not site.build()
     assert site.calls == [] and site.holes() == 13
+
+
+@pytest.mark.parametrize("start,seconds,why", [(1000, 85, "budget"), (8500, 20, "dusk")])
+def test_slow_placements_end_the_pass_and_the_next_one_continues(monkeypatch, start, seconds, why):
+    # Live A1 2026-12-29: 85 s a block kept the first repair out past sunset.
+    site = Site(monkeypatch, {"shell": 39}, {"minecraft:oak_planks": 64, "minecraft:oak_door": 1})
+    site.clock, elapsed = start, [0.0]
+    monkeypatch.setattr(house_materials, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    place = site.place
+
+    def slow(*args):
+        elapsed[0] += seconds
+        site.clock += seconds * 20
+        return place(*args)
+
+    monkeypatch.setattr(base, "robust_place", slow)
+    assert not site.build()
+    assert 0 < site.holes() < 39 and DOOR not in site.blocks
+    assert elapsed[0] <= house_materials.UPKEEP_PASS_SECONDS + seconds
+    assert site.clock < house_materials.UPKEEP_DAY_END + seconds * 20 + 1
+    left, site.clock, seconds = site.holes(), 1000, 0
+    assert site.build() and left > 0 and site.holes() == 0
+
+
+def test_a_build_phase_has_no_pass_limit(monkeypatch):
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: {"world_time": 20000}))
+    assert house_materials.upkeep_limit(client, True)()
+    assert not house_materials.upkeep_limit(client, False)()
+
+
+@pytest.mark.parametrize("bad", ["floor", "shell"])
+def test_cells_that_never_place_cannot_starve_the_rest(monkeypatch, bad):
+    site = Site(monkeypatch, {"floor": 6, "shell": 39, "roof": 11},
+                {"minecraft:oak_planks": 64, "minecraft:oak_door": 1, "minecraft:cobblestone": 64})
+    stuck = set([(x, y, z) for x, y, z, role in base._good_house_plan(*ORIGIN)
+                 if role == bad and (x, y, z) not in site.blocks][:6])
+    elapsed, place = [0.0], site.place
+    monkeypatch.setattr(house_materials, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+
+    def slow(client, x, y, z, item):
+        elapsed[0] += 60 if (x, y, z) in stuck else 6
+        return (x, y, z) not in stuck and place(client, x, y, z, item)
+
+    monkeypatch.setattr(base, "robust_place", slow)
+    for _ in range(8):
+        site.build()
+    assert site.holes() == len(stuck) and site.blocks.get(DOOR) == "minecraft:oak_door"
+    stuck.clear()
+    site.build(), site.build()
+    assert site.holes() == 0
+
+
+def test_nothing_is_read_once_time_is_up(monkeypatch):
+    site = Site(monkeypatch, {"shell": 39, "roof": 11}, {"minecraft:bamboo_planks": 64, "minecraft:oak_door": 1})
+    over, reads = [], []
+    count = base.count_item
+    monkeypatch.setattr(base, "count_item", lambda *a: (over and reads.append(1)) or count(*a))
+    monkeypatch.setattr(house_materials, "upkeep_limit", lambda *_: lambda: bool(over))
+    place = site.place
+    monkeypatch.setattr(base, "robust_place", lambda *a: over.append(1) or place(*a))
+    assert not site.build()
+    assert site.holes() == 49 and reads == []

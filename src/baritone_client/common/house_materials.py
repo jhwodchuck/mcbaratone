@@ -12,11 +12,17 @@ share one implementation.
 
 from __future__ import annotations
 
+import time
+
 #: Kept for the table and chest that follow the shell.
 FURNISHING_PLANKS = 8
 #: The same reserve plus the planks a door is crafted from.
 FURNISHING_AND_DOOR_PLANKS = 18
 DOOR_PLANKS = 6
+#: One upkeep pass shares the controller with every other job. It stops here,
+#: and at dusk, and the next pass continues from what is standing.
+UPKEEP_PASS_SECONDS = 300.0
+UPKEEP_DAY_END = 11500
 
 
 def _planks(client) -> int:
@@ -60,4 +66,51 @@ def must_gather_stone(missing_floor: int, carried: int, required: int, upkeep: b
     return carried < required
 
 
-__all__ = ["must_gather_stone", "planks_ready"]
+def upkeep_limit(client, upkeep: bool):
+    """Return a check that turns true, and stays true, once a pass must end.
+
+    Live A1 (2026-12-29): slow placements kept the first repair outside for
+    fourteen minutes, past sunset. Nothing looked at the clock between blocks.
+    """
+    deadline = time.monotonic() + UPKEEP_PASS_SECONDS
+    over = False
+
+    def check() -> bool:
+        nonlocal over
+        if upkeep and not over:
+            clock = client.transport.dispatch("get_state", {}).get("world_time", 0)
+            over = time.monotonic() >= deadline or int(clock or 0) % 24000 >= UPKEEP_DAY_END
+            if over:
+                print("Good house repair: out of time, the next pass continues here.")
+        return over
+
+    return check
+
+
+def until(stop, items):
+    """Yield items for as long as ``stop()`` is false."""
+    for item in items:
+        if stop():
+            return
+        yield item
+
+
+def defer_failed(client, upkeep: bool, floor, shell, door_present: bool):
+    """Leave out the cells that failed on the last upkeep pass, while others wait.
+
+    Every pass starts with the floor, in the same order. A few cells that can
+    never be placed could otherwise use up each pass and leave the walls open.
+    A skipped cell gets its turn again on the pass after. Returns the cells to
+    try and the set in which this pass records its own failures.
+    """
+    if not upkeep:
+        return floor, shell, set()
+    last = getattr(client, "_house_failed_cells", frozenset())
+    client._house_failed_cells = failed = set()
+    fresh = [[cell for cell in cells if tuple(cell[:3]) not in last] for cells in (floor, shell)]
+    if any(fresh) or not door_present:
+        floor, shell = fresh
+    return floor, shell, failed
+
+
+__all__ = ["defer_failed", "must_gather_stone", "planks_ready", "until", "upkeep_limit"]
