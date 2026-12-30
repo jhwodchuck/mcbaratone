@@ -1563,7 +1563,9 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
         if not _has_build_survival_margin(client):
             raise _BuildSurvivalHold("health or hunger is below the material-gathering margin")
 
-        from .house_materials import must_gather_stone, planks_ready, upkeep_limit
+        from .house_materials import defer_failed, must_gather_stone, planks_ready, until, upkeep_limit
+        missing_floor, missing_shell, failed_cells = defer_failed(
+            client, upkeep, missing_floor, missing_shell, door_present)
 
         # Cobble reserve covers the furnace after floor repair.
         required_cobblestone = len(missing_floor) + 8
@@ -1639,8 +1641,6 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
 
         def put(px, py, pz, role, material):
             nonlocal repaired, failed
-            if out_of_time():
-                return
             if _matches_house_role(_house_block_id(client, px, py, pz), role):
                 return
             if not _has_build_survival_margin(client):
@@ -1652,6 +1652,7 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
                 repaired += 1
             else:
                 failed += 1
+                failed_cells.add((px, py, pz))
 
         # 1. Floor (Cobble)
         if missing_floor:
@@ -1666,7 +1667,7 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
             # incremental progress before attempting the next batch.
             floor_budget = min(len(missing_floor), available_floor_blocks, 12)
             with structure_guard():
-                for tx, ty, tz, role in missing_floor[:floor_budget]:
+                for tx, ty, tz, role in until(out_of_time, missing_floor[:floor_budget]):
                     if count_item(client, floor_material) <= 0:
                         alternate = (
                             "minecraft:cobbled_deepslate"
@@ -1688,7 +1689,7 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
         if wall_targets:
             print(f"Repairing Good House Walls ({len(wall_targets)} targets)...")
             with structure_guard():
-                for tx, ty, tz, role in wall_targets:
+                for tx, ty, tz, role in until(out_of_time, wall_targets):
                     put(tx, ty, tz, role, plank_material())
 
         # 3. Roof. Recheck the time between slow stages; a brand-new house can
@@ -1699,7 +1700,7 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
                 return False
             print(f"Repairing Roof ({len(roof_targets)} targets)...")
             with structure_guard():
-                for tx, ty, tz, role in roof_targets:
+                for tx, ty, tz, role in until(out_of_time, roof_targets):
                     put(tx, ty, tz, role, plank_material())
 
         if out_of_time():

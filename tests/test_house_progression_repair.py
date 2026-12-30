@@ -286,3 +286,37 @@ def test_a_build_phase_has_no_pass_limit(monkeypatch):
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: {"world_time": 20000}))
     assert house_materials.upkeep_limit(client, True)()
     assert not house_materials.upkeep_limit(client, False)()
+
+
+@pytest.mark.parametrize("bad", ["floor", "shell"])
+def test_cells_that_never_place_cannot_starve_the_rest(monkeypatch, bad):
+    site = Site(monkeypatch, {"floor": 6, "shell": 39, "roof": 11},
+                {"minecraft:oak_planks": 64, "minecraft:oak_door": 1, "minecraft:cobblestone": 64})
+    stuck = set([(x, y, z) for x, y, z, role in base._good_house_plan(*ORIGIN)
+                 if role == bad and (x, y, z) not in site.blocks][:6])
+    elapsed, place = [0.0], site.place
+    monkeypatch.setattr(house_materials, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+
+    def slow(client, x, y, z, item):
+        elapsed[0] += 60 if (x, y, z) in stuck else 6
+        return (x, y, z) not in stuck and place(client, x, y, z, item)
+
+    monkeypatch.setattr(base, "robust_place", slow)
+    for _ in range(8):
+        site.build()
+    assert site.holes() == len(stuck) and site.blocks.get(DOOR) == "minecraft:oak_door"
+    stuck.clear()
+    site.build(), site.build()
+    assert site.holes() == 0
+
+
+def test_nothing_is_read_once_time_is_up(monkeypatch):
+    site = Site(monkeypatch, {"shell": 39, "roof": 11}, {"minecraft:bamboo_planks": 64, "minecraft:oak_door": 1})
+    over, reads = [], []
+    count = base.count_item
+    monkeypatch.setattr(base, "count_item", lambda *a: (over and reads.append(1)) or count(*a))
+    monkeypatch.setattr(house_materials, "upkeep_limit", lambda *_: lambda: bool(over))
+    place = site.place
+    monkeypatch.setattr(base, "robust_place", lambda *a: over.append(1) or place(*a))
+    assert not site.build()
+    assert site.holes() == 49 and reads == []

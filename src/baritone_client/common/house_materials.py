@@ -87,4 +87,30 @@ def upkeep_limit(client, upkeep: bool):
     return check
 
 
-__all__ = ["must_gather_stone", "planks_ready", "upkeep_limit"]
+def until(stop, items):
+    """Yield items for as long as ``stop()`` is false."""
+    for item in items:
+        if stop():
+            return
+        yield item
+
+
+def defer_failed(client, upkeep: bool, floor, shell, door_present: bool):
+    """Leave out the cells that failed on the last upkeep pass, while others wait.
+
+    Every pass starts with the floor, in the same order. A few cells that can
+    never be placed could otherwise use up each pass and leave the walls open.
+    A skipped cell gets its turn again on the pass after. Returns the cells to
+    try and the set in which this pass records its own failures.
+    """
+    if not upkeep:
+        return floor, shell, set()
+    last = getattr(client, "_house_failed_cells", frozenset())
+    client._house_failed_cells = failed = set()
+    fresh = [[cell for cell in cells if tuple(cell[:3]) not in last] for cells in (floor, shell)]
+    if any(fresh) or not door_present:
+        floor, shell = fresh
+    return floor, shell, failed
+
+
+__all__ = ["defer_failed", "must_gather_stone", "planks_ready", "until", "upkeep_limit"]
