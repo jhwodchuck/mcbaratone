@@ -72,39 +72,51 @@ def test_unbreakable_ceilings_still_refuse_rather_than_swing_forever():
 
 
 class Lake:
-    """Open water up to y=62 with a far shore; every bridge call takes 0.1 s.
+    """Open water up to y=62; every bridge call takes 0.12 s, as it does live.
 
-    Without a movement goal the bot sinks, as it does live.
+    Without a movement goal the bot sinks. ``#surface`` does nothing on a lake
+    at sea level: Baritone looks for a block above, and there is only air.
+    Breath lasts 15 s; after that 8 health, what the live bot had, lasts 4 s.
     """
 
-    def __init__(self, depth):
-        self.now, self.y, self.x, self.goal, self.first_move = 0.0, 62.0 - depth, 0.0, None, None
-        self.reads = 0
-        bed = [(x, 58, z) for x in range(-14, 15) for z in range(-14, 15)]
-        self.ground = {(x, z): y for x, y, z in bed} | {(x, z): 62 for x in (20, 21) for z in range(-9, 10)}
+    SHORE = {(x, z): 62 for x in (20, 21) for z in range(-9, 10)}
+
+    def __init__(self, depth, bed=58, shore=SHORE, half=15, roof=None):
+        self.now, self.x, self.y, self.goal, self.first_move = 0.0, 0.0, 62.0 - depth, None, None
+        self.bed, self.roof, self.breath, self.commands = bed, roof, 15.0, []
+        self.ground = {(x, z): bed for x in range(-half, half + 1) for z in range(-half, half + 1)}
+        self.ground.update(shore)
 
     def advance(self, seconds):
-        self.now += seconds
-        if self.goal == "up":
-            self.y = min(62.0, self.y + seconds)
-        elif self.goal == "shore":
-            self.x = min(20.0, self.x + 4 * seconds)
-            self.y = 63.0 if self.x >= 20 else min(62.0, self.y + seconds)
-        else:
-            self.y = max(59.0, self.y - 0.6 * seconds)
+        while seconds > 1e-9:
+            step = min(0.05, seconds)
+            seconds -= step
+            self.now += step
+            top = 62.0 if self.roof is None else self.roof - 2.0
+            if self.goal == "shore":
+                self.x = min(20.0, self.x + 3 * step)
+            if self.goal is None:
+                self.y = max(self.bed + 1.0, self.y - 0.6 * step)
+            else:
+                self.y = 63.0 if self.x >= 20 else min(top, self.y + 2 * step)
+            self.breath = 15.0 if self.y >= 61.5 else self.breath - step
+            assert self.breath > -4, f"drowned after {self.now:.1f} s"
+
+    def block(self, x, y, z):
+        if self.roof is not None and self.roof <= y <= 80:
+            return "minecraft:stone"
+        if y <= self.ground.get((x, z), self.bed):
+            return "minecraft:sand"
+        return "minecraft:water" if y <= 62 else "minecraft:air"
 
     def dispatch(self, route, payload, timeout=None):
-        self.advance(0.1)
+        self.advance(0.12)
+        self.commands.append(route)
         if route == "get_state":
-            return {"health": 20.0, "is_pathing": self.goal is not None,
-                    "eyes_in_water": self.y < 61.5,
+            return {"health": 20.0, "is_pathing": self.goal is not None, "eyes_in_water": self.y < 61.5,
                     "block_position": {"x": int(self.x), "y": int(self.y), "z": 0}}
         if route == "get_block":
-            self.reads += 1
-            top = self.ground.get((payload["x"], payload["z"]), 58)
-            if payload["y"] <= top:
-                return {"id": "minecraft:sand"}
-            return {"id": "minecraft:water" if payload["y"] <= 62 else "minecraft:air"}
+            return {"id": self.block(payload["x"], payload["y"], payload["z"])}
         if route == "find_blocks":
             return {"found": [{"x": x, "y": y, "z": z} for (x, z), y in self.ground.items()]}
         if route in ("goal", "goto"):
@@ -114,22 +126,46 @@ class Lake:
             self.goal = None
         return {}
 
+    def rescue(self, timeout=12.0, **options):
+        return surface_recovery.reach_breathing_air(
+            SimpleNamespace(transport=self), timeout=timeout, ensure_alive=lambda *_a: None,
+            sleep=self.advance, clock=lambda: self.now, **options)
 
-@pytest.mark.parametrize("depth", [0, 1, 3])
-def test_a_sinking_bot_moves_before_it_runs_out_of_breath(depth):
+
+@pytest.mark.parametrize("depth,bed", [(1, 58), (3, 58), (6, 50), (8, 50), (12, 45), (16, 42)])
+def test_a_sinking_bot_swims_up_before_it_runs_out_of_breath(depth, bed):
     # Live A1 2026-12-30, twice: "surfacing to avoid drowning", then no movement
     # command for the 25 s it took to sink and drown.
-    lake = Lake(depth)
-    assert surface_recovery.reach_breathing_air(
-        SimpleNamespace(transport=lake), timeout=12.0, ensure_alive=lambda *_a: None,
-        sleep=lake.advance, clock=lambda: lake.now,
-    )
-    assert lake.first_move < 4.0 and lake.now <= 13.0
+    lake = Lake(depth, bed=bed)
+    assert lake.rescue() or lake.rescue()  # each supervision tick calls it again
+    assert lake.first_move < 5.0 and lake.y >= 61.5
+
+
+@pytest.mark.parametrize("options", [
+    dict(timeout=12.0), dict(timeout=30.0, require_stable_support=True),
+])
+def test_a_wide_shallow_lake_without_a_shore_is_survived(options):
+    # Hundreds of bed columns once used up the whole timeout, at a read each.
+    lake = Lake(0, bed=59, shore={}, half=30)
+    lake.rescue(**options)
+    assert lake.first_move is not None and lake.first_move < 7.0
+
+
+def test_a_nearby_shore_is_reached_from_deep_water():
+    lake = Lake(10, bed=48)
+    while lake.x < 20 and lake.now < 40:
+        lake.rescue()
+    assert lake.x >= 20
+
+
+def test_a_bot_under_a_roof_looks_for_a_shore_at_once():
+    lake = Lake(2, roof=62)
+    assert lake.rescue(timeout=20.0)
+    assert lake.x >= 20
 
 
 def test_the_shore_search_stops_at_its_deadline():
-    lake = Lake(3)
-    lake.ground = {key: y for key, y in lake.ground.items() if y == 58}
-    assert surface_recovery._loaded_dry_shore_candidates(
-        SimpleNamespace(transport=lake), (0, 59, 0), deadline=2.0, clock=lambda: lake.now) == []
-    assert lake.now <= 2.3
+    lake = Lake(3, shore={}, half=30)
+    candidates = surface_recovery._loaded_dry_shore_candidates(
+        SimpleNamespace(transport=lake), (0, 59, 0), deadline=1.0, clock=lambda: lake.now)
+    assert candidates == [] and lake.now <= 1.3

@@ -42,6 +42,7 @@ from ..core.exceptions import TransportError
 from .defense_evidence import snapshot_skipped_count as _snapshot_skipped_count
 from .nether_safety import has_night
 from .ranged_defense import open_hunt_with_arrows
+from .standoff import hold_alerts, off_level, without_watched
 from .defense import (
     AttackStyle,
     DefenseDecision,
@@ -1129,19 +1130,17 @@ def scan_for_threats(
     *,
     raise_on_error: bool = False,
     player_state: Optional[Dict] = None,
+    include_watched: bool = False,
 ) -> List[Dict]:
-    """Return active hostile entities ordered by assessed danger.
+    """Return active hostiles, most dangerous first, ranked by ``common.defense``.
 
-    The return type remains a list of bridge entity dictionaries for existing
-    callers.  Classification and ordering come from the canonical policy in
-    :mod:`baritone_client.common.defense`.
+    A lone mob the defence leaves on another level needs ``include_watched``.
     """
-    nearby = get_nearby_entities(
-        client,
-        radius,
-        raise_on_error=raise_on_error,
-    )
-    return [item.entity for item in assess_threats(nearby, player_state)]
+    nearby = get_nearby_entities(client, radius, raise_on_error=raise_on_error)
+    threats = assess_threats(nearby, player_state)
+    if not include_watched:
+        threats = without_watched(client, threats, player_state)
+    return [item.entity for item in threats]
 
 
 def _get_combat_snapshot(client, radius: int = 16) -> Optional[Dict]:
@@ -1455,7 +1454,7 @@ def defend_or_flee(
             threats = scan_for_threats(
                 client,
                 raise_on_error=True,
-                player_state=state,
+                player_state=state, include_watched=True,
             )
     except TypeError:
         # Keep callers/tests that inject the old one-argument scanner working.
@@ -1478,7 +1477,6 @@ def defend_or_flee(
         client, assessments, health=health, armor_count=armor_count,
         runtime=runtime, snapshot=snapshot,
     )
-    from .standoff import hold_alerts, off_level
     from .buried_creeper import check_buried_creeper
     from .ranged_defense import shoot_instead_of_evading
     decision = hold_alerts(client, decision, state, assessments)
@@ -1580,9 +1578,10 @@ def defend_or_flee(
                 client, assess_threats(latest["entities"], latest["player"]),
             )
             if (pearl_watch_guard.incidental(client, latest, updated, target=primary.entity)
-                    or tunnel_guard.incidental(client, latest, updated, primary.entity)
-                    or len(updated) == 1 and off_level(updated[0].entity, latest["player"])):
+                    or tunnel_guard.incidental(client, latest, updated, primary.entity)):
                 return False
+            if len(updated) == 1 and off_level(updated[0].entity, latest["player"]):
+                return True  # let it go; the caller's route was already stopped
             if updated:
                 escape_target = updated[0].entity
         escaped = run_away(client, escape_target)

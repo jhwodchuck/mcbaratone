@@ -5,6 +5,7 @@ from functools import partial, wraps
 
 from . import combat as api
 from .combat_action import dispatch_held_item_use, exclusive_combat_action
+from .defense import _profile_for, normalize_entity_type
 from .standoff import off_level
 from .stationary_defense import CLOSE_IN_REACH, approach_seconds, stationary_pursuit_refused
 
@@ -318,19 +319,24 @@ def _supervise_approach(
     return False
 
 
-def shield_worthwhile(target, state, distance) -> bool:
+def shield_worthwhile(target, distance, failed_approaches=0) -> bool:
     """Whether raising the shield beats closing in and swinging.
 
     One pulse owns the controls for over a second, so a shielded fight swings
     every 2.4 to 2.7 seconds; a stone sword is ready again after 0.6. Live A1
     2026-12-30, ten hours: shields blocked 56 damage while 316 health was lost,
-    and single zombies won fights at arm's length. Blazes and bosses keep the
-    shield, and so does a long walk toward something that shoots.
+    and single zombies won fights at arm's length. Blazes, bosses and blasts
+    keep the shield, and so does a shooter that is far off or cannot be reached.
     """
-    threat = next(iter(api.assess_threats([target], state)), None)
-    if threat is None or threat.entity_type == "blaze" or threat.style == api.AttackStyle.BOSS:
+    kind = normalize_entity_type(target.get("type"))
+    profile = _profile_for(kind)
+    if kind in ("blaze", "end_crystal"):
         return True
-    return threat.style == api.AttackStyle.RANGED and distance >= CLOSE_IN_REACH
+    if profile is None or profile.style == api.AttackStyle.MELEE:
+        return False
+    if profile.style == api.AttackStyle.RANGED:
+        return distance >= (4.5 if failed_approaches else CLOSE_IN_REACH)
+    return True
 
 
 @_mark_supervised_combat
@@ -465,7 +471,7 @@ def execute_safe_combat(
             client.transport.dispatch("cancel", {})
             return finish("target_off_level")
 
-        shielding["active"] = (shield_worthwhile(target, state, distance)
+        shielding["active"] = (shield_worthwhile(target, distance, approach_failures)
                                and _prepare_combat_shield(client, target, state, shield))
         if shielding["active"] and navigation_watchdog():
             client.transport.dispatch("cancel", {})

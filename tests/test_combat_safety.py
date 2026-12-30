@@ -474,7 +474,7 @@ def test_aquatic_hunt_surfaces_until_head_reaches_air(monkeypatch):
                 return {
                     "id": (
                         "minecraft:water"
-                        if self.block_reads <= 33
+                        if self.block_reads <= 34
                         else "minecraft:air"
                     )
                 }
@@ -514,7 +514,7 @@ def test_aquatic_hunt_uses_loaded_water_column_for_vertical_ascent(monkeypatch):
                     "health": self.health,
                     "block_position": {
                         "x": 4,
-                        "y": next(self.player_levels),
+                        "y": next(self.player_levels, 62),
                         "z": 8,
                     },
                 }

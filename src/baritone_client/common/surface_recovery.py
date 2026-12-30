@@ -44,6 +44,7 @@ _NON_SUPPORT_BLOCKS = {
     "seagrass",
     "tall_seagrass",
 }
+_SHORE_CHECK_SECONDS = 2.0
 _OPEN_PLAYER_BLOCKS = {"air", "cave_air", "void_air"}
 _UNBREAKABLE_EGRESS_BLOCKS = {"bedrock", "barrier", "end_portal_frame"}
 
@@ -507,7 +508,8 @@ def _loaded_dry_shore_candidates(
 
     Each check costs two bridge reads, so stop at ``limit``: verifying every
     column first took longer than a breath, and A1 sank and drowned twice on
-    2026-12-30 without one movement command.
+    2026-12-30 without one movement command. ``_SHORE_CHECK_SECONDS`` caps a
+    lake whose loaded columns are all bed.
     """
     ox, oy, oz = origin
     try:
@@ -535,8 +537,11 @@ def _loaded_dry_shore_candidates(
             # Land stands above the water; a lake bed is only a last resort.
             columns.append((y <= oy, distance_sq, (x, y, z)))
     candidates = []
+    check_until = clock() + _SHORE_CHECK_SECONDS
+    if deadline is not None:
+        check_until = min(check_until, deadline)
     for _bed, _distance, position in sorted(columns):
-        if len(candidates) >= limit or (deadline is not None and clock() >= deadline):
+        if len(candidates) >= limit or clock() >= check_until:
             break
         if not position_is_aquatic(client, position) and _head_is_dry(client, position):
             candidates.append(position)
@@ -601,111 +606,11 @@ def _head_is_dry(client: Any, position: tuple[int, int, int]) -> bool:
     return _block_is_breathable(block)
 
 
-def reach_breathing_air(
-    client: Any,
-    *,
-    timeout: float,
-    ensure_alive: Callable[[Any, Optional[dict]], None],
-    require_stable_support: bool = False,
-    sleep: Callable[[float], None] = time.sleep,
-    clock: Callable[[], float] = time.monotonic,
-) -> bool:
+def reach_breathing_air(client: Any, **options: Any) -> bool:
     """Reach breathing air, optionally continuing until footing is stable."""
-    started_at = clock()
-    deadline = started_at + max(0.0, float(timeout))
-    initial = block_position(client.transport.dispatch("get_state", {}))
-    _configure_surface_pathing(client, sleep=sleep)
+    from .breathing_air import reach_breathing_air as implementation
 
-    def ascend() -> bool:
-        return _start_loaded_column_ascent(
-            client, initial, require_stable_support=require_stable_support,
-            deadline=deadline, clock=clock,
-        )
-
-    # Without air, go up first: looking for a shore costs reads and seconds.
-    loaded_ascent = not _head_is_dry(client, initial) and ascend()
-    if not loaded_ascent:
-        shore = _swim_to_loaded_dry_shore(
-            client, initial, timeout=max(0.0, float(timeout)), deadline=deadline, clock=clock, sleep=sleep,
-        )
-        if shore is not None:
-            return True
-        loaded_ascent = ascend()
-    if not loaded_ascent:
-        client.transport.dispatch("chat", {"message": "#surface"})
-    highest_y = initial[1]
-    if require_stable_support:
-        # Loaded flooded shafts need several seconds to swim a vertical
-        # column before the supported-air-pocket logic can run. The emergency
-        # breathing path keeps its fast fallback; stable recovery can spend a
-        # bounded larger slice of its own timeout on the upward goal.
-        progress_window = min(12.0, max(4.0, timeout * 0.35))
-    else:
-        progress_window = min(3.0, max(1.0, timeout * 0.4))
-    progress_deadline = min(deadline, started_at + progress_window)
-    try:
-        while True:
-            now = clock()
-            if now >= deadline:
-                return False
-            state = client.transport.dispatch("get_state", {})
-            ensure_alive(client, state)
-            current = block_position(state)
-            if _head_is_dry(client, current):
-                aquatic = position_is_aquatic(client, current)
-                if aquatic:
-                    shore = _swim_to_loaded_dry_shore(
-                        client,
-                        current,
-                        timeout=max(0.0, float(timeout)),
-                        deadline=deadline,
-                        clock=clock,
-                        sleep=sleep,
-                    )
-                    if shore is not None:
-                        return True
-                if _state_has_breathing_air(state) and (
-                    not require_stable_support
-                    or (
-                    not aquatic and _has_stable_support(client, current)
-                    )
-                ):
-                    return True
-                if require_stable_support and not aquatic:
-                    ledge = _excavate_supported_breathing_ledge(client, current)
-                    if ledge is not None:
-                        print(
-                            "SURVIVAL: excavated supported breathing ledge at "
-                            f"{ledge}"
-                        )
-                        return True
-                    if _place_support_below_breathing_position(client, current):
-                        print(
-                            "SURVIVAL: stabilized breathing air with carried "
-                            f"support at {current}"
-                        )
-                        return True
-            if current[1] < initial[1] - 2:
-                print("SURVIVAL: surface route moved downward; aborting it")
-                return False
-            if current[1] > highest_y:
-                highest_y = current[1]
-                # Vertical progress earns another bounded progress window,
-                # while the overall drowning timeout remains unchanged.
-                progress_deadline = min(deadline, now + progress_window)
-            if loaded_ascent and now >= progress_deadline:
-                print(
-                    "SURVIVAL: loaded-column ascent made no vertical "
-                    "progress; falling back to #surface"
-                )
-                client.transport.dispatch("chat", {"message": "#stop"})
-                client.transport.dispatch("cancel", {})
-                client.transport.dispatch("chat", {"message": "#surface"})
-                loaded_ascent = False
-            sleep(0.5)
-    finally:
-        client.transport.dispatch("chat", {"message": "#stop"})
-        client.transport.dispatch("cancel", {})
+    return implementation(client, **options)
 
 
 def reach_dry_surface(

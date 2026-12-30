@@ -91,12 +91,26 @@ def test_a_blaze_still_meets_a_raised_shield(monkeypatch):
     assert duel.routes.index("use_item") < duel.routes.index("attack_entity")
 
 
-@pytest.mark.parametrize("kind,distance,raised", [
-    ("skeleton", 12.0, True), ("skeleton", 8.0, True), ("skeleton", 6.0, False),
-    ("zombie", 12.0, False), ("zombie", 2.0, False), ("blaze", 2.0, True), ("wither", 20.0, True),
+@pytest.mark.parametrize("kind,distance,failures,raised", [
+    ("skeleton", 12.0, 0, True), ("skeleton", 8.0, 0, True), ("skeleton", 6.0, 0, False),
+    ("skeleton", 6.0, 1, True), ("pillager", 2.0, 2, False), ("zombie", 12.0, 2, False),
+    ("zombie", 2.0, 0, False), ("cow", 2.0, 0, False), ("blaze", 2.0, 0, True),
+    ("creeper", 2.0, 0, True), ("wither", 20.0, 0, True),
 ])
-def test_when_a_shield_is_worth_its_time(kind, distance, raised):
-    target = {"id": 7, "type": f"minecraft:{kind}", "distance": distance,
-              "position": {"x": distance, "y": 64, "z": 0}}
-    state = {"health": 20.0, "block_position": {"x": 0, "y": 64, "z": 0}}
-    assert combat_melee.shield_worthwhile(target, state, distance) is raised
+def test_when_a_shield_is_worth_its_time(kind, distance, failures, raised):
+    target = {"id": 7, "type": f"minecraft:{kind}", "distance": distance}
+    assert combat_melee.shield_worthwhile(target, distance, failures) is raised
+
+
+def test_a_shooter_that_cannot_be_reached_meets_a_shield(monkeypatch):
+    duel = Duel(monkeypatch, "skeleton", health=20.0, distance=6.0, hit=0.0)
+    walks = []
+
+    def walk(*_args, **_kwargs):
+        walks.append("use_item" in duel.routes)
+        duel.advance(2.0)
+        return False
+
+    monkeypatch.setattr(combat, "goto", walk)
+    assert not duel.fight()
+    assert walks[:2] == [False, True]  # close in once; behind the shield after that
