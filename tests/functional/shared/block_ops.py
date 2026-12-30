@@ -17,7 +17,7 @@ Key functions:
 """
 
 import time
-from typing import Dict, List, Optional, Set, Tuple, Union
+from typing import Dict, Iterator, List, Optional, Set, Tuple, Union
 
 from baritone_client.common.inventory import select_item
 from tests.utils.mc_harness.waits import cancel_pathing, wait_for_pathing_stop, wait_for_position_stable
@@ -161,9 +161,13 @@ def find_stand_positions(
     y: Union[int, float],
     z: Union[int, float],
     radius: int = 3,
-) -> List[Tuple[int, int, int]]:
-    """Find candidate standing positions near coordinates ordered by preference."""
-    candidates = []
+) -> Iterator[Tuple[int, int, int]]:
+    """Yield standing positions near coordinates, best first, reading blocks lazily.
+
+    Radius 3 covers about 190 positions of three block reads each. Reading them
+    all before the first step cost live A1 80 seconds per placement
+    (2026-12-29), although the first candidate nearly always works.
+    """
     offsets = []
     for dy in (0, 1, -1, 2):  # Try standing a bit higher too
         for dx in range(-radius, radius + 1):
@@ -179,19 +183,14 @@ def find_stand_positions(
     for dx, dy, dz in offsets:
         sx, sy, sz = int(x + dx), int(y + dy), int(z + dz)
         block_at = block_id_at(ctx, sx, sy, sz)
-        block_above = block_id_at(ctx, sx, sy + 1, sz)
+        if is_liquid(block_at) or not _is_standable_air_or_cover(block_at):
+            continue
         block_below = block_id_at(ctx, sx, sy - 1, sz)
-
-        if is_liquid(block_at) or is_liquid(block_below):
+        if is_liquid(block_below) or "air" in block_below:
             continue
-        if not _is_standable_air_or_cover(block_at):
+        if not _is_standable_air_or_cover(block_id_at(ctx, sx, sy + 1, sz)):
             continue
-        if not _is_standable_air_or_cover(block_above):
-            continue
-        if "air" in block_below:
-            continue
-        candidates.append((sx, sy, sz))
-    return candidates
+        yield sx, sy, sz
 
 
 def find_stand_pos(ctx, x: Union[int, float], y: Union[int, float], z: Union[int, float], radius: int = 3) -> Tuple[int, int, int]:
@@ -207,10 +206,18 @@ def find_stand_pos(ctx, x: Union[int, float], y: Union[int, float], z: Union[int
     Returns:
         Tuple of (x, y, z) coordinates for standing.
     """
-    candidates = find_stand_positions(ctx, x, y, z, radius=radius)
-    if candidates:
-        return candidates[0]
-    return (int(x) + 2, int(y), int(z))  # Fallback
+    fallback = (int(x) + 2, int(y), int(z))
+    return next(iter(find_stand_positions(ctx, x, y, z, radius=radius)), fallback)
+
+
+def _move_candidates(ctx, x, y, z):
+    """Stands within 3 blocks, or one wider guess when there are none."""
+    found = False
+    for position in find_stand_positions(ctx, x, y, z, radius=3):
+        found = True
+        yield position
+    if not found:
+        yield find_stand_pos(ctx, x, y, z, radius=5)
 
 
 def find_place_pos_near(ctx, x: Union[int, float], y: Union[int, float], z: Union[int, float],
@@ -384,12 +391,8 @@ def move_near(
     if not force_reposition and in_range(ctx, x, y, z, max_dist=4.5):
         return True
 
-    stand_candidates = find_stand_positions(ctx, x, y, z, radius=3)
-    if not stand_candidates:
-        stand_candidates = [find_stand_pos(ctx, x, y, z, radius=5)]
-
     stationary_failures = 0
-    for idx, (stand_x, stand_y, stand_z) in enumerate(stand_candidates, start=1):
+    for idx, (stand_x, stand_y, stand_z) in enumerate(_move_candidates(ctx, x, y, z), start=1):
         # A corpse cannot move, but every candidate still burns its full goto
         # timeout before "failing". Live blocker: Bot07/Bot08 died mid-loop and
         # ground through all 41 candidates -- minutes of nothing -- instead of
@@ -399,7 +402,7 @@ def move_near(
             if hasattr(ctx, "log_event"):
                 ctx.log_event(
                     f"Move aborted near {x},{y},{z}: player is dead "
-                    f"(candidate {idx}/{len(stand_candidates)})"
+                    f"(candidate {idx})"
                 )
             return False
         try:
@@ -431,7 +434,7 @@ def move_near(
             stationary_failures = stationary_failures + 1 if displacement < 0.5 else 0
         if hasattr(ctx, "log_event"):
             ctx.log_event(
-                f"Move candidate {idx}/{len(stand_candidates)} failed near {x},{y},{z}"
+                f"Move candidate {idx} failed near {x},{y},{z}"
             )
         cancel_pathing(ctx)
         if stationary_failures >= 3:

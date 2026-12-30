@@ -310,3 +310,58 @@ def test_harness_context_accepts_current_player_inventory_menu(monkeypatch):
 
     assert screen["type"] == "PlayerScreenHandler"
     assert context.client.command is command_facade
+
+
+class _Ground:
+    """Flat stone below y=64, with a count of the block reads."""
+
+    def __init__(self, blocks=()):
+        self.blocks, self.reads = dict(blocks), 0
+        self.client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
+
+    def get_block(self, x, y, z):
+        self.reads += 1
+        default = "minecraft:stone" if y < 64 else "minecraft:air"
+        return {"id": self.blocks.get((x, y, z), default)}
+
+    def get_state(self):
+        return {"health": 20.0}
+
+    def get_position(self):
+        return (20.0, 64.0, 20.0)
+
+    def log_event(self, _event):
+        pass
+
+
+def test_move_near_reads_only_the_blocks_it_needs(monkeypatch):
+    # Live A1 2026-12-29: every placement scanned about 576 blocks first.
+    from tests.functional.shared import block_ops
+
+    ctx, goals = _Ground(), []
+    monkeypatch.setattr(block_ops, "in_range", lambda _c, *_a, **_k: bool(goals))
+    monkeypatch.setattr("tests.utils.mc_harness.actions.do_goto",
+                        lambda _c, target, **_k: goals.append(target) or True)
+    assert block_ops.move_near(ctx, 5, 64, 5) is True
+    assert len(goals) == 1 and ctx.reads == 3
+
+
+def test_lazy_stands_match_the_full_rule(monkeypatch):
+    from tests.functional.shared import block_ops
+
+    blocks = {(3, 64, 5): "minecraft:stone", (7, 63, 5): "minecraft:water",
+              (5, 63, 3): "minecraft:air", (5, 65, 7): "minecraft:oak_planks",
+              (4, 64, 4): "minecraft:lava"}
+    stands = list(block_ops.find_stand_positions(_Ground(blocks), 5, 64, 5))
+    ground = [(x, z) for x, y, z in stands if y == 64]
+    assert not {(3, 5), (7, 5), (5, 3), (5, 7), (4, 4), (5, 5)} & set(ground)
+    assert len(ground) == 48 - 5
+    assert set(stands[:3]) <= {(x, 64, z) for x in (3, 4, 6, 7) for z in (3, 4, 6, 7)}
+
+
+def test_no_stand_falls_back_to_one_wider_guess():
+    from tests.functional.shared import block_ops
+
+    void = SimpleNamespace(get_block=lambda *_a: {"id": "minecraft:air"})
+    assert list(block_ops._move_candidates(void, 5, 64, 5)) == [(7, 64, 5)]
+    assert block_ops.find_stand_pos(_Ground(), 5, 64, 5)[1] == 64

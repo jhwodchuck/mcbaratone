@@ -12,11 +12,17 @@ share one implementation.
 
 from __future__ import annotations
 
+import time
+
 #: Kept for the table and chest that follow the shell.
 FURNISHING_PLANKS = 8
 #: The same reserve plus the planks a door is crafted from.
 FURNISHING_AND_DOOR_PLANKS = 18
 DOOR_PLANKS = 6
+#: One upkeep pass shares the controller with every other job. It stops here,
+#: and at dusk, and the next pass continues from what is standing.
+UPKEEP_PASS_SECONDS = 300.0
+UPKEEP_DAY_END = 11500
 
 
 def _planks(client) -> int:
@@ -60,4 +66,25 @@ def must_gather_stone(missing_floor: int, carried: int, required: int, upkeep: b
     return carried < required
 
 
-__all__ = ["must_gather_stone", "planks_ready"]
+def upkeep_limit(client, upkeep: bool):
+    """Return a check that turns true, and stays true, once a pass must end.
+
+    Live A1 (2026-12-29): slow placements kept the first repair outside for
+    fourteen minutes, past sunset. Nothing looked at the clock between blocks.
+    """
+    deadline = time.monotonic() + UPKEEP_PASS_SECONDS
+    over = False
+
+    def check() -> bool:
+        nonlocal over
+        if upkeep and not over:
+            clock = client.transport.dispatch("get_state", {}).get("world_time", 0)
+            over = time.monotonic() >= deadline or int(clock or 0) % 24000 >= UPKEEP_DAY_END
+            if over:
+                print("Good house repair: out of time, the next pass continues here.")
+        return over
+
+    return check
+
+
+__all__ = ["must_gather_stone", "planks_ready", "upkeep_limit"]

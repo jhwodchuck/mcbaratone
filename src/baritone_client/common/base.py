@@ -1561,11 +1561,9 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
         # before mining stone or gathering wood, not only after a placement
         # eventually notices the depleted margin.
         if not _has_build_survival_margin(client):
-            raise _BuildSurvivalHold(
-                "health or hunger is below the material-gathering margin"
-            )
+            raise _BuildSurvivalHold("health or hunger is below the material-gathering margin")
 
-        from .house_materials import must_gather_stone, planks_ready
+        from .house_materials import must_gather_stone, planks_ready, upkeep_limit
 
         # Cobble reserve covers the furnace after floor repair.
         required_cobblestone = len(missing_floor) + 8
@@ -1604,6 +1602,7 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
 
         repaired = 0
         failed = 0
+        out_of_time = upkeep_limit(client, upkeep)
 
         @contextlib.contextmanager
         def structure_guard():
@@ -1640,12 +1639,12 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
 
         def put(px, py, pz, role, material):
             nonlocal repaired, failed
+            if out_of_time():
+                return
             if _matches_house_role(_house_block_id(client, px, py, pz), role):
                 return
             if not _has_build_survival_margin(client):
-                raise _BuildSurvivalHold(
-                    "health or hunger fell below the construction margin"
-                )
+                raise _BuildSurvivalHold("health or hunger fell below the construction margin")
             if material is None:
                 failed += 1
                 return
@@ -1679,10 +1678,8 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
                         floor_material = alternate
                     put(tx, ty, tz, role, floor_material)
             if floor_budget < len(missing_floor):
-                print(
-                    "Good house incremental floor batch complete; "
-                    "remaining targets will resume next retry."
-                )
+                print("Good house incremental floor batch complete; "
+                      "remaining targets will resume next retry.")
                 return False
 
         # 2. Walls (Planks) - leave a 1x2 doorway in the north wall
@@ -1705,6 +1702,8 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
                 for tx, ty, tz, role in roof_targets:
                     put(tx, ty, tz, role, plank_material())
 
+        if out_of_time():
+            return False
         # 4. Door (doorway was left open; no mining needed)
         door_item = first_available_item(client, _ALL_DOORS) if not door_present else None
         if door_item is None:
