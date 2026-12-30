@@ -647,7 +647,8 @@ def reach_dry_surface(
         )
         if walkway_exit is not None:
             return walkway_exit
-        shore_exit = _swim_to_loaded_dry_shore(client, origin)
+        shore_exit = _swim_to_loaded_dry_shore(
+            client, block_position(client.transport.dispatch("get_state", {})))
         if shore_exit is not None:
             return shore_exit
         # Coordinate routes cannot make progress from this same aquatic cell

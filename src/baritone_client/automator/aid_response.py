@@ -188,7 +188,8 @@ def try_claim_clear_hostiles(
 
 
 def _hostiles(client: Any) -> list[dict[str, Any]]:
-    return list(scan_for_threats(client, radius=RESPONSE_HOSTILE_RADIUS, raise_on_error=True))
+    return list(scan_for_threats(
+        client, radius=RESPONSE_HOSTILE_RADIUS, raise_on_error=True, include_watched=True))
 
 
 def _record_cleared(state: Any, count: int) -> None:

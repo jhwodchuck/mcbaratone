@@ -232,3 +232,30 @@ def test_a_fight_that_drops_a_level_reports_that_it_stopped_the_route(monkeypatc
     monkeypatch.setattr(combat, "run_away", lambda *_a, **_k: pytest.fail("fled from a mob that left"))
     assert combat.defend_or_flee(world.client) is True  # callers resume a stopped route
     assert combat.defend_or_flee(world.client) is False
+
+
+def test_watching_a_mob_leaves_the_tool_in_hand():
+    # The defence ticks once a second; a sword swap restarts every dig.
+    world = _World(_cave_zombie())
+    for _ in range(3):
+        assert combat.defend_or_flee(world.client) is False
+    assert not {"select_slot", "get_inventory", "equip"} & set(world.calls)
+
+
+def test_a_hopping_mob_on_this_level_is_still_fought(monkeypatch):
+    slime = {"id": 7, "type": "minecraft:magma_cube", "health": 20.0, "distance": 6.0,
+             "position": {"x": 6, "y": 64.0, "z": 0}}
+    state = {"health": 20.0, "food_level": 20, "block_position": {"x": 0, "y": 64, "z": 0}}
+    heights, walks = iter([66.3, 66.6, 66.2]), []
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: {}))
+
+    def look(*_args, **_kwargs):
+        slime["position"]["y"] = next(heights, 64.0)
+        return {"player": state, "entities": [slime]}
+
+    monkeypatch.setattr(combat, "_get_combat_snapshot", look)
+    monkeypatch.setattr(combat, "equip_best_weapon", lambda *_a: True)
+    monkeypatch.setattr(combat, "goto", lambda *_a, **_k: walks.append(1) and False)
+    monkeypatch.setattr(combat.time, "sleep", lambda _s: None)
+    combat.safe_combat(client, 7, purpose="hostile_defense", target_metadata=slime, max_duration=2)
+    assert walks

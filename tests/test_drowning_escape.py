@@ -76,6 +76,7 @@ class Lake:
 
     Without a movement goal the bot sinks. ``#surface`` does nothing on a lake
     at sea level: Baritone looks for a block above, and there is only air.
+    Nor does a climb to a level above the water: there is no footing there.
     Breath lasts 15 s; after that 8 health, what the live bot had, lasts 4 s.
     """
 
@@ -121,7 +122,10 @@ class Lake:
             return {"found": [{"x": x, "y": y, "z": z} for (x, z), y in self.ground.items()]}
         if route in ("goal", "goto"):
             self.goal = "up" if route == "goal" else "shore"
-            self.first_move = self.first_move or self.now
+            if route == "goal" and payload["value"] > 62 and payload["value"] - self.y < 5:
+                self.goal = None
+            if self.goal:
+                self.first_move = self.first_move or self.now
         elif route == "cancel":
             self.goal = None
         return {}
@@ -144,10 +148,12 @@ def test_a_sinking_bot_swims_up_before_it_runs_out_of_breath(depth, bed):
 @pytest.mark.parametrize("options", [
     dict(timeout=12.0), dict(timeout=30.0, require_stable_support=True),
 ])
-def test_a_wide_shallow_lake_without_a_shore_is_survived(options):
+@pytest.mark.parametrize("depth", [0, 2])
+def test_a_wide_shallow_lake_without_a_shore_is_survived(options, depth):
     # Hundreds of bed columns once used up the whole timeout, at a read each.
-    lake = Lake(0, bed=59, shore={}, half=30)
-    lake.rescue(**options)
+    lake = Lake(depth, bed=59, shore={}, half=30)
+    while lake.now < 60:
+        lake.rescue(**options)
     assert lake.first_move is not None and lake.first_move < 7.0
 
 
@@ -169,3 +175,29 @@ def test_the_shore_search_stops_at_its_deadline():
     candidates = surface_recovery._loaded_dry_shore_candidates(
         SimpleNamespace(transport=lake), (0, 59, 0), deadline=1.0, clock=lambda: lake.now)
     assert candidates == [] and lake.now <= 1.3
+
+
+@pytest.mark.parametrize("depth", [1, 2, 4, 7])
+def test_a_caller_that_needs_footing_still_breathes_first(depth):
+    lake = Lake(depth, bed=54)
+    while lake.x < 20 and lake.now < 60:
+        lake.rescue(timeout=30.0, require_stable_support=True)
+    assert lake.x >= 20 and lake.first_move < 5.0
+
+
+def test_a_search_from_the_bed_does_not_use_up_the_one_made_afloat():
+    # On a sloping bed every higher wet column ranks as land from below.
+    slope = {(x, z): 58 + min(3, (abs(x) + abs(z)) // 5) for x in range(-15, 16) for z in range(-15, 16)}
+    lake = Lake(3, shore={**slope, **Lake.SHORE})
+    real, lake.dispatch = lake.dispatch, None
+    failures = iter([True] * 2)
+
+    def flaky(route, payload, timeout=None):
+        if route == "get_block" and lake.first_move is None and next(failures, False):
+            raise RuntimeError("bridge read failed")
+        return real(route, payload)
+
+    lake.dispatch = flaky
+    while lake.x < 20 and lake.now < 40:
+        lake.rescue(timeout=30.0, require_stable_support=True)
+    assert lake.x >= 20

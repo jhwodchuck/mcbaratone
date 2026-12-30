@@ -1359,9 +1359,9 @@ def _choose_supervised_defense(
     health: float,
     armor_count: int,
     runtime: DefenseRuntime,
-    snapshot=None,
+    snapshot=None, state=None,
 ):
-    """Check mining alerts before changing equipment for a fight."""
+    """Check mining alerts and other levels before changing equipment for a fight."""
     has_weapon = shielded_blaze = False
     if assessments:
         from .mining_defense import mining_alert
@@ -1370,6 +1370,8 @@ def _choose_supervised_defense(
             return alert, False
         primary = assessments[0]
         urgent = [item for item in assessments if item.distance <= 10.0]
+        # Watched, not fought: keep the tool in hand. ``hold_alerts`` ends the engagement.
+        has_weapon = len(assessments) == 1 and off_level(primary.entity, state)
         shielded_blaze = (
             1 <= len(urgent) <= 2
             and all(item.entity_type == "blaze" for item in assessments)
@@ -1380,8 +1382,7 @@ def _choose_supervised_defense(
             and equip_expedition_shield(client)
         )
         if (
-            (health >= 16.0 or shielded_blaze)
-            and armor_count >= 3
+            not has_weapon and (health >= 16.0 or shielded_blaze) and armor_count >= 3
             and (primary.distance <= 10.0 or shielded_blaze)
             and (len(urgent) <= 1 or shielded_blaze)
             and (not primary.always_evade or shielded_blaze)
@@ -1475,7 +1476,7 @@ def defend_or_flee(
     )
     decision, shielded_blaze = _choose_supervised_defense(
         client, assessments, health=health, armor_count=armor_count,
-        runtime=runtime, snapshot=snapshot,
+        runtime=runtime, snapshot=snapshot, state=state,
     )
     from .buried_creeper import check_buried_creeper
     from .ranged_defense import shoot_instead_of_evading

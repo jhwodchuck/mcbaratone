@@ -332,11 +332,9 @@ def shield_worthwhile(target, distance, failed_approaches=0) -> bool:
     profile = _profile_for(kind)
     if kind in ("blaze", "end_crystal"):
         return True
-    if profile is None or profile.style == api.AttackStyle.MELEE:
-        return False
-    if profile.style == api.AttackStyle.RANGED:
+    if kind == "drowned" or profile is not None and profile.style == api.AttackStyle.RANGED:  # tridents
         return distance >= (4.5 if failed_approaches else CLOSE_IN_REACH)
-    return True
+    return profile is not None and profile.style != api.AttackStyle.MELEE
 
 
 @_mark_supervised_combat
@@ -373,6 +371,7 @@ def execute_safe_combat(
 
     started_at = time.time()
     approach_failures = 0
+    level_height, level_polls = None, 0
     while time.time() - started_at < max_duration:
         snapshot = api._get_combat_snapshot(
             client,
@@ -468,8 +467,15 @@ def execute_safe_combat(
             return finish("weapon_unavailable")
 
         if _defending(client, target) and off_level(target, state):
-            client.transport.dispatch("cancel", {})
-            return finish("target_off_level")
+            # A hop or a fall is not another level: wait for it to land.
+            height, level_polls = api.entity_position(target)[1], level_polls + 1
+            if level_polls >= 5 or level_height is not None and abs(height - level_height) < 0.05:
+                client.transport.dispatch("cancel", {})
+                return finish("target_off_level")
+            level_height = height
+            time.sleep(0.05)
+            continue
+        level_height, level_polls = None, 0
 
         shielding["active"] = (shield_worthwhile(target, distance, approach_failures)
                                and _prepare_combat_shield(client, target, state, shield))

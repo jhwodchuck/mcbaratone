@@ -94,6 +94,7 @@ def test_a_blaze_still_meets_a_raised_shield(monkeypatch):
 @pytest.mark.parametrize("kind,distance,failures,raised", [
     ("skeleton", 12.0, 0, True), ("skeleton", 8.0, 0, True), ("skeleton", 6.0, 0, False),
     ("skeleton", 6.0, 1, True), ("pillager", 2.0, 2, False), ("zombie", 12.0, 2, False),
+    ("drowned", 9.0, 0, True), ("drowned", 6.0, 1, True), ("drowned", 2.0, 0, False),
     ("zombie", 2.0, 0, False), ("cow", 2.0, 0, False), ("blaze", 2.0, 0, True),
     ("creeper", 2.0, 0, True), ("wither", 20.0, 0, True),
 ])
