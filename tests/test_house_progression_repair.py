@@ -1,0 +1,207 @@
+"""A damaged house gets repaired while progression holds the schedule."""
+from dataclasses import replace
+from types import SimpleNamespace
+import time
+
+import pytest
+
+from baritone_client.automator import adaptive_scheduler as adaptive, gameplay_plan as plan
+from baritone_client.automator import gear_recycling
+from baritone_client.automator import house_upkeep, local_upkeep, unlock_recovery, yard_light
+from baritone_client.automator.local_opportunity import OpportunityKind as Kind
+from baritone_client.automator.state_manager import Phase
+from baritone_client.common import base
+
+ORIGIN = (10, 64, 20)
+DOOR = (13, 65, 20)
+NOW = 1_000_000
+
+
+@pytest.fixture
+def home(monkeypatch):
+    monkeypatch.setattr(yard_light, "due", lambda *_: False)
+    state = SimpleNamespace(custom_data={
+        "base_location": [10, 64, 20],
+        "structures": {"starter_house": {"origin": list(ORIGIN)}},
+    })
+    signals = adaptive.GameSignals(observed=True, entities_observed=True, food=20, health=20,
+                                   dimension="minecraft:overworld", position=(12, 64, 20),
+                                   world_time=24000 * 9 + 3000, free_pack_slots=12,
+                                   inventory={"minecraft:bread": 42, "minecraft:oak_planks": 64})
+    return state, signals
+
+
+def choose(state, signals, now=NOW, ready=True):
+    return local_upkeep.production_due(state, signals, now, lambda *_: ready, None)
+
+
+def is_repair(job):
+    return (job is not None and job.kind is Kind.HOUSE_UPKEEP
+            and house_upkeep.job_options(job.target_item) == {})
+
+
+def test_progression_turn_offers_the_house_repair(home):
+    state, signals = home
+    assert is_repair(choose(state, signals))
+    assert choose(state, signals, ready=False) is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(world_time=24000 * 9 + 9000), dict(world_time=-1), dict(health=11), dict(nearby_hostiles=1),
+    dict(position=(150, 64, 20)), dict(inventory={"minecraft:bread": 42}),
+])
+def test_no_repair_when_late_unsafe_away_or_without_planks(home, change):
+    state, signals = home
+    assert choose(state, replace(signals, **change)) is None
+
+
+def test_a_recently_verified_house_is_left_alone_until_the_next_check(home):
+    state, signals = home
+    house_upkeep._mark_house_repaired(state)
+    assert choose(state, signals) is None
+    house = state.custom_data["structures"]["starter_house"]
+    house["structure_checked_at"] -= house_upkeep.HOUSE_STRUCTURE_RECHECK_INTERVAL + 1
+    assert is_repair(choose(state, signals))
+
+
+def test_yard_audit_and_repair_alternate(home, monkeypatch):
+    state, signals = home
+    monkeypatch.setattr(yard_light, "due", lambda *_: True)
+    assert is_repair(choose(state, signals))
+    history = state.custom_data.setdefault("adaptive_scheduler", {}).setdefault("opportunities", {})
+    history["house_upkeep"] = {"target": list(ORIGIN)}
+    assert choose(state, signals).target_item == "yard_light"
+    history["house_upkeep"] = {"target": "yard_light"}
+    assert is_repair(choose(state, signals))
+
+
+def test_repair_fills_an_idle_unlock_delay(home, monkeypatch):
+    state, signals = home
+    monkeypatch.setattr(unlock_recovery.pack_upkeep, "select_pack_opportunity", lambda *_: None)
+    monkeypatch.setattr(gear_recycling, "select_gear_recycling", lambda *_: None)
+    monkeypatch.setattr(unlock_recovery, "_pending", lambda *_: False)
+    turn = plan.TurnPlan(Phase.WORLD_UNLOCK, "unlock_recovery", "retry in 200s",
+                         frozenset({Kind.PACK_UPKEEP, Kind.HOUSE_UPKEEP}))
+
+    def pick(turn):
+        return unlock_recovery.choose(None, state, signals, NOW, lambda *_: True, None, turn)
+
+    assert is_repair(pick(turn))
+    assert pick(replace(turn, hold="")) is None
+
+
+@pytest.mark.parametrize("after,waits", [(120, True), (150, False)])
+def test_only_a_fruitless_pass_waits_half_an_hour(home, monkeypatch, after, waits):
+    state, signals = home
+    built = []
+
+    def progress(*_):
+        shell = (after if built else 120) - 98
+        return {"floor": 49, "shell": shell, "roof": 49, "floor_total": 49, "shell_total": 70,
+                "roof_total": 49, "door_present": False}
+
+    monkeypatch.setattr(base, "summarize_house_progress", progress)
+    monkeypatch.setattr(base, "build_good_house", lambda *_: built.append(1) and False)
+    monkeypatch.setattr("baritone_client.common.navigation.goto", lambda *_a, **_k: True)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
+    success, *_ = house_upkeep.run_house_upkeep(client, state)
+    assert success is not waits
+    now = time.time()
+    assert (choose(state, signals, now) is None) is waits
+    assert is_repair(choose(state, signals, now + house_upkeep.HOUSE_STRUCTURE_RECHECK_INTERVAL + 1))
+
+
+class Site:
+    """A house with holes, a real inventory count and no way to gather or craft."""
+
+    def __init__(self, monkeypatch, holes, inventory, door=False):
+        self.inventory = dict(inventory)
+        self.blocks = {(x, y, z): "minecraft:cobblestone" if role == "floor" else "minecraft:oak_planks"
+                       for x, y, z, role in base._good_house_plan(*ORIGIN)}
+        for role, count in holes.items():
+            cells = [(x, y, z) for x, y, z, r in base._good_house_plan(*ORIGIN) if r == role]
+            for cell in cells[:count]:
+                self.blocks.pop(cell)
+        if door:
+            self.blocks[DOOR] = "minecraft:oak_door"
+        self.calls = []
+        self.client = SimpleNamespace(transport=SimpleNamespace(dispatch=self.dispatch))
+        monkeypatch.setattr(base, "count_item", lambda _c, item: self.inventory.get(item, 0))
+        monkeypatch.setattr(base, "robust_place", self.place)
+        monkeypatch.setattr(base, "_place_north_wall_door",
+                            lambda _c, x, y, z, item: self.place(_c, x, y, z, item))
+        monkeypatch.setattr(base, "wait_for_safe_daylight", lambda *_a, **_k: True)
+        monkeypatch.setattr("baritone_client.common.harness_ops.move_near", lambda *_a, **_k: True)
+        monkeypatch.setattr(base, "craft", self.log("craft"))
+        monkeypatch.setattr("baritone_client.common.resources.gather_wood", self.log("wood"))
+        monkeypatch.setattr("baritone_client.common.resources.gather_stone", self.log("stone"))
+
+    def log(self, name):
+        return lambda *_a, **_k: self.calls.append(name) and False
+
+    def dispatch(self, command, payload):
+        if command == "get_block":
+            return {"id": self.blocks.get((payload["x"], payload["y"], payload["z"]), "minecraft:air")}
+        return {"world_time": 1000} if command == "get_state" else {}
+
+    def place(self, _client, x, y, z, item):
+        if self.inventory.get(item, 0) <= 0:
+            return False
+        self.inventory[item] -= 1
+        self.blocks[(x, y, z)] = item
+        return True
+
+    def build(self):
+        return base.build_good_house(self.client, *ORIGIN)
+
+    def holes(self):
+        return sum(1 for x, y, z, role in base._good_house_plan(*ORIGIN)
+                   if not base._matches_house_role(self.blocks.get((x, y, z), ""), role))
+
+
+def test_carried_door_and_planks_finish_a_blown_open_house(monkeypatch):
+    # The live case: 68 planks were demanded although a door was carried, and
+    # the full pack could not craft the last four.
+    site = Site(monkeypatch, {"floor": 4, "shell": 39, "roof": 11},
+                {"minecraft:oak_planks": 64, "minecraft:oak_door": 17, "minecraft:cobblestone": 67,
+                 "minecraft:birch_log": 10})
+    assert site.build()
+    assert site.calls == [] and site.holes() == 0
+    assert site.blocks[DOOR] == "minecraft:oak_door"
+
+
+def test_repair_spends_what_is_carried_before_gathering(monkeypatch):
+    site = Site(monkeypatch, {"shell": 30}, {"minecraft:oak_planks": 12, "minecraft:oak_door": 1})
+    assert not site.build()
+    assert site.calls == [] and site.holes() == 30 - 12
+
+
+def test_a_short_floor_batch_uses_carried_stone_and_leaves_walls_for_later(monkeypatch):
+    site = Site(monkeypatch, {"floor": 5, "shell": 30},
+                {"minecraft:oak_planks": 12, "minecraft:oak_door": 1, "minecraft:cobblestone": 3})
+    assert not site.build()
+    assert site.calls == [] and site.holes() == 35 - 3
+
+
+@pytest.mark.parametrize("inventory,holes,expected", [
+    ({"minecraft:oak_door": 1, "minecraft:cobblestone": 64}, {"shell": 5}, "wood"),
+    ({"minecraft:oak_planks": 5, "minecraft:cobblestone": 64}, {}, "wood"),
+    ({"minecraft:oak_planks": 64, "minecraft:oak_door": 1}, {"floor": 2}, "stone"),
+])
+def test_repair_still_gathers_when_nothing_fits_the_hole(monkeypatch, inventory, holes, expected):
+    site = Site(monkeypatch, holes, inventory)
+    assert not site.build()
+    assert site.calls == [expected]
+
+
+def test_a_new_house_waits_for_its_full_material_list(monkeypatch):
+    site = Site(monkeypatch, {"floor": 49, "shell": 70, "roof": 49},
+                {"minecraft:oak_planks": 64, "minecraft:cobblestone": 64})
+    assert not site.build()
+    assert site.calls == ["wood"] and site.holes() == 168
+
+
+def test_a_missing_door_alone_needs_no_planks_when_one_is_carried(monkeypatch):
+    site = Site(monkeypatch, {}, {"minecraft:oak_door": 1})
+    assert site.build()
+    assert site.calls == []

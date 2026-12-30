@@ -1564,24 +1564,18 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
                 "health or hunger is below the material-gathering margin"
             )
 
-        # Keep enough in hand for the missing shell plus a table, door, and
-        # chest.  Cobble reserve covers the furnace after floor repair.
-        required_planks = len(missing_shell) + (18 if not door_present else 8)
-        required_cobblestone = len(missing_floor) + 8
+        from .house_materials import must_gather_stone, planks_ready
 
-        # Material check (any plank type counts)
-        total_planks = sum(count_item(client, p) for p in _ALL_PLANKS)
-        if total_planks < required_planks:
-            if not _prepare_house_planks(client, required_planks):
-                return False
-            total_planks = sum(count_item(client, p) for p in _ALL_PLANKS)
-        if total_planks < required_planks:
-            print(f"Good house needs {required_planks} planks; only {total_planks} available")
+        # Cobble reserve covers the furnace after floor repair.
+        required_cobblestone = len(missing_floor) + 8
+        repairing = bool(repair_in_progress)
+        if not planks_ready(client, len(missing_shell), door_present, repairing):
             return False
 
         available_cobblestone = count_item(client, "minecraft:cobblestone")
         available_deepslate = count_item(client, "minecraft:cobbled_deepslate")
-        if available_cobblestone + available_deepslate < required_cobblestone:
+        if must_gather_stone(len(missing_floor), available_cobblestone + available_deepslate,
+                             required_cobblestone, repairing):
             print("Gathering stone for good house...")
             from .resources import gather_stone
             gather_stone(client, count=required_cobblestone)
