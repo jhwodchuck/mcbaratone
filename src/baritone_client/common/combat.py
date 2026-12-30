@@ -42,6 +42,7 @@ from ..core.exceptions import TransportError
 from .defense_evidence import snapshot_skipped_count as _snapshot_skipped_count
 from .nether_safety import has_night
 from .ranged_defense import open_hunt_with_arrows
+from .standoff import hold_alerts, off_level, without_watched
 from .defense import (
     AttackStyle,
     DefenseDecision,
@@ -1129,19 +1130,17 @@ def scan_for_threats(
     *,
     raise_on_error: bool = False,
     player_state: Optional[Dict] = None,
+    include_watched: bool = False,
 ) -> List[Dict]:
-    """Return active hostile entities ordered by assessed danger.
+    """Return active hostiles, most dangerous first, ranked by ``common.defense``.
 
-    The return type remains a list of bridge entity dictionaries for existing
-    callers.  Classification and ordering come from the canonical policy in
-    :mod:`baritone_client.common.defense`.
+    A lone mob the defence leaves on another level needs ``include_watched``.
     """
-    nearby = get_nearby_entities(
-        client,
-        radius,
-        raise_on_error=raise_on_error,
-    )
-    return [item.entity for item in assess_threats(nearby, player_state)]
+    nearby = get_nearby_entities(client, radius, raise_on_error=raise_on_error)
+    threats = assess_threats(nearby, player_state)
+    if not include_watched:
+        threats = without_watched(client, threats, player_state)
+    return [item.entity for item in threats]
 
 
 def _get_combat_snapshot(client, radius: int = 16) -> Optional[Dict]:
@@ -1360,9 +1359,9 @@ def _choose_supervised_defense(
     health: float,
     armor_count: int,
     runtime: DefenseRuntime,
-    snapshot=None,
+    snapshot=None, state=None,
 ):
-    """Check mining alerts before changing equipment for a fight."""
+    """Check mining alerts and other levels before changing equipment for a fight."""
     has_weapon = shielded_blaze = False
     if assessments:
         from .mining_defense import mining_alert
@@ -1371,6 +1370,8 @@ def _choose_supervised_defense(
             return alert, False
         primary = assessments[0]
         urgent = [item for item in assessments if item.distance <= 10.0]
+        # Watched, not fought: keep the tool in hand. ``hold_alerts`` ends the engagement.
+        has_weapon = len(urgent) == len(assessments) == 1 and off_level(primary.entity, state)
         shielded_blaze = (
             1 <= len(urgent) <= 2
             and all(item.entity_type == "blaze" for item in assessments)
@@ -1381,8 +1382,7 @@ def _choose_supervised_defense(
             and equip_expedition_shield(client)
         )
         if (
-            (health >= 16.0 or shielded_blaze)
-            and armor_count >= 3
+            not has_weapon and (health >= 16.0 or shielded_blaze) and armor_count >= 3
             and (primary.distance <= 10.0 or shielded_blaze)
             and (len(urgent) <= 1 or shielded_blaze)
             and (not primary.always_evade or shielded_blaze)
@@ -1455,7 +1455,7 @@ def defend_or_flee(
             threats = scan_for_threats(
                 client,
                 raise_on_error=True,
-                player_state=state,
+                player_state=state, include_watched=True,
             )
     except TypeError:
         # Keep callers/tests that inject the old one-argument scanner working.
@@ -1476,9 +1476,8 @@ def defend_or_flee(
     )
     decision, shielded_blaze = _choose_supervised_defense(
         client, assessments, health=health, armor_count=armor_count,
-        runtime=runtime, snapshot=snapshot,
+        runtime=runtime, snapshot=snapshot, state=state,
     )
-    from .standoff import hold_alerts
     from .buried_creeper import check_buried_creeper
     from .ranged_defense import shoot_instead_of_evading
     decision = hold_alerts(client, decision, state, assessments)
@@ -1582,6 +1581,8 @@ def defend_or_flee(
             if (pearl_watch_guard.incidental(client, latest, updated, target=primary.entity)
                     or tunnel_guard.incidental(client, latest, updated, primary.entity)):
                 return False
+            if len(updated) == 1 and off_level(updated[0].entity, latest["player"]):
+                return True  # let it go; the caller's route was already stopped
             if updated:
                 escape_target = updated[0].entity
         escaped = run_away(client, escape_target)

@@ -8,6 +8,7 @@ from ..common.combat import get_nearby_entities
 from ..common.combat_action import exclusive_combat_action
 from ..common.container_reads import _stand_block, approach_container, remember_access
 from ..common.defense import assess_threats
+from ..common.standoff import without_watched
 from ..common.food_supply import _base_anchor
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ..observability import emit_diagnostic
@@ -163,8 +164,8 @@ def safe(client, anchor):
             and live.get("world_time", 12000) % 24000 < 12000
             and live.get("health", 0) >= 16 and live.get("food_level", 0) >= 14
             and _at_home([live["block_position"][a] for a in "xyz"], anchor), "unsafe_or_away")
-    require(not assess_threats(get_nearby_entities(client, radius=12, raise_on_error=True), live),
-            "nearby_threat")
+    threats = assess_threats(get_nearby_entities(client, radius=12, raise_on_error=True), live)
+    require(not without_watched(client, threats, live), "nearby_threat")
 
 
 def refresh(client, screen, kind):

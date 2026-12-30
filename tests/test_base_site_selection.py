@@ -157,7 +157,7 @@ def test_breathing_air_budget_includes_preliminary_shore_attempt(monkeypatch):
         "_start_loaded_column_ascent",
         lambda *_args, **_kwargs: False,
     )
-    clock_values = iter((0.0, 6.0)).__next__
+    clock_values = iter((0.0,))
 
     class Transport:
         def dispatch(self, route, payload):
@@ -170,7 +170,7 @@ def test_breathing_air_budget_includes_preliminary_shore_attempt(monkeypatch):
         timeout=5.0,
         ensure_alive=lambda *_args: None,
         sleep=lambda _seconds: None,
-        clock=clock_values,
+        clock=lambda: next(clock_values, 6.0),
     )
     assert calls and calls[0]["timeout"] == 5.0
     assert calls[0]["deadline"] == 5.0
@@ -195,10 +195,13 @@ def test_breathing_air_does_not_claim_success_with_zero_oxygen(monkeypatch):
         )
     )
 
+    last = {"block_position": {"x": 0, "y": 64, "z": 0}, "oxygen": 0}
+    clock = iter((0.0, 0.5, 1.0, 1.5))
+
     class Transport:
         def dispatch(self, route, payload):
             if route == "get_state":
-                return next(states)
+                return next(states, last)
             if route == "get_block":
                 return {"id": "minecraft:air"}
             return {}
@@ -208,7 +211,7 @@ def test_breathing_air_does_not_claim_success_with_zero_oxygen(monkeypatch):
         timeout=5.0,
         ensure_alive=lambda *_args: None,
         sleep=lambda _seconds: None,
-        clock=iter((0.0, 0.5, 5.0)).__next__,
+        clock=lambda: next(clock, 5.0),
     )
 
 
@@ -281,7 +284,7 @@ def test_dry_surface_uses_expected_y_ascent_before_horizontal_candidates(
     assert ("chat", {"message": "#surface"}) not in transport.calls
 
 
-def test_loaded_breathing_ascent_falls_back_to_surface_when_stalled():
+def test_vertical_progress_keeps_a_loaded_ascent_going():
     class Transport:
         def __init__(self):
             self.calls = []
@@ -297,7 +300,7 @@ def test_loaded_breathing_ascent_falls_back_to_surface_when_stalled():
         def dispatch(self, route, payload):
             self.calls.append((route, payload))
             if route == "get_state":
-                return next(self.states)
+                return next(self.states, {"block_position": {"x": 4, "y": 62, "z": 4}})
             if route == "get_block":
                 return {
                     "id": (
@@ -309,15 +312,18 @@ def test_loaded_breathing_ascent_falls_back_to_surface_when_stalled():
             return {}
 
     transport = Transport()
-    clock_values = iter((0.0, 0.5, 3.1, 4.0))
-    clock = lambda: next(clock_values, 4.0)
+    now = [0.0]
+
+    def pause(seconds):
+        # Each poll takes 1.6 s: the third one is past the first 3 s window.
+        now[0] += 1.6 if seconds == 0.5 else seconds
 
     assert surface_recovery.reach_breathing_air(
         SimpleNamespace(transport=transport),
         timeout=10.0,
         ensure_alive=lambda *_args: None,
-        sleep=lambda _seconds: None,
-        clock=clock,
+        sleep=pause,
+        clock=lambda: now[0],
     )
     assert ("goal", {"type": "yLevel", "value": 62}) in transport.calls
     # Reaching y=61 resets the ascent progress window; the fallback must not
@@ -331,7 +337,7 @@ def test_breathing_air_reaches_loaded_shore_before_sinking(monkeypatch):
             self.calls = []
             self.states = iter(
                 (
-                    {"block_position": {"x": 4, "y": 60, "z": 4}},
+                    {"block_position": {"x": 4, "y": 60, "z": 4}, "eyes_in_water": False},
                 )
             )
 
@@ -362,7 +368,7 @@ def test_breathing_air_reaches_loaded_shore_before_sinking(monkeypatch):
         timeout=10.0,
         ensure_alive=lambda *_args: None,
         sleep=lambda _seconds: None,
-        clock=iter((0.0, 0.5)).__next__,
+        clock=lambda clock=iter((0.0, 0.5)): next(clock, 0.5),
     )
     assert shore_origins == [(4, 60, 4)]
 
@@ -431,7 +437,7 @@ def test_stable_surface_recovery_continues_past_air_over_water(monkeypatch):
         def dispatch(self, route, payload):
             self.calls.append((route, payload))
             if route == "get_state":
-                return next(self.states)
+                return next(self.states, {"block_position": {"x": -430, "y": 12, "z": 14}})
             if route == "get_block":
                 x, y = int(payload["x"]), int(payload["y"])
                 if x == -437 and y == 7:
@@ -453,13 +459,18 @@ def test_stable_surface_recovery_continues_past_air_over_water(monkeypatch):
         lambda *_args, **_kwargs: True,
     )
 
+    now = [0.0]
+
+    def pause(seconds):
+        now[0] += 7.5 if seconds == 0.5 else seconds  # one poll outlasts the 7 s window
+
     assert surface_recovery.reach_breathing_air(
         SimpleNamespace(transport=transport),
         timeout=20.0,
         ensure_alive=lambda *_args: None,
         require_stable_support=True,
-        sleep=lambda _seconds: None,
-        clock=iter((0.0, 0.5, 11.0, 13.0)).__next__,
+        sleep=pause,
+        clock=lambda: now[0],
     )
     assert ("chat", {"message": "#surface"}) in transport.calls
 

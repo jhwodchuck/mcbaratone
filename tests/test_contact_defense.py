@@ -66,22 +66,6 @@ def test_death_wins(fight):
         fight.run()
 
 
-@pytest.mark.parametrize("kind", ["spider", "zombie"])
-def test_first_swing_then_shield_against_lone_contact(fight, monkeypatch, kind):
-    fight.mob["type"] = "minecraft:" + kind
-    fight.frame.update(entities=[fight.mob], count=1)
-    monkeypatch.setattr(combat_melee.time, "sleep", lambda *_: None)
-
-    def shield(*args):
-        fight.calls.append("shield")
-        fight.mob["health"] = 0
-        return False
-
-    monkeypatch.setattr(combat_melee, "_prepare_combat_shield", shield)
-    assert combat.safe_combat(fight.client, 8, purpose="hostile_defense", target_metadata=fight.mob)
-    assert [v for v in fight.calls if v in (8, "shield")][:2] == [8, "shield"]
-
-
 def test_one_counter_per_encounter(fight):
     assert fight.run()
     assert not fight.run()
@@ -102,26 +86,6 @@ def test_strike_error(fight, monkeypatch, error):
     else:
         assert not fight.run()
         assert fight.calls == ["strike_error"]
-
-
-@pytest.mark.parametrize("other, stationary, expected", [
-    ("zombie", True, True), ("spider", True, True), ("zombie", False, False),
-    ("skeleton", True, False), ("creeper", True, False),
-])
-def test_swarm_opening_only_when_cornered(fight, other, stationary, expected):
-    from baritone_client.common.combat_intent import CombatIntent, combat_intent
-    from baritone_client.common.stationary_defense import fight_without_pursuit
-
-    fight.bomb.update(type="minecraft:" + other, is_aggressive=True, can_see_player=True,
-                      distance=2, position=dict(x=2, y=80, z=0))
-    with combat_intent(fight.client, CombatIntent.for_target(8, purpose="hostile_defense")):
-        def ready(client, target):
-            return policy.strike_first(client, fight.frame, target)
-
-        if stationary:
-            assert fight_without_pursuit(fight.client, ready, fight.mob) is expected
-        else:
-            assert ready(fight.client, fight.mob) is expected
 
 
 @pytest.mark.parametrize("wrapped", [True, False])

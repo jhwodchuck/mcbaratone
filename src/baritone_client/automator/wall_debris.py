@@ -8,6 +8,7 @@ from ..common.combat_action import exclusive_combat_action
 from ..common.defense import assess_threats, normalize_entity_type
 from ..common.path_lighting import INTERRUPTS, _read
 from ..common.path_traffic import walking_cell
+from ..common.standoff import without_watched
 from ..common.tunnel_travel_defense import _snapshot_failure
 from ..inventory_evidence import observed_free_slots
 from ..observability import emit_diagnostic
@@ -91,7 +92,8 @@ def safe_stand(client, bounds):
         raise ValueError(STOP)
     player = frame["player"]
     if (not _idle(player) or not _day(player) or player.get("is_on_ground") is not True
-            or _point(player["block_position"]) != here or assess_threats(frame["entities"], player)
+            or _point(player["block_position"]) != here
+            or without_watched(client, assess_threats(frame["entities"], player), player)
             or any(normalize_entity_type(e["type"]) == "player" for e in frame["entities"])):
         raise ValueError(STOP)
     return here

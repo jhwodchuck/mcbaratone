@@ -55,7 +55,7 @@ def night_is_over_or_harmless(client: Any, day_time: int) -> bool:
     from .combat import scan_for_threats
 
     try:
-        threats = scan_for_threats(client, radius=PEACEFUL_SCAN_RADIUS)
+        threats = scan_for_threats(client, radius=PEACEFUL_SCAN_RADIUS, include_watched=True)
     except Exception:
         setattr(client, _SWEEPS, 0)
         return False

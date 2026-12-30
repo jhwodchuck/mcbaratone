@@ -4,7 +4,7 @@ import math
 
 from .airborne_threat_confirmation import _complete, _number, _vector
 from .defense import assess_threats
-from .combat_intent import current_combat_intent, exclude_authorized_threats
+from .combat_intent import exclude_authorized_threats
 from .tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ..observability import emit_diagnostic
 
@@ -32,24 +32,6 @@ def _contact(mob, player):
             and 0 < (_number(mob.get("health")) or 0)
             and 0 <= mob["distance"] <= 2.8
             and abs(math.dist(_vector(player["position"]), _vector(mob["position"])) - mob["distance"]) < .15)
-
-
-def strike_first(client, frame, target):
-    """One opening hit while ready, before a long shield pulse."""
-    intent = current_combat_intent(client)
-    if (not intent or intent.purpose != "hostile_defense" or not intent.authorizes(target)
-            or not _valid(frame) or not _contact(target, frame["player"])):
-        return False
-    threats = assess_threats(frame["entities"], frame["player"])
-    if len(threats) == 1:
-        return threats[0].entity["id"] == target["id"]
-    from .stationary_defense import stationary_defense_active
-
-    # After a failed escape, take the ready swing against the original mob.
-    # Do not extend the exception to a shooter, explosive or unknown threat.
-    return (stationary_defense_active(client) and 2 <= len(threats) <= 3
-            and any(t.entity is target for t in threats)
-            and all(t.entity["type"] in CONTACT and not t.always_evade for t in threats))
 
 
 def _pair(frame, creeper, attacker):

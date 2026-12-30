@@ -9,6 +9,7 @@ import math
 from ..common import home_surface, inventory
 from ..common.combat_action import exclusive_combat_action
 from ..common.defense import assess_threats
+from ..common.standoff import without_watched
 from ..common.path_lighting import AIR, INTERRUPTS, TORCH, _read, block_light
 from ..common.tunnel_travel_defense import _finite_vector, _snapshot_failure
 from ..observability import emit_diagnostic
@@ -130,7 +131,7 @@ def _place(client, state, bounds, stand, target):
         x, y, z = target
         if (frame.get("radius") != 12 or _snapshot_failure(frame, stand, stand, None)
                 or wall_debris._point(frame["player"]["block_position"]) != stand
-                or assess_threats(frame["entities"], frame["player"])
+                or without_watched(client, assess_threats(frame["entities"], frame["player"]), frame["player"])
                 or any(e["type"] == "minecraft:player" or e["distance"] < 5
                        or math.hypot(e["position"]["x"] - x - .5, e["position"]["z"] - z - .5) < 2
                        for e in frame["entities"])

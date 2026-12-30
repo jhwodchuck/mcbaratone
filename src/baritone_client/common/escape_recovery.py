@@ -331,6 +331,7 @@ def run_away(
                 radius=16,
                 raise_on_error=True,
                 player_state=state,
+                include_watched=True,
             )
         except api.EntityQueryError:
             nearby = [threat]

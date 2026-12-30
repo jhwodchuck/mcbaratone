@@ -25,11 +25,15 @@ from typing import Any, Dict, Iterable, Optional, Set, Tuple
 STANDOFF_SECONDS = 180.0
 DRIFT = 2.0
 CLOSE = 5.0
+REACH = 4.5
+#: A melee mob farther above or below than this is left to come to the bot.
+LEVEL_RISE = 2.0
 #: A hostile out of sight this long is forgotten. The scheduler and the
 #: defence each see a different subset, and the scheduler alone may look only
 #: once a cycle, so absence from one call is no proof it left.
 FORGET_SECONDS = 300.0
 _KEY = "_standoff_tracker"
+_WATCH = "_off_level_watch"
 
 
 def _tracker(client: Any) -> Dict[str, Any]:
@@ -105,11 +109,71 @@ def hold_standoff_alert(client: Any, decision: Any, state: Any, assessments: Any
     return DefenseDecision(DefenseMode.ALERT, "hostiles standing off out of reach; watching", decision.primary)
 
 
+def off_level(entity: Any, state: Any) -> bool:
+    """Whether a melee mob out of reach is more than ``LEVEL_RISE`` above or below.
+
+    Live A1 2026-12-30: three deaths in thirty minutes began with the bot, at
+    full health, going after a zombie four or five blocks down in a cave below
+    the crop field. It arrived among more mobs, with no way out.
+
+    Drowned are never off level: they throw tridents from where they stand.
+    Nor is a mob without a profile: a new kind of archer would be one.
+    """
+    from .defense import AttackStyle, _profile_for, normalize_entity_type
+
+    there, here = _position(entity), _position((state or {}).get("block_position") or state)
+    if there is None or here is None or normalize_entity_type(entity.get("type")) == "drowned":
+        return False
+    # Read the profile, not the assessment: a mob that fell out of sight is no
+    # longer assessed as a threat, and following it is the same mistake.
+    profile = _profile_for(entity.get("type"))
+    try:
+        distance = float(entity.get("distance", math.inf))
+    except (TypeError, ValueError):
+        return False
+    return (profile is not None and profile.style == AttackStyle.MELEE
+            and distance >= REACH and abs(there[1] - here[1]) > LEVEL_RISE)
+
+
+def hold_off_level_alert(client: Any, decision: Any, state: Any, assessments: Any):
+    """Watch a lone melee mob on another level instead of going to it; it can come."""
+    from .defense import DefenseDecision, DefenseMode
+
+    threats, watched = list(assessments or ()), None
+    stalled = decision.mode is DefenseMode.EVADE and decision.reason.startswith("threat stalled")
+    if (len(threats) == 1 and (stalled or decision.mode in (DefenseMode.ENGAGE, DefenseMode.ALERT))
+            and off_level(threats[0].entity, state)):
+        watched = (_uid(threats[0]), dict((state or {}).get("block_position") or state))
+        if decision.mode is not DefenseMode.ALERT:
+            decision = DefenseDecision(
+                DefenseMode.ALERT, "hostile on another level; not chasing it", decision.primary)
+    try:
+        setattr(client, _WATCH, watched)
+    except (AttributeError, TypeError):
+        pass
+    return decision
+
+
+def without_watched(client: Any, threats: list, state: Any = None) -> list:
+    """Drop the one mob the defence chose to leave on another level.
+
+    It would otherwise hold off chests, shelter and every local job for as
+    long as it wanders in a cave below. It counts again the moment it is in
+    reach, on this level, joined by another, or judged differently.
+    """
+    watched = getattr(client, _WATCH, None)
+    if (isinstance(watched, tuple) and len(threats) == 1 and _uid(threats[0]) == watched[0]
+            and off_level(threats[0].entity, state or watched[1])):
+        return []
+    return threats
+
+
 def hold_alerts(client: Any, decision: Any, state: Any, assessments: Any):
-    """Every post-decision hold: verified shelter first, then a standoff."""
+    """Every post-decision hold: verified shelter, another level, then a standoff."""
     from . import sheltered_alert
 
     decision = sheltered_alert.hold_sheltered_alert(client, decision, state, assessments)
+    decision = hold_off_level_alert(client, decision, state, assessments)
     return hold_standoff_alert(client, decision, state, assessments)
 
 
@@ -120,7 +184,9 @@ def reaching_threats(client: Any, entities: Iterable[Any], state: Any, *, now: O
 
     threats = [threat for threat in assess_threats(entities, state) if _threat_can_reach_player(threat.entity, state)]
     standing = observe(client, threats, state, now=now)
-    return [threat for threat in threats if _uid(threat) not in standing]
+    return without_watched(client, [threat for threat in threats if _uid(threat) not in standing], state)
 
 
-__all__ = ["CLOSE", "DRIFT", "STANDOFF_SECONDS", "hold_alerts", "hold_standoff_alert", "observe", "reaching_threats"]
+__all__ = ["CLOSE", "DRIFT", "LEVEL_RISE", "STANDOFF_SECONDS", "hold_alerts", "hold_off_level_alert",
+           "hold_standoff_alert", "observe", "off_level", "reaching_threats",
+           "without_watched"]

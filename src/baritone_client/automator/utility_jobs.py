@@ -17,6 +17,7 @@ import time
 from ..common.combat import get_nearby_entities
 from ..common.combat_action import exclusive_combat_action
 from ..common.defense import assess_threats
+from ..common.standoff import without_watched
 from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
 from ..common.utility_blocks import detect_blocks, response_data
 from ..common.utility_workflows import CHECKS, execute, runner
@@ -141,7 +142,8 @@ def _live_guard(client, plan, job):
         and live["world_time"] % 24000 >= 12000
     ):
         raise RuntimeError("World, player or safety conditions changed")
-    if assess_threats(get_nearby_entities(client, radius=12, raise_on_error=True), live):
+    threats = assess_threats(get_nearby_entities(client, radius=12, raise_on_error=True), live)
+    if without_watched(client, threats, live):
         raise RuntimeError("Threat near work area")
     return live
 

@@ -5,7 +5,9 @@ from functools import partial, wraps
 
 from . import combat as api
 from .combat_action import dispatch_held_item_use, exclusive_combat_action
-from .stationary_defense import approach_seconds, stationary_pursuit_refused
+from .defense import _profile_for, normalize_entity_type
+from .standoff import off_level
+from .stationary_defense import CLOSE_IN_REACH, approach_seconds, stationary_pursuit_refused
 
 # Cover one blaze fireball volley without delaying every sword swing by nearly
 # two seconds. Live Bot16 reduced a blaze to 2 HP, then died because the old
@@ -163,6 +165,14 @@ def _food_hunt_authorized(client, target) -> bool:
     )
 
 
+def _defending(client, target) -> bool:
+    """Whether this fight only wards the target off, rather than hunting it."""
+    from .combat_intent import current_combat_intent
+
+    intent = current_combat_intent(client)
+    return bool(intent and intent.purpose == "hostile_defense" and intent.authorizes(target))
+
+
 def _combat_intervention(client, snapshot, state, *, no_retreat, target=None):
     """Return a fail-closed reason before an approach or attack."""
     skipped = api._snapshot_skipped_count(snapshot)
@@ -309,15 +319,22 @@ def _supervise_approach(
     return False
 
 
-def _shield_before_strike(client, snapshot, target, state, shield, opening):
-    """Defer the first shield pulse only for a ready, verified contact strike."""
-    from .contact_defense import strike_first
+def shield_worthwhile(target, distance, failed_approaches=0) -> bool:
+    """Whether raising the shield beats closing in and swinging.
 
-    if opening and strike_first(client, snapshot, target):
-        api.combat_telemetry.record_combat_action(
-            client, "contact_defense", outcome="strike_first", target=target)
-        return False
-    return _prepare_combat_shield(client, target, state, shield)
+    One pulse owns the controls for over a second, so a shielded fight swings
+    every 2.4 to 2.7 seconds; a stone sword is ready again after 0.6. Live A1
+    2026-12-30, ten hours: shields blocked 56 damage while 316 health was lost,
+    and single zombies won fights at arm's length. Blazes, bosses and blasts
+    keep the shield, and so does a shooter that is far off or cannot be reached.
+    """
+    kind = normalize_entity_type(target.get("type"))
+    profile = _profile_for(kind)
+    if kind in ("blaze", "end_crystal"):
+        return True
+    if kind == "drowned" or profile is not None and profile.style == api.AttackStyle.RANGED:  # tridents
+        return distance >= (4.5 if failed_approaches else CLOSE_IN_REACH)
+    return profile is not None and profile.style != api.AttackStyle.MELEE
 
 
 @_mark_supervised_combat
@@ -354,7 +371,7 @@ def execute_safe_combat(
 
     started_at = time.time()
     approach_failures = 0
-    opening = True
+    level_height, level_polls = None, 0
     while time.time() - started_at < max_duration:
         snapshot = api._get_combat_snapshot(
             client,
@@ -439,11 +456,9 @@ def execute_safe_combat(
                 time.sleep(0.05)
                 continue
 
-        if distance >= 4.5 and api.pearl_watch_guard.incidental(client, snapshot, target=target):
-            from .combat_intent import current_combat_intent
-            intent = current_combat_intent(client)
-            if intent and intent.purpose == "hostile_defense" and intent.authorizes(target):
-                return finish("pearl_watch_hold")
+        if (distance >= 4.5 and api.pearl_watch_guard.incidental(client, snapshot, target=target)
+                and _defending(client, target)):
+            return finish("pearl_watch_hold")
         if stationary_pursuit_refused(client, distance, target, state):
             client.transport.dispatch("cancel", {})
             return finish("cornered_pursuit_refused")
@@ -451,8 +466,19 @@ def execute_safe_combat(
             client.transport.dispatch("cancel", {})
             return finish("weapon_unavailable")
 
-        shielding["active"] = _shield_before_strike(client, snapshot, target, state, shield, opening)
-        opening = False
+        if _defending(client, target) and off_level(target, state):
+            # A hop or a fall is not another level: wait for it to land.
+            height, level_polls = api.entity_position(target)[1], level_polls + 1
+            if level_polls >= 5 or level_height is not None and abs(height - level_height) < 0.05:
+                client.transport.dispatch("cancel", {})
+                return finish("target_off_level")
+            level_height = height
+            time.sleep(0.05)
+            continue
+        level_height, level_polls = None, 0
+
+        shielding["active"] = (shield_worthwhile(target, distance, approach_failures)
+                               and _prepare_combat_shield(client, target, state, shield))
         if shielding["active"] and navigation_watchdog():
             client.transport.dispatch("cancel", {})
             return finish(str(intervention["reason"] or "shield_unavailable"))
