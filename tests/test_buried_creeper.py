@@ -14,7 +14,7 @@ from tests.test_airborne_threat_confirmation import snapshot
 @pytest.fixture
 def sample(monkeypatch):
     frame = snapshot(creeper_changes={
-        "position": dict(x=2.0, y=67.0, z=0.0), "distance": 13.55,
+        "position": dict(x=2.0, y=70.0, z=0.0), "distance": 10.59,
     })
     frame["player"].update(is_pathing=True, eyes_in_water=False, on_fire=False)
     frame["player"]["velocity"]["y"] = -0.35

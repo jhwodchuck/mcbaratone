@@ -142,10 +142,11 @@ def place_block(client, x, y, z, block_type) -> bool:
     return bool(h["bot_place_block"](make_ctx(client), x, y, z, block_type, allow_move=True))
 
 
-def place_block_exact(client, x, y, z, block_type, allow_break=True) -> bool:
+def place_block_exact(client, x, y, z, block_type, allow_break=True, offhand=True) -> bool:
     """Survival-safe placement AT exactly (x,y,z): moves in range, clears
-    obstructions, retries, and verifies the block appeared."""
-    if not allow_break:
+    obstructions, retries, and verifies the block appeared. ``offhand=False``
+    goes straight to the main hand, for a caller whose offhand try was refused."""
+    if offhand and not allow_break:
         from .offhand_place import try_place
 
         result = try_place(client, (x, y, z), block_type)

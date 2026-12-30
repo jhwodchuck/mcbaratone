@@ -425,7 +425,8 @@ def _try_pack_overflow(client, state, anchor, raw, free, previous_chest):
 
 def make_pack_space(client, state, *, now=None):
     """Re-read capacity on both sides of a home unload that banks before it discards."""
-    from ..common.food_workstation import _fresh_safe_position
+    from ..common.doorstep import mend_doorstep
+    from ..common.food_workstation import _fresh_safe_position, _starter_house_origin
     from ..inventory_evidence import observed_free_slots
     from ..observability import emit_diagnostic
     from .armor_recovery import _home
@@ -442,6 +443,8 @@ def make_pack_space(client, state, *, now=None):
     def read():
         return observed_free_slots(client.transport.dispatch("get_inventory", {}))
 
+    # The home chests stand indoors. Without a doorstep no walk reaches them.
+    mend_doorstep(client, _starter_house_origin(state, anchor))
     raw = client.transport.dispatch("get_inventory", {})
     before = observed_free_slots(raw)
     if before is None or before >= ROOM_WANTED:

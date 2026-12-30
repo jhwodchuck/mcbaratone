@@ -230,6 +230,7 @@ def run_house_upkeep(
     clutter also succeeds; ``detail`` reports the clutter left.
     """
     from ..common import base as house_utils
+    from ..common.doorstep import mend_doorstep
     from ..common.house_clearing import clear_house_interior
     from ..common.navigation import goto
 
@@ -283,6 +284,7 @@ def run_house_upkeep(
             remote_before,
         )
 
+    mend_doorstep(client, origin)  # outside the plan, but the only way in
     # Re-survey now that the chunk is certainly loaded. Measured from across
     # the map every block reads void_air, so the remote survey scored 0 of 169
     # and the closing `after > before` test then reported a successful repair

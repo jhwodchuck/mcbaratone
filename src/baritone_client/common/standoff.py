@@ -160,7 +160,11 @@ def without_watched(client: Any, threats: list, state: Any = None) -> list:
     It would otherwise hold off chests, shelter and every local job for as
     long as it wanders in a cave below. It counts again the moment it is in
     reach, on this level, joined by another, or judged differently.
+    An unaware creeper far below is dropped as well.
     """
+    from .hidden_below import without_hidden
+
+    threats = without_hidden(client, threats, state)
     watched = getattr(client, _WATCH, None)
     if (isinstance(watched, tuple) and len(threats) == 1 and _uid(threats[0]) == watched[0]
             and off_level(threats[0].entity, state or watched[1])):
@@ -169,9 +173,10 @@ def without_watched(client: Any, threats: list, state: Any = None) -> list:
 
 
 def hold_alerts(client: Any, decision: Any, state: Any, assessments: Any):
-    """Every post-decision hold: verified shelter, another level, then a standoff."""
-    from . import sheltered_alert
+    """Every post-decision hold: a deep cave, shelter, another level, then a standoff."""
+    from . import hidden_below, sheltered_alert
 
+    decision = hidden_below.hold_deep_alert(client, decision, state, assessments)
     decision = sheltered_alert.hold_sheltered_alert(client, decision, state, assessments)
     decision = hold_off_level_alert(client, decision, state, assessments)
     return hold_standoff_alert(client, decision, state, assessments)
