@@ -156,6 +156,10 @@ def _quick_move_destination(source, target, container_slots: int) -> bool:
         ("components", {}), ("enchantments", []), ("stored_enchantments", []), ("damage", 0),
     )):
         return False
+    # ``components`` lists only a few kinds. Two strengths of ominous bottle
+    # look alike in it but never merge, and the hash covers every component.
+    if source.get("component_hash") != target.get("component_hash"):
+        return False
     return 0 < count < int(target.get("max_count", 1) or 1)
 
 

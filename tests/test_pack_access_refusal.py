@@ -9,13 +9,18 @@ from tests.test_mining_storage import bank, home  # noqa: F401
 
 @pytest.mark.parametrize("case", [
     "safe", "paired", "private", "wrong_category", "unsafe", "double_refusal",
-    "no_stand", "unknown", "unverified", "partial", "saved_inaccessible", "adjacent",
+    "no_stand", "unknown", "unverified", "partial", "saved_inaccessible", "adjacent", "saved_lost",
 ])
 def test_one_access_refusal_requires_independent_capacity_and_a_safe_stand(home, monkeypatch, case):
     client, state, _, blocks, stock, actions, observed = home
     first, second, refused, target = (1, 71, 1), (1, 71, 5), (5, 71, 5), (5, 71, 1)
     saved = refused if case == "saved_inaccessible" else first
+    if case == "saved_lost":  # e.g. blown up after it had been opened and filled
+        saved = (1, 72, 1)
+        monkeypatch.setattr(observed, "lost", {saved}, raising=False)
     record = state.custom_data["mining_storage"] = {"chest": list(saved)}
+    if case == "saved_lost":
+        record["pending_full"] = list(saved)
     for pos in (first, second, refused):
         blocks[pos] = "minecraft:chest"
         observed.rows.append(dict(zip("xyz", pos), purpose="mining_overflow",
@@ -56,7 +61,8 @@ def test_one_access_refusal_requires_independent_capacity_and_a_safe_stand(home,
         monkeypatch.setattr(container_reads, "approach_container", lambda *a, **kw: True)
         monkeypatch.setattr(container_reads, "_stand_block", lambda *_: "minecraft:air")
     assert not bank(home)  # no room gained yet
-    assert [a for a in actions if a[0] == "place"] == ([("place", target)] if case == "safe" else [])
+    assert [a for a in actions if a[0] == "place"] == (
+        [("place", target)] if case in ("safe", "saved_lost") else [])
     if case == "safe":
         assert record["pending_full"] == list(target)
         blocks.pop(target)  # missing landmark must not allow a second speculative chest
