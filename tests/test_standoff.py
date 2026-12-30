@@ -105,9 +105,9 @@ def _engage(threat):
 
 
 @pytest.mark.parametrize("bot,mob,distance", [
-    ((-415, 72, -37), (-412.5, 67, -31.2), 8.8),  # live A1 2026-12-30 00:58
-    ((-391, 76, -20), (-394.4, 71, -12.5), 9.5),  # 01:27
-    ((-390, 75, -20), (-392.4, 71, -14.1), 7.9),  # 01:28
+    ((0, 64, 0), (2.5, 59, 5.8), 8.8),  # the shape of three live fights
+    ((0, 64, 0), (-3.4, 59, 7.5), 9.5),
+    ((0, 64, 0), (-2.4, 60, 5.9), 7.9),
 ])
 def test_a_zombie_in_the_cave_below_is_watched_not_chased(bot, mob, distance):
     x, y, z = mob
