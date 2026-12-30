@@ -530,12 +530,15 @@ def _loaded_dry_shore_candidates(
             y,
             highest_by_column.get((x, z), -64),
         )
+    # A floating player's feet are one or two blocks below the open air.
+    level = next((oy + rise for rise in range(3)
+                  if not position_is_aquatic(client, (ox, oy + rise, oz))), oy + 1)
     columns = []
     for (x, z), y in highest_by_column.items():
         distance_sq = (x - ox) ** 2 + (z - oz) ** 2
         if 6**2 <= distance_sq <= search_radius**2 and y >= oy - 2:
             # Land stands above the water; a lake bed is only a last resort.
-            columns.append((y <= oy, distance_sq, (x, y, z)))
+            columns.append((y < level, distance_sq, (x, y, z)))
     candidates = []
     check_until = clock() + _SHORE_CHECK_SECONDS
     if deadline is not None:

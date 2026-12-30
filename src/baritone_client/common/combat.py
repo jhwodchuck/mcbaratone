@@ -1371,7 +1371,7 @@ def _choose_supervised_defense(
         primary = assessments[0]
         urgent = [item for item in assessments if item.distance <= 10.0]
         # Watched, not fought: keep the tool in hand. ``hold_alerts`` ends the engagement.
-        has_weapon = len(assessments) == 1 and off_level(primary.entity, state)
+        has_weapon = len(urgent) == len(assessments) == 1 and off_level(primary.entity, state)
         shielded_blaze = (
             1 <= len(urgent) <= 2
             and all(item.entity_type == "blaze" for item in assessments)

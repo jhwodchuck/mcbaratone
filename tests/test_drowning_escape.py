@@ -100,6 +100,8 @@ class Lake:
                 self.y = max(self.bed + 1.0, self.y - 0.6 * step)
             else:
                 self.y = 63.0 if self.x >= 20 else min(top, self.y + 2 * step)
+                if self.goal == "up" and self.y >= 62:
+                    self.goal = None  # Baritone drops a goal on arrival
             self.breath = 15.0 if self.y >= 61.5 else self.breath - step
             assert self.breath > -4, f"drowned after {self.now:.1f} s"
 
@@ -147,12 +149,13 @@ def test_a_sinking_bot_swims_up_before_it_runs_out_of_breath(depth, bed):
 
 @pytest.mark.parametrize("options", [
     dict(timeout=12.0), dict(timeout=30.0, require_stable_support=True),
+    dict(timeout=45.0, require_stable_support=True),
 ])
-@pytest.mark.parametrize("depth", [0, 2])
-def test_a_wide_shallow_lake_without_a_shore_is_survived(options, depth):
+@pytest.mark.parametrize("depth,bed", [(0, 59), (2, 59), (3, 58), (5, 56)])
+def test_a_wide_shallow_lake_without_a_shore_is_survived(options, depth, bed):
     # Hundreds of bed columns once used up the whole timeout, at a read each.
-    lake = Lake(depth, bed=59, shore={}, half=30)
-    while lake.now < 60:
+    lake = Lake(depth, bed=bed, shore={}, half=30)
+    while lake.now < 120:
         lake.rescue(**options)
     assert lake.first_move is not None and lake.first_move < 7.0
 
@@ -201,3 +204,32 @@ def test_a_search_from_the_bed_does_not_use_up_the_one_made_afloat():
     while lake.x < 20 and lake.now < 40:
         lake.rescue(timeout=30.0, require_stable_support=True)
     assert lake.x >= 20
+
+
+@pytest.mark.parametrize("options", [
+    dict(timeout=12.0), dict(timeout=30.0, require_stable_support=True),
+    dict(timeout=45.0, require_stable_support=True),
+])
+def test_a_low_air_gap_keeps_the_bot_alive(options):
+    # One block of air under solid rock: there is no two-high space to look for.
+    lake = Lake(3, shore={}, half=30)
+    open_water = lake.block
+    lake.block = lambda x, y, z: "minecraft:stone" if 64 <= y <= 110 else open_water(x, y, z)
+    while lake.now < 90:
+        lake.rescue(**options)
+
+
+def test_a_short_read_outage_does_not_end_the_climbing():
+    lake = Lake(6, bed=50)
+    working = lake.dispatch
+
+    def outage(route, payload, timeout=None):
+        if route in ("get_block", "find_blocks") and 0.9 < lake.now < 2.5:
+            lake.advance(0.12)
+            raise RuntimeError("bridge read failed")
+        return working(route, payload)
+
+    lake.dispatch = outage
+    while lake.first_move is None:
+        lake.rescue(timeout=30.0, require_stable_support=True)
+    assert lake.first_move < 12.0

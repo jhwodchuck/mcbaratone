@@ -196,3 +196,17 @@ def test_shared_home_maintenance_slot_in_progression(site):
     signals.nearby_hostiles = 0
     signals.position = PEN
     assert not choose()
+
+
+def test_a_mob_the_defence_leaves_in_the_cave_below_does_not_stop_the_audit(site):
+    from baritone_client.common import standoff
+
+    x, y, z = site.here
+    zombie = {"id": 7, "uuid": "z", "type": "minecraft:zombie", "distance": 7.8, "health": 20.0,
+              "is_aggressive": True, "position": {"x": x + 6.0, "y": y - 5.0, "z": z + 0.0},
+              "velocity": {"x": 0.0, "y": 0.0, "z": 0.0}}
+    site.entities = [zombie]
+    assert not site.maintain()[0]  # not yet judged by the defence
+    site._off_level_watch = ("z", {"x": x, "y": y, "z": z})
+    assert standoff.off_level(zombie, {"block_position": {"x": x, "y": y, "z": z}})
+    assert site.maintain()[0] and site.placed == [RIM]

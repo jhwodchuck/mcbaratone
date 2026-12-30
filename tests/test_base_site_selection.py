@@ -337,7 +337,7 @@ def test_breathing_air_reaches_loaded_shore_before_sinking(monkeypatch):
             self.calls = []
             self.states = iter(
                 (
-                    {"block_position": {"x": 4, "y": 60, "z": 4}},
+                    {"block_position": {"x": 4, "y": 60, "z": 4}, "eyes_in_water": False},
                 )
             )
 
@@ -368,7 +368,7 @@ def test_breathing_air_reaches_loaded_shore_before_sinking(monkeypatch):
         timeout=10.0,
         ensure_alive=lambda *_args: None,
         sleep=lambda _seconds: None,
-        clock=iter((0.0, 0.5)).__next__,
+        clock=lambda clock=iter((0.0, 0.5)): next(clock, 0.5),
     )
     assert shore_origins == [(4, 60, 4)]
 

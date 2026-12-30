@@ -30,7 +30,8 @@ def reach_breathing_air(
 
     timeout = max(0.0, float(timeout))
     deadline = clock() + timeout
-    initial = block_position(client.transport.dispatch("get_state", {}))
+    state = client.transport.dispatch("get_state", {})
+    initial = block_position(state)
     water._configure_surface_pathing(client, sleep=sleep)
     if require_stable_support:
         # Loaded flooded shafts need several seconds to swim a vertical
@@ -41,15 +42,24 @@ def reach_breathing_air(
     else:
         window = min(3.0, max(1.0, timeout * 0.4))
     # A search from the lake bed ranks wet slopes first, so it does not count
-    # against the one search made afloat. ``blind`` counts submerged scans that
-    # found no air above; two of them are enough.
-    route, stable, blind, bed_searched, shore_tried = None, False, 0, False, False
+    # against the one search made afloat. After a submerged scan finds no air
+    # above, wait before repeating it: ``rescan_at``.
+    route, stable, rescan_at, bed_searched, shore_tried = None, False, 0.0, False, False
     first_y = highest_y = None
+    surfaced = False  # breathed at some point on the current route
     progress_deadline = deadline
 
+    def head_dry(live: dict, position: tuple[int, int, int]) -> bool:
+        # Bobbing puts the feet a block lower while the eyes stay dry, so the
+        # head's block is only a stand-in for bridges that do not report eyes.
+        eyes = live.get("eyes_in_water")
+        return not eyes if isinstance(eyes, bool) else water._head_is_dry(client, position)
+
     def ascend(position: tuple[int, int, int]) -> bool:
+        # Looking for a two-high space is worth little time: nothing swims meanwhile.
         return water._start_loaded_column_ascent(
-            client, position, require_stable_support=stable, deadline=deadline, clock=clock,
+            client, position, require_stable_support=stable, clock=clock,
+            deadline=min(deadline, clock() + 1.5) if stable else deadline,
         )
 
     def swim_ashore(position: tuple[int, int, int]) -> bool:
@@ -61,18 +71,19 @@ def reach_breathing_air(
         # Time and height count from the command. Reading a column takes
         # seconds and the player sinks meanwhile, so a climb has no height
         # until the next poll.
-        nonlocal route, first_y, highest_y, progress_deadline
-        route, first_y, highest_y = kind, height, height
+        nonlocal route, first_y, highest_y, progress_deadline, surfaced
+        route, first_y, highest_y, surfaced = kind, height, height, False
         progress_deadline = min(deadline, clock() + (window if stable else min(window, 5.0)))
 
     try:
         # Under water always aim for the nearest breath. The two-high level is
         # above the surface, where Baritone has no footing and plans no route.
-        dry = water._head_is_dry(client, initial)
+        dry = head_dry(state, initial)
         if not dry and ascend(initial):
             started(_UP)
         if route is None:
-            blind += not dry
+            if not dry:
+                rescan_at = clock() + 4.0
             shore_tried, bed_searched = dry, not dry
             if swim_ashore(initial):
                 return True
@@ -83,9 +94,11 @@ def reach_breathing_air(
             state = client.transport.dispatch("get_state", {})
             ensure_alive(client, state)
             current = block_position(state)
-            dry = water._head_is_dry(client, current)
-            if route == _UP and stable and not dry:
-                route = None  # sank while reaching for footing: breathe first
+            dry = head_dry(state, current)
+            if not dry and (surfaced or stable):
+                # Baritone drops a goal on arrival, and the player sinks again.
+                route = None
+            surfaced = surfaced or dry
             if dry:
                 aquatic = water.position_is_aquatic(client, current)
                 if aquatic and not shore_tried:
@@ -97,8 +110,7 @@ def reach_breathing_air(
                     state = client.transport.dispatch("get_state", {})
                     ensure_alive(client, state)
                     current = block_position(state)
-                    # Bobbing puts the feet a block lower while the eyes stay dry.
-                    if state.get("eyes_in_water") is not False and not water._head_is_dry(client, current):
+                    if not head_dry(state, current):
                         continue
                     aquatic = water.position_is_aquatic(client, current)
                 if _state_has_breathing_air(state) and (
@@ -119,10 +131,11 @@ def reach_breathing_air(
                         return True
             if route is None:
                 stable = require_stable_support and dry
-                if (dry or blind < 2) and ascend(current):
+                if (dry or now >= rescan_at) and ascend(current):
                     started(_UP)
                 else:
-                    blind += not dry
+                    if not dry and now >= rescan_at:
+                        rescan_at = clock() + 4.0
                     client.transport.dispatch("chat", {"message": "#surface"})
                     started(_FALLBACK, current[1])
             else:
