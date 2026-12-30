@@ -1439,14 +1439,14 @@ def summarize_house_progress(client, x: int, y: int, z: int) -> dict[str, int | 
     )
 
 
-def _wait_for_build_window(client, latest_start: int = 9000) -> bool:
+def _wait_for_build_window(client, latest_start: int = 9000, wait: bool = True) -> bool:
     """Do not begin a slow exposed build stage close to sunset."""
     try:
         day_time = int(client.transport.dispatch("get_state", {}).get("world_time", 0)) % 24000
     except Exception:
         return False
-    if day_time < latest_start:
-        return True
+    if day_time < latest_start or not wait:
+        return day_time < latest_start
 
     print(
         f"Good house: time={day_time} is too late for another exposed stage; "
@@ -1468,12 +1468,13 @@ def _wait_for_build_window(client, latest_start: int = 9000) -> bool:
     return False
 
 
-def build_good_house(client, x: int, y: int, z: int) -> bool:
+def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bool:
     """
     Build a starter house: cobble floor, plank walls, plank roof, a door.
     Size: 7x7 outer dimensions, 4 high. Uses whatever plank type is in
     inventory. Placement failures are tolerated per-block; the build counts
     as successful when the large majority of blocks verifiably landed.
+    An upkeep pass spends carried material first and never waits for morning.
     """
     try:
         size = 7
@@ -1564,24 +1565,17 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
                 "health or hunger is below the material-gathering margin"
             )
 
-        # Keep enough in hand for the missing shell plus a table, door, and
-        # chest.  Cobble reserve covers the furnace after floor repair.
-        required_planks = len(missing_shell) + (18 if not door_present else 8)
-        required_cobblestone = len(missing_floor) + 8
+        from .house_materials import must_gather_stone, planks_ready
 
-        # Material check (any plank type counts)
-        total_planks = sum(count_item(client, p) for p in _ALL_PLANKS)
-        if total_planks < required_planks:
-            if not _prepare_house_planks(client, required_planks):
-                return False
-            total_planks = sum(count_item(client, p) for p in _ALL_PLANKS)
-        if total_planks < required_planks:
-            print(f"Good house needs {required_planks} planks; only {total_planks} available")
+        # Cobble reserve covers the furnace after floor repair.
+        required_cobblestone = len(missing_floor) + 8
+        if not planks_ready(client, len(missing_shell), door_present, upkeep):
             return False
 
         available_cobblestone = count_item(client, "minecraft:cobblestone")
         available_deepslate = count_item(client, "minecraft:cobbled_deepslate")
-        if available_cobblestone + available_deepslate < required_cobblestone:
+        if must_gather_stone(len(missing_floor), available_cobblestone + available_deepslate,
+                             required_cobblestone, upkeep):
             print("Gathering stone for good house...")
             from .resources import gather_stone
             gather_stone(client, count=required_cobblestone)
@@ -1602,8 +1596,8 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
         # jobs, so re-establish daylight immediately before construction.
         repair_target_count = len(missing_floor) + len(missing_shell)
         latest_start = 11500 if repair_target_count <= 12 else 9000
-        if not wait_for_safe_daylight(client) or not _wait_for_build_window(
-            client, latest_start=latest_start
+        if not (upkeep or wait_for_safe_daylight(client)) or not _wait_for_build_window(
+            client, latest_start=latest_start, wait=not upkeep
         ):
             print("Good house build blocked: safe daylight was not established")
             return False
@@ -1704,7 +1698,7 @@ def build_good_house(client, x: int, y: int, z: int) -> bool:
         # take most of a Minecraft day even when it starts just after dawn.
         if roof_targets:
             roof_latest_start = 11500 if len(roof_targets) <= 12 else 9000
-            if not _wait_for_build_window(client, latest_start=roof_latest_start):
+            if not _wait_for_build_window(client, latest_start=roof_latest_start, wait=not upkeep):
                 return False
             print(f"Repairing Roof ({len(roof_targets)} targets)...")
             with structure_guard():

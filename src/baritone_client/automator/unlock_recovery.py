@@ -144,11 +144,11 @@ def choose(client, state, signals, now, ready, trace, plan):
     offers.extend(job for job in candidates if job and plan.allows(job))
     # Only fill an otherwise idle retry delay. Never displace kit recovery.
     if not offers and plan.hold and Kind.HOUSE_UPKEEP in plan.allowed:
-        from .local_upkeep import yard_audit
+        from .local_upkeep import house_turn
 
-        audit = yard_audit(state, signals, now, ready, anchor)
-        if audit:
-            offers.append(audit)
+        house = house_turn(state, signals, now, ready, anchor)
+        if house:
+            offers.append(house)
     # Recycling has no expedition stall counter. A failed repair would
     # otherwise always outrank a retry of a blocked unload or iron trip.
     runtime = scheduler_runtime(state)

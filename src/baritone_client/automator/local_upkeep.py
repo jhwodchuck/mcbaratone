@@ -69,6 +69,17 @@ def yard_audit(state, signals, now, ready, anchor):
                                 location=anchor, target_item="yard_light")
 
 
+def house_turn(state, signals, now, ready, anchor):
+    """Alternate the yard audit and house repair, which share one cooldown."""
+    audit = yard_audit(state, signals, now, ready, anchor)
+    repair = house_upkeep.progression_repair(state, signals, now, ready(Kind.HOUSE_UPKEEP, now))
+    history = scheduler_runtime(state).get("opportunities")
+    last = history.get(Kind.HOUSE_UPKEEP.value) if isinstance(history, dict) else None
+    if audit and repair and isinstance(last, dict) and last.get("target") != "yard_light":
+        return audit
+    return repair or audit
+
+
 def production_due(state, signals, now, ready, trace):
     """Maintain existing producers near home. Never start an unrelated build here."""
     from . import furnace_bank
@@ -82,9 +93,9 @@ def production_due(state, signals, now, ready, trace):
     offers = []
     # Progression can bypass normal house and wall work for many nights.
     # Share the existing maintenance turn and cooldown, without opening a build.
-    audit = yard_audit(state, signals, now, ready, anchor)
-    if audit:
-        offers.append(audit)
+    house = house_turn(state, signals, now, ready, anchor)
+    if house:
+        offers.append(house)
     if furnace_bank.built(state):
         bank = furnace_bank.select_furnace_bank(state, signals, ready(Kind.FURNACE_BANK, now), now=now)
         if bank:
@@ -92,7 +103,7 @@ def production_due(state, signals, now, ready, trace):
     from .pearl_armor import needs_resupply
 
     # A lure can take an underequipped player outside the walls. Keep
-    # furnace collection and the yard audit available during rearming.
+    # furnace collection, the yard audit and house repair available during rearming.
     pen = None if needs_resupply(state) else custom.get("animal_pen")
     structures = custom.get("structures")
     registered = structures.get("animal_pen") if isinstance(structures, dict) else None

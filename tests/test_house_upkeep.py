@@ -126,7 +126,7 @@ def test_run_house_upkeep_improves_and_marks_incomplete_house_unrepaired(monkeyp
         ]
     )
     monkeypatch.setattr(base, "summarize_house_progress", lambda *_a: next(progress_calls))
-    monkeypatch.setattr(base, "build_good_house", lambda *_a: False)
+    monkeypatch.setattr(base, "build_good_house", lambda *_a, **_k: False)
     monkeypatch.setattr(
         "baritone_client.common.navigation.goto", lambda *_a, **_k: True
     )
@@ -148,7 +148,7 @@ def test_run_house_upkeep_marks_repaired_once_fully_complete(monkeypatch):
         "shell_total": 70, "roof_total": 49, "door_present": True,
     }
     monkeypatch.setattr(base, "summarize_house_progress", lambda *_a: complete_progress)
-    monkeypatch.setattr(base, "build_good_house", lambda *_a: pytest.fail(
+    monkeypatch.setattr(base, "build_good_house", lambda *_a, **_k: pytest.fail(
         "complete structure must not launch material gathering",
     ))
     monkeypatch.setattr(
@@ -233,7 +233,7 @@ def test_a_house_surveyed_from_an_unloaded_chunk_is_not_reported_repaired(monkey
     }
     surveys = iter([unloaded, intact, intact])
     monkeypatch.setattr(base, "summarize_house_progress", lambda *_a: next(surveys))
-    monkeypatch.setattr(base, "build_good_house", lambda *_a: True)
+    monkeypatch.setattr(base, "build_good_house", lambda *_a, **_k: True)
     monkeypatch.setattr(
         "baritone_client.common.navigation.goto", lambda *_a, **_k: True
     )

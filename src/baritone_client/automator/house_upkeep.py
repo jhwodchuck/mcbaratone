@@ -20,6 +20,10 @@ from typing import Any, Mapping, Optional, Tuple
 #: threshold: a bot should not detour to place cobblestone while critical.
 HOUSE_UPKEEP_MIN_HEALTH = 12.0
 HOUSE_STRUCTURE_RECHECK_INTERVAL = 1800.0
+#: A large repair must place its first block before tick 9000. Leave time for
+#: the surveys and the walk, which took about 1600 ticks in simulation.
+REPAIR_DAY_END = 7000
+REPAIR_RETRY = "house_repair_retry"
 
 
 def _house_origin(state: Any) -> Optional[Tuple[int, int, int]]:
@@ -184,6 +188,31 @@ def select_house_upkeep_opportunity(
     )
 
 
+def progression_repair(state: Any, signals: Any, now: float, cooldown_ready: bool):
+    """Offer a shell repair to the progression paths, which skip the normal offers.
+
+    Live A1 (2026-12-15 to 12-29): once a milestone was planned every turn, the
+    selector above was never reached again. An explosion then opened the house
+    and nothing looked at it. This offer places what is carried, in the morning
+    only, and waits half an hour after a pass that placed nothing.
+    """
+    from ..common.base import _ALL_PLANKS
+    from .local_opportunity import LocalOpportunity, OpportunityKind
+
+    origin = _house_origin(state)
+    clock = getattr(signals, "world_time", None)
+    if (not cooldown_ready or origin is None or _house_repaired(state)
+            or not house_upkeep_allowed(signals)
+            or type(clock) is not int or clock < 0 or clock % 24000 >= REPAIR_DAY_END
+            or not any(signals.count(item) for item in _ALL_PLANKS)):
+        return None
+    retry = state.custom_data.get(REPAIR_RETRY)
+    if type(retry) in (int, float) and now < retry <= now + HOUSE_STRUCTURE_RECHECK_INTERVAL:
+        return None
+    return LocalOpportunity(OpportunityKind.HOUSE_UPKEEP, 150,
+                            "check the starter house for damage and repair it", location=origin)
+
+
 def job_options(target):
     if target == "yard_light":
         return {"yard_light": True}
@@ -233,6 +262,8 @@ def run_house_upkeep(
         placed, _remaining, detail = light_base(client, state)
         return placed > 0, detail, before, before + placed
     state.custom_data["house_repair_attempt"] = time.time()
+    # An interrupted or fruitless pass waits. One that placed something clears this.
+    state.custom_data[REPAIR_RETRY] = time.time() + HOUSE_STRUCTURE_RECHECK_INTERVAL
     x, y, z = origin
 
     def _survey() -> Tuple[int, dict]:
@@ -272,7 +303,8 @@ def run_house_upkeep(
     # repair that follows closes the hole in the same pass.
     if clutter_before:
         clear_house_interior(client, x, y, z)
-    complete = house_utils.build_good_house(client, x, y, z)
+    # One bounded turn: waiting out a night here would also stop every other job.
+    complete = house_utils.build_good_house(client, x, y, z, upkeep=True)
     after, progress = _survey()
     clutter_after = int(progress.get("interior_clutter", 0) or 0)
     if complete and clutter_after == 0:
@@ -286,6 +318,7 @@ def run_house_upkeep(
         f"interior clutter={clutter_after}"
     )
     if after > before or clutter_after < clutter_before:
+        state.custom_data.pop(REPAIR_RETRY, None)
         return True, detail, before, after
     return False, detail, before, after
 
@@ -293,6 +326,7 @@ def run_house_upkeep(
 __all__ = [
     "HOUSE_UPKEEP_MIN_HEALTH",
     "house_upkeep_allowed",
+    "progression_repair",
     "run_house_upkeep",
     "run_wall_upkeep",
     "select_wall_opportunity",
