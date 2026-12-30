@@ -117,6 +117,7 @@ def off_level(entity: Any, state: Any) -> bool:
     the crop field. It arrived among more mobs, with no way out.
 
     Drowned are never off level: they throw tridents from where they stand.
+    Nor is a mob without a profile: a new kind of archer would be one.
     """
     from .defense import AttackStyle, _profile_for, normalize_entity_type
 
@@ -130,7 +131,7 @@ def off_level(entity: Any, state: Any) -> bool:
         distance = float(entity.get("distance", math.inf))
     except (TypeError, ValueError):
         return False
-    return ((profile is None or profile.style == AttackStyle.MELEE)
+    return (profile is not None and profile.style == AttackStyle.MELEE
             and distance >= REACH and abs(there[1] - here[1]) > LEVEL_RISE)
 
 

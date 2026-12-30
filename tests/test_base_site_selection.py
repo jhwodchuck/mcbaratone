@@ -157,7 +157,7 @@ def test_breathing_air_budget_includes_preliminary_shore_attempt(monkeypatch):
         "_start_loaded_column_ascent",
         lambda *_args, **_kwargs: False,
     )
-    clock_values = iter((0.0, 6.0)).__next__
+    clock_values = iter((0.0,))
 
     class Transport:
         def dispatch(self, route, payload):
@@ -170,7 +170,7 @@ def test_breathing_air_budget_includes_preliminary_shore_attempt(monkeypatch):
         timeout=5.0,
         ensure_alive=lambda *_args: None,
         sleep=lambda _seconds: None,
-        clock=clock_values,
+        clock=lambda: next(clock_values, 6.0),
     )
     assert calls and calls[0]["timeout"] == 5.0
     assert calls[0]["deadline"] == 5.0

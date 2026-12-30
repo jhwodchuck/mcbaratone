@@ -233,3 +233,45 @@ def test_a_short_read_outage_does_not_end_the_climbing():
     while lake.first_move is None:
         lake.rescue(timeout=30.0, require_stable_support=True)
     assert lake.first_move < 12.0
+
+
+@pytest.mark.parametrize("depth", [2, 3, 6])
+@pytest.mark.parametrize("half", [0, 3])
+def test_a_walled_pool_gets_footing_after_the_shore_search_fails(depth, half):
+    # Only the two-high level leads out here, by cutting a ledge in the bank.
+    lake = Lake(depth, bed=61 - depth, shore={}, half=half)
+    lake.ground.update({(x, 8): 58 for x in range(-6, 7)})  # wet columns that lead nowhere
+    real, open_water, ledge = lake.dispatch, lake.block, []
+
+    def pool(route, payload, timeout=None):
+        if route == "goal" and payload["value"] > 62 and lake.y >= 61.5:
+            ledge.append(lake.now)
+        elif route in ("goal", "goto", "cancel"):
+            ledge.clear()
+        elif route == "get_state" and ledge and lake.now - ledge[0] > 1.0:
+            lake.y, lake.goal, lake.roof = 63.0, "ledge", 65  # out of the water
+        answer = real(route, payload)
+        if ledge and route == "goal":
+            lake.goal = "ledge"
+        return answer
+
+    lake.dispatch = pool
+    lake.block = lambda x, y, z: "minecraft:stone" if lake.y >= 63 and y == 62 else open_water(x, y, z)
+    assert lake.rescue(timeout=45.0, require_stable_support=True)
+    assert lake.y >= 63 and lake.now < 30
+
+
+def test_a_dropped_route_to_shore_is_tried_again_in_the_same_call():
+    lake = Lake(3)
+    real, dropped = lake.dispatch, []
+
+    def slow_planner(route, payload, timeout=None):
+        answer = real(route, payload)
+        if route == "goto" and len(dropped) < 2:
+            dropped.append(lake.now)
+            lake.goal = None
+        return answer
+
+    lake.dispatch = slow_planner
+    lake.rescue(timeout=45.0, require_stable_support=True)
+    assert len(dropped) == 2 and lake.x >= 20 and lake.now < 45

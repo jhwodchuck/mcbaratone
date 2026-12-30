@@ -14,6 +14,7 @@ from .movement_recovery import block_position
 from .surface_recovery_helpers import _state_has_breathing_air
 
 _UP, _FALLBACK = "up", "surface"
+_SHORE_RETRY_SECONDS = 10.0
 
 
 def reach_breathing_air(
@@ -41,10 +42,10 @@ def reach_breathing_air(
         window = min(12.0, max(4.0, timeout * 0.35))
     else:
         window = min(3.0, max(1.0, timeout * 0.4))
-    # A search from the lake bed ranks wet slopes first, so it does not count
-    # against the one search made afloat. After a submerged scan finds no air
-    # above, wait before repeating it: ``rescan_at``.
-    route, stable, rescan_at, bed_searched, shore_tried = None, False, 0.0, False, False
+    # A search from the lake bed ranks wet slopes first, so it does not delay
+    # the one made afloat. After a search afloat fails, or a submerged scan
+    # finds no air above, wait before repeating it.
+    route, stable, rescan_at, bed_searched, shore_at = None, False, 0.0, False, 0.0
     first_y = highest_y = None
     surfaced = False  # breathed at some point on the current route
     progress_deadline = deadline
@@ -84,9 +85,11 @@ def reach_breathing_air(
         if route is None:
             if not dry:
                 rescan_at = clock() + 4.0
-            shore_tried, bed_searched = dry, not dry
+            bed_searched = not dry
             if swim_ashore(initial):
                 return True
+            if dry:
+                shore_at = clock() + _SHORE_RETRY_SECONDS
         while True:
             now = clock()
             if now >= deadline:
@@ -101,10 +104,10 @@ def reach_breathing_air(
             surfaced = surfaced or dry
             if dry:
                 aquatic = water.position_is_aquatic(client, current)
-                if aquatic and not shore_tried:
-                    shore_tried = True
+                if aquatic and now >= shore_at:
                     if swim_ashore(current):
                         return True
+                    shore_at = clock() + _SHORE_RETRY_SECONDS
                     # The search took time without a goal: look again.
                     route = None
                     state = client.transport.dispatch("get_state", {})
@@ -129,6 +132,8 @@ def reach_breathing_air(
                             f"support at {current}"
                         )
                         return True
+                if require_stable_support and route == _UP and not stable:
+                    route = None  # reach for footing while the head is dry
             if route is None:
                 stable = require_stable_support and dry
                 if (dry or now >= rescan_at) and ascend(current):

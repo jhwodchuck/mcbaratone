@@ -259,3 +259,10 @@ def test_a_hopping_mob_on_this_level_is_still_fought(monkeypatch):
     monkeypatch.setattr(combat.time, "sleep", lambda _s: None)
     combat.safe_combat(client, 7, purpose="hostile_defense", target_metadata=slime, max_duration=2)
     assert walks
+
+
+@pytest.mark.parametrize("kind,expected", [("zombie", True), ("parched", False), ("skeleton", False)])
+def test_only_known_melee_mobs_are_left_on_another_level(kind, expected):
+    # An unlisted kind may shoot: the parched is an archer without a profile.
+    mob = {"id": 9, "type": f"minecraft:{kind}", "distance": 7.8, "position": {"x": 6, "y": 59, "z": 0}}
+    assert standoff.off_level(mob, {"block_position": {"x": 0, "y": 64, "z": 0}}) is expected
