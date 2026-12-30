@@ -21,6 +21,9 @@ a submerged bot near shore is usually dirt, sand or gravel.
 from __future__ import annotations
 
 import inspect
+from types import SimpleNamespace
+
+import pytest
 
 from baritone_client.common import surface_recovery
 from baritone_client.common.automation_utils import HAND_BREAKABLE_BLOCKS
@@ -66,3 +69,67 @@ def test_unbreakable_ceilings_still_refuse_rather_than_swing_forever():
     source = inspect.getsource(surface_recovery._clear_reachable_ascent_obstructions)
     assert "_UNBREAKABLE_EGRESS_BLOCKS" in source
     assert "return False" in source
+
+
+class Lake:
+    """Open water up to y=62 with a far shore; every bridge call takes 0.1 s.
+
+    Without a movement goal the bot sinks, as it does live.
+    """
+
+    def __init__(self, depth):
+        self.now, self.y, self.x, self.goal, self.first_move = 0.0, 62.0 - depth, 0.0, None, None
+        self.reads = 0
+        bed = [(x, 58, z) for x in range(-14, 15) for z in range(-14, 15)]
+        self.ground = {(x, z): y for x, y, z in bed} | {(x, z): 62 for x in (20, 21) for z in range(-9, 10)}
+
+    def advance(self, seconds):
+        self.now += seconds
+        if self.goal == "up":
+            self.y = min(62.0, self.y + seconds)
+        elif self.goal == "shore":
+            self.x = min(20.0, self.x + 4 * seconds)
+            self.y = 63.0 if self.x >= 20 else min(62.0, self.y + seconds)
+        else:
+            self.y = max(59.0, self.y - 0.6 * seconds)
+
+    def dispatch(self, route, payload, timeout=None):
+        self.advance(0.1)
+        if route == "get_state":
+            return {"health": 20.0, "is_pathing": self.goal is not None,
+                    "eyes_in_water": self.y < 61.5,
+                    "block_position": {"x": int(self.x), "y": int(self.y), "z": 0}}
+        if route == "get_block":
+            self.reads += 1
+            top = self.ground.get((payload["x"], payload["z"]), 58)
+            if payload["y"] <= top:
+                return {"id": "minecraft:sand"}
+            return {"id": "minecraft:water" if payload["y"] <= 62 else "minecraft:air"}
+        if route == "find_blocks":
+            return {"found": [{"x": x, "y": y, "z": z} for (x, z), y in self.ground.items()]}
+        if route in ("goal", "goto"):
+            self.goal = "up" if route == "goal" else "shore"
+            self.first_move = self.first_move or self.now
+        elif route == "cancel":
+            self.goal = None
+        return {}
+
+
+@pytest.mark.parametrize("depth", [0, 1, 3])
+def test_a_sinking_bot_moves_before_it_runs_out_of_breath(depth):
+    # Live A1 2026-12-30, twice: "surfacing to avoid drowning", then no movement
+    # command for the 25 s it took to sink and drown.
+    lake = Lake(depth)
+    assert surface_recovery.reach_breathing_air(
+        SimpleNamespace(transport=lake), timeout=12.0, ensure_alive=lambda *_a: None,
+        sleep=lake.advance, clock=lambda: lake.now,
+    )
+    assert lake.first_move < 4.0 and lake.now <= 13.0
+
+
+def test_the_shore_search_stops_at_its_deadline():
+    lake = Lake(3)
+    lake.ground = {key: y for key, y in lake.ground.items() if y == 58}
+    assert surface_recovery._loaded_dry_shore_candidates(
+        SimpleNamespace(transport=lake), (0, 59, 0), deadline=2.0, clock=lambda: lake.now) == []
+    assert lake.now <= 2.3

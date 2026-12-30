@@ -499,8 +499,16 @@ def _loaded_dry_shore_candidates(
     origin: tuple[int, int, int],
     *,
     search_radius: int = 64,
+    limit: int = 2,
+    deadline: Optional[float] = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> list[tuple[int, int, int]]:
-    """Return nearby loaded ground columns with verified dry standing space."""
+    """Return the nearest loaded ground columns with verified dry standing space.
+
+    Each check costs two bridge reads, so stop at ``limit``: verifying every
+    column first took longer than a breath, and A1 sank and drowned twice on
+    2026-12-30 without one movement command.
+    """
     ox, oy, oz = origin
     try:
         response = client.transport.dispatch(
@@ -520,26 +528,19 @@ def _loaded_dry_shore_candidates(
             y,
             highest_by_column.get((x, z), -64),
         )
-    candidates = []
+    columns = []
     for (x, z), y in highest_by_column.items():
         distance_sq = (x - ox) ** 2 + (z - oz) ** 2
-        if (
-            distance_sq < 6**2
-            or distance_sq > search_radius**2
-            or y < oy - 2
-        ):
-            continue
-        position = (x, y, z)
-        if position_is_aquatic(client, position) or not _head_is_dry(
-            client,
-            position,
-        ):
-            continue
-        candidates.append((distance_sq, position))
-    return [
-        position
-        for _distance, position in sorted(candidates)
-    ]
+        if 6**2 <= distance_sq <= search_radius**2 and y >= oy - 2:
+            # Land stands above the water; a lake bed is only a last resort.
+            columns.append((y <= oy, distance_sq, (x, y, z)))
+    candidates = []
+    for _bed, _distance, position in sorted(columns):
+        if len(candidates) >= limit or (deadline is not None and clock() >= deadline):
+            break
+        if not position_is_aquatic(client, position) and _head_is_dry(client, position):
+            candidates.append(position)
+    return candidates
 
 
 def _swim_to_loaded_dry_shore(
@@ -552,14 +553,12 @@ def _swim_to_loaded_dry_shore(
     sleep: Callable[[float], None] = time.sleep,
 ) -> Optional[tuple[int, int, int]]:
     """Use one bounded route from surface water to verified loaded land."""
-    candidates = _loaded_dry_shore_candidates(client, origin)[:2]
-    if not candidates:
-        return None
     deadline = (
         float(deadline)
         if deadline is not None
         else clock() + max(0.0, timeout)
     )
+    candidates = _loaded_dry_shore_candidates(client, origin, deadline=deadline, clock=clock)
     for target in candidates:
         if clock() >= deadline:
             break
@@ -616,23 +615,22 @@ def reach_breathing_air(
     deadline = started_at + max(0.0, float(timeout))
     initial = block_position(client.transport.dispatch("get_state", {}))
     _configure_surface_pathing(client, sleep=sleep)
-    shore = _swim_to_loaded_dry_shore(
-        client,
-        initial,
-        timeout=max(0.0, float(timeout)),
-        deadline=deadline,
-        clock=clock,
-        sleep=sleep,
-    )
-    if shore is not None:
-        return True
-    loaded_ascent = _start_loaded_column_ascent(
-        client,
-        initial,
-        require_stable_support=require_stable_support,
-        deadline=deadline,
-        clock=clock,
-    )
+
+    def ascend() -> bool:
+        return _start_loaded_column_ascent(
+            client, initial, require_stable_support=require_stable_support,
+            deadline=deadline, clock=clock,
+        )
+
+    # Without air, go up first: looking for a shore costs reads and seconds.
+    loaded_ascent = not _head_is_dry(client, initial) and ascend()
+    if not loaded_ascent:
+        shore = _swim_to_loaded_dry_shore(
+            client, initial, timeout=max(0.0, float(timeout)), deadline=deadline, clock=clock, sleep=sleep,
+        )
+        if shore is not None:
+            return True
+        loaded_ascent = ascend()
     if not loaded_ascent:
         client.transport.dispatch("chat", {"message": "#surface"})
     highest_y = initial[1]
