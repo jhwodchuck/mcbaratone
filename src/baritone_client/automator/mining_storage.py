@@ -134,6 +134,15 @@ def _capacity_proven(client, catalog, full, saved):
     return sum(chest_state(client, p)[:2] == ("minecraft:chest", "single") for p in allowed) >= 2
 
 
+def _lost(client, catalog, chest):
+    """Whether a chest that once was opened and scanned is now verifiably gone.
+
+    A placement that never showed its contents may have been refused by the
+    server, so its absence must not authorize another one.
+    """
+    return _block(client, chest) in AIR and catalog.lost_after_scan(chest, dimension="minecraft:overworld")
+
+
 @protect_home_route(surface_work=True, safe_movement=True)
 def _bank(client, state, x, y, z, required, items, retains):
     from ..core.exceptions import CommandError
@@ -200,14 +209,20 @@ def _bank(client, state, x, y, z, required, items, retains):
     if not may_expand:
         return False
     pending = record.get("pending_full")
-    if pending is not None and tuple(pending) not in full:
+    # Live A1 2026-12-30: a creeper destroyed both home chests, and waiting for
+    # the lost one to be full would have refused every new chest from then on.
+    if (pending is not None and tuple(pending) not in full
+            and not _lost(client, catalog_for(client, state), tuple(pending))):
         return False
     record.pop("pending_full", None)
     if refused:
         from ..observability import emit_diagnostic
 
+        catalog, saved = catalog_for(client, state), record.get("chest")
+        if saved is not None and _lost(client, catalog, tuple(saved)):
+            saved = None  # A lost landmark can never be observed full again.
         proven = (len(refused) == 1 and _at_home(client, anchor)
-                  and _capacity_proven(client, catalog_for(client, state), full, record.get("chest")))
+                  and _capacity_proven(client, catalog, full, saved))
         emit_diagnostic("pack_space", outcome="capacity_verified" if proven else "capacity_deferred",
                         refused=refused, full=sorted(full))
         if not proven:

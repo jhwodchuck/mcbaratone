@@ -36,7 +36,8 @@ def home(monkeypatch):
     monkeypatch.setattr("baritone_client.common.harness_ops.place_block_exact", place)
     observed.rows = []
     monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", lambda *_a: SimpleNamespace(
-        register_container=lambda *_a, **_k: actions.append(("catalog",)), list_containers=lambda: observed.rows))
+        register_container=lambda *_a, **_k: actions.append(("catalog",)), list_containers=lambda: observed.rows,
+        lost_after_scan=lambda chest, **_k: chest in getattr(observed, "lost", ())))
     def deposit(*_a, **kwargs):
         actions.append(("deposit", kwargs))
         if observed.bank:
@@ -467,3 +468,31 @@ def test_public_entry_executes_real_coordinate_bound_guard(home, unknown_setting
         assert ("allowBreak", "false") in writes and ("maxFallHeightNoWater", "1") in writes
         assert settings == {"allowBreak": "true", "allowParkour": "true", "maxFallHeightNoWater": "3"}
         assert any(a[0] == "deposit" for a in home[5])
+
+
+@pytest.mark.parametrize("case", ["lost", "never_scanned", "still_listed", "unloaded", "other_block", "elsewhere"])
+def test_only_a_verified_lost_chest_stops_holding_back_a_new_one(home, monkeypatch, tmp_path, case):
+    # The real catalog: its list leaves missing chests out, which a fake row would hide.
+    from baritone_client.common.storage_catalog import StorageCatalog
+
+    _, state, _, blocks, stock, actions, _ = home
+    lost = (1, 72, 1)
+    record = state.custom_data["mining_storage"] = {"chest": list(lost), "pending_full": list(lost)}
+    catalog = StorageCatalog(tmp_path / "catalog.sqlite3", "test-world")
+    monkeypatch.setattr("baritone_client.common.storage_catalog.catalog_for", lambda *_a: catalog)
+    where = "minecraft:the_nether" if case == "elsewhere" else "minecraft:overworld"
+    if case == "never_scanned":
+        catalog.register_container(lost, dimension=where, purpose="mining_overflow")
+    else:
+        catalog.observe_inventory(lost, [], dimension=where, capacity_slots=27, purpose="mining_overflow")
+    if case != "still_listed":
+        catalog.mark_missing(lost, dimension=where, observed_block_id="minecraft:air")
+    if case == "unloaded":
+        blocks[lost] = "minecraft:void_air"
+    elif case == "other_block":
+        blocks[lost] = "minecraft:oak_planks"
+    stock["minecraft:chest"] = 1
+    assert bank(home) is (case == "lost")
+    assert [a for a in actions if a[0] == "place"] == ([("place", (5, 71, 1))] if case == "lost" else [])
+    assert record["chest"] == ([5, 71, 1] if case == "lost" else list(lost))
+    assert ("pending_full" in record) is (case != "lost")

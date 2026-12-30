@@ -453,6 +453,18 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
             metadata={"source": "live_block_verification"},
         )
 
+    def lost_after_scan(self, position: Tuple[int, int, int], *, dimension: str) -> bool:
+        """Whether a chest whose contents were once read is now marked missing.
+
+        ``list_containers`` leaves missing chests out, so it cannot answer this.
+        """
+        with self._connect() as db:
+            return db.execute(
+                """SELECT 1 FROM containers WHERE world_id=? AND dimension=? AND x=? AND y=? AND z=?
+                   AND status='missing' AND last_inventory_scan IS NOT NULL""",
+                (self.world_id, dimension, *(int(value) for value in position)),
+            ).fetchone() is not None
+
     def list_containers(self) -> list[Dict[str, Any]]:
         with self._connect() as db:
             rows = db.execute(

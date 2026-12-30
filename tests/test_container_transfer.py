@@ -501,3 +501,10 @@ def test_feed_requires_explicit_plain_source_before_click(monkeypatch, flag):
                                           ["minecraft:wheat"], target_total=4, require_plain_feed=True)
     assert moved == (4 if flag is True else 0)
     assert bool(transport.clicks) is (flag is True)
+
+
+@pytest.mark.parametrize("other, merges", [({"component_hash": 7}, True), ({"component_hash": 8}, False), ({}, False)])
+def test_stacks_that_differ_only_in_their_hash_never_merge(other, merges):
+    bottle = {"id": "minecraft:ominous_bottle", "count": 1, "max_count": 64, "components": {}}
+    source = {**bottle, "slot": 32, "component_hash": 7}
+    assert module._quick_move_destination(source, {**bottle, "slot": 16, **other}, 27) is merges
