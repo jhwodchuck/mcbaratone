@@ -16,6 +16,7 @@ from __future__ import annotations
 FURNISHING_PLANKS = 8
 #: The same reserve plus the planks a door is crafted from.
 FURNISHING_AND_DOOR_PLANKS = 18
+DOOR_PLANKS = 6
 
 
 def _planks(client) -> int:
@@ -24,23 +25,24 @@ def _planks(client) -> int:
     return sum(base.count_item(client, item) for item in base._ALL_PLANKS)
 
 
-def planks_ready(client, missing_shell: int, door_present: bool, repairing: bool) -> bool:
+def planks_ready(client, missing_shell: int, door_present: bool, upkeep: bool) -> bool:
     """Whether wall, roof and door work can start, gathering wood if it must.
 
     A build phase still waits for its full material list. An upkeep repair
-    (``repairing``) places what is carried: every block closes a hole, and the
+    places what is carried: every block closes a hole, and the
     next pass finds the rest.
     """
     from . import base
 
     door_ready = door_present or base.first_available_item(client, base._ALL_DOORS) is not None
     required = missing_shell + (FURNISHING_PLANKS if door_ready else FURNISHING_AND_DOOR_PLANKS)
-    if repairing and door_ready and not missing_shell:
-        return True  # only the floor or a carried door is left to place
+    if upkeep and not missing_shell and (door_ready or any(
+            base.count_item(client, item) >= DOOR_PLANKS for item in base._ALL_PLANKS)):
+        return True  # only the floor, the interior or the door is left
     carried = _planks(client)
     if carried >= required:
         return True
-    if repairing and missing_shell and carried > 0:
+    if upkeep and missing_shell and carried > 0:
         print(f"Good house repair will place {carried} carried plank(s) of {required} wanted.")
         return True
     if not base._prepare_house_planks(client, required):
@@ -51,9 +53,9 @@ def planks_ready(client, missing_shell: int, door_present: bool, repairing: bool
     return carried >= required
 
 
-def must_gather_stone(missing_floor: int, carried: int, required: int, repairing: bool) -> bool:
+def must_gather_stone(missing_floor: int, carried: int, required: int, upkeep: bool) -> bool:
     """An upkeep repair digs for stone only when a floor hole has nothing to fill it."""
-    if repairing:
+    if upkeep:
         return missing_floor > 0 and carried <= 0
     return carried < required
 

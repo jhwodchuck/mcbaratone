@@ -1569,14 +1569,13 @@ def build_good_house(client, x: int, y: int, z: int, upkeep: bool = False) -> bo
 
         # Cobble reserve covers the furnace after floor repair.
         required_cobblestone = len(missing_floor) + 8
-        repairing = bool(upkeep and repair_in_progress)
-        if not planks_ready(client, len(missing_shell), door_present, repairing):
+        if not planks_ready(client, len(missing_shell), door_present, upkeep):
             return False
 
         available_cobblestone = count_item(client, "minecraft:cobblestone")
         available_deepslate = count_item(client, "minecraft:cobbled_deepslate")
         if must_gather_stone(len(missing_floor), available_cobblestone + available_deepslate,
-                             required_cobblestone, repairing):
+                             required_cobblestone, upkeep):
             print("Gathering stone for good house...")
             from .resources import gather_stone
             gather_stone(client, count=required_cobblestone)

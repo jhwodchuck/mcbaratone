@@ -202,12 +202,26 @@ def test_repair_still_gathers_when_nothing_fits_the_hole(monkeypatch, inventory,
 def test_a_new_house_waits_for_its_full_material_list(monkeypatch):
     site = Site(monkeypatch, {"floor": 49, "shell": 70, "roof": 49},
                 {"minecraft:oak_planks": 64, "minecraft:cobblestone": 64})
-    assert not site.build()
+    assert not site.build(upkeep=False)
     assert site.calls == ["wood"] and site.holes() == 168
 
 
 def test_a_missing_door_alone_needs_no_planks_when_one_is_carried(monkeypatch):
     site = Site(monkeypatch, {}, {"minecraft:oak_door": 1})
+    assert site.build()
+    assert site.calls == []
+
+
+@pytest.mark.parametrize("planks,expected", [(5, ["wood"]), (6, ["craft", "craft"])])
+def test_a_door_is_crafted_from_carried_planks_before_gathering(monkeypatch, planks, expected):
+    site = Site(monkeypatch, {}, {"minecraft:oak_planks": planks})
+    assert not site.build()
+    assert site.calls == expected
+
+
+def test_a_whole_shell_sends_no_upkeep_pass_out_for_materials(monkeypatch):
+    # A pass can be here only to clear the interior.
+    site = Site(monkeypatch, {}, {"minecraft:oak_planks": 4}, door=True)
     assert site.build()
     assert site.calls == []
 
