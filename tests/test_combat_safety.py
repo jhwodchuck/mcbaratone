@@ -460,7 +460,6 @@ def test_aquatic_hunt_surfaces_until_head_reaches_air(monkeypatch):
     class SurfaceTransport(CombatTransport):
         def __init__(self):
             super().__init__(health=18.0)
-            self.block_reads = 0
 
         def dispatch(self, route, payload):
             self.calls.append((route, payload))
@@ -470,14 +469,9 @@ def test_aquatic_hunt_surfaces_until_head_reaches_air(monkeypatch):
                     "block_position": {"x": 4, "y": 61, "z": 8},
                 }
             if route == "get_block":
-                self.block_reads += 1
-                return {
-                    "id": (
-                        "minecraft:water"
-                        if self.block_reads <= 34
-                        else "minecraft:air"
-                    )
-                }
+                # Water everywhere until the fallback command brings the head up.
+                surfaced = ("chat", {"message": "#surface"}) in self.calls
+                return {"id": "minecraft:air" if surfaced else "minecraft:water"}
             return {}
 
     transport = SurfaceTransport()
