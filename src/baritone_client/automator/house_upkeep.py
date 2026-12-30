@@ -20,8 +20,9 @@ from typing import Any, Mapping, Optional, Tuple
 #: threshold: a bot should not detour to place cobblestone while critical.
 HOUSE_UPKEEP_MIN_HEALTH = 12.0
 HOUSE_STRUCTURE_RECHECK_INTERVAL = 1800.0
-#: The builder waits for morning when a large repair starts later than this.
-REPAIR_DAY_END = 9000
+#: A large repair must place its first block before tick 9000. Leave time for
+#: the surveys and the walk, which took about 1600 ticks in simulation.
+REPAIR_DAY_END = 7000
 REPAIR_RETRY = "house_repair_retry"
 
 
@@ -192,7 +193,7 @@ def progression_repair(state: Any, signals: Any, now: float, cooldown_ready: boo
 
     Live A1 (2026-12-15 to 12-29): once a milestone was planned every turn, the
     selector above was never reached again. An explosion then opened the house
-    and nothing looked at it. This offer places what is carried, in daylight
+    and nothing looked at it. This offer places what is carried, in the morning
     only, and waits half an hour after a pass that placed nothing.
     """
     from ..common.base import _ALL_PLANKS
@@ -302,7 +303,8 @@ def run_house_upkeep(
     # repair that follows closes the hole in the same pass.
     if clutter_before:
         clear_house_interior(client, x, y, z)
-    complete = house_utils.build_good_house(client, x, y, z)
+    # One bounded turn: waiting out a night here would also stop every other job.
+    complete = house_utils.build_good_house(client, x, y, z, upkeep=True)
     after, progress = _survey()
     clutter_after = int(progress.get("interior_clutter", 0) or 0)
     if complete and clutter_after == 0:

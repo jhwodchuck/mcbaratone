@@ -3,8 +3,8 @@
 Live A1 (2026-12-29): an explosion took 50 wall and roof blocks and the door.
 The pack held 64 planks and 17 doors, which covers the whole repair. The builder
 still reserved 18 planks to craft a door, asked for 68, and gave up when a full
-pack could not take four more. A repair now counts a carried door and spends
-what it has before anyone walks off to gather more.
+pack could not take four more. A carried door now counts, and an upkeep repair
+spends what it has before anyone walks off to gather more.
 
 Inventory goes through ``base`` at call time, so the house code and its tests
 share one implementation.
@@ -27,8 +27,9 @@ def _planks(client) -> int:
 def planks_ready(client, missing_shell: int, door_present: bool, repairing: bool) -> bool:
     """Whether wall, roof and door work can start, gathering wood if it must.
 
-    A new house still waits for its full material list. A repair places what
-    is carried: every block closes a hole, and the next pass finds the rest.
+    A build phase still waits for its full material list. An upkeep repair
+    (``repairing``) places what is carried: every block closes a hole, and the
+    next pass finds the rest.
     """
     from . import base
 
@@ -51,7 +52,7 @@ def planks_ready(client, missing_shell: int, door_present: bool, repairing: bool
 
 
 def must_gather_stone(missing_floor: int, carried: int, required: int, repairing: bool) -> bool:
-    """A repair digs for stone only when a floor hole has nothing to fill it."""
+    """An upkeep repair digs for stone only when a floor hole has nothing to fill it."""
     if repairing:
         return missing_floor > 0 and carried <= 0
     return carried < required

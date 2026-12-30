@@ -47,7 +47,7 @@ def test_progression_turn_offers_the_house_repair(home):
 
 
 @pytest.mark.parametrize("change", [
-    dict(world_time=24000 * 9 + 9000), dict(world_time=-1), dict(health=11), dict(nearby_hostiles=1),
+    dict(world_time=24000 * 9 + 7000), dict(world_time=-1), dict(health=11), dict(nearby_hostiles=1),
     dict(position=(150, 64, 20)), dict(inventory={"minecraft:bread": 42}),
 ])
 def test_no_repair_when_late_unsafe_away_or_without_planks(home, change):
@@ -101,7 +101,7 @@ def test_only_a_fruitless_pass_waits_half_an_hour(home, monkeypatch, after, wait
                 "roof_total": 49, "door_present": False}
 
     monkeypatch.setattr(base, "summarize_house_progress", progress)
-    monkeypatch.setattr(base, "build_good_house", lambda *_: built.append(1) and False)
+    monkeypatch.setattr(base, "build_good_house", lambda *_a, **_k: built.append(1) and False)
     monkeypatch.setattr("baritone_client.common.navigation.goto", lambda *_a, **_k: True)
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a, **_k: {}))
     success, *_ = house_upkeep.run_house_upkeep(client, state)
@@ -125,12 +125,14 @@ class Site:
         if door:
             self.blocks[DOOR] = "minecraft:oak_door"
         self.calls = []
+        self.clock = 1000
         self.client = SimpleNamespace(transport=SimpleNamespace(dispatch=self.dispatch))
         monkeypatch.setattr(base, "count_item", lambda _c, item: self.inventory.get(item, 0))
         monkeypatch.setattr(base, "robust_place", self.place)
         monkeypatch.setattr(base, "_place_north_wall_door",
                             lambda _c, x, y, z, item: self.place(_c, x, y, z, item))
-        monkeypatch.setattr(base, "wait_for_safe_daylight", lambda *_a, **_k: True)
+        monkeypatch.setattr(base, "wait_for_safe_daylight", lambda *_a, **_k: self.calls.append("wait") or True)
+        monkeypatch.setattr(base.time, "sleep", self.sleep)
         monkeypatch.setattr("baritone_client.common.harness_ops.move_near", lambda *_a, **_k: True)
         monkeypatch.setattr(base, "craft", self.log("craft"))
         monkeypatch.setattr("baritone_client.common.resources.gather_wood", self.log("wood"))
@@ -139,10 +141,13 @@ class Site:
     def log(self, name):
         return lambda *_a, **_k: self.calls.append(name) and False
 
+    def sleep(self, seconds):
+        self.clock += int(seconds * 20)
+
     def dispatch(self, command, payload):
         if command == "get_block":
             return {"id": self.blocks.get((payload["x"], payload["y"], payload["z"]), "minecraft:air")}
-        return {"world_time": 1000} if command == "get_state" else {}
+        return {"world_time": self.clock} if command == "get_state" else {}
 
     def place(self, _client, x, y, z, item):
         if self.inventory.get(item, 0) <= 0:
@@ -151,8 +156,8 @@ class Site:
         self.blocks[(x, y, z)] = item
         return True
 
-    def build(self):
-        return base.build_good_house(self.client, *ORIGIN)
+    def build(self, upkeep=True):
+        return base.build_good_house(self.client, *ORIGIN, upkeep=upkeep)
 
     def holes(self):
         return sum(1 for x, y, z, role in base._good_house_plan(*ORIGIN)
@@ -205,3 +210,37 @@ def test_a_missing_door_alone_needs_no_planks_when_one_is_carried(monkeypatch):
     site = Site(monkeypatch, {}, {"minecraft:oak_door": 1})
     assert site.build()
     assert site.calls == []
+
+
+def test_a_build_phase_keeps_its_gathering_and_its_stone_reserve(monkeypatch):
+    holes, stock = {"floor": 2, "shell": 1}, {"minecraft:oak_planks": 64, "minecraft:oak_door": 1,
+                                              "minecraft:cobblestone": 5}
+    site = Site(monkeypatch, holes, stock)
+    site.build(upkeep=False)
+    assert site.calls == ["stone", "wait"]
+    site = Site(monkeypatch, {"shell": 30}, {"minecraft:oak_planks": 12, "minecraft:oak_door": 1})
+    assert not site.build(upkeep=False)
+    assert site.calls == ["wood"]
+
+
+@pytest.mark.parametrize("clock", [9000, 13000, 23000])
+def test_an_upkeep_pass_never_waits_for_morning(monkeypatch, clock):
+    site = Site(monkeypatch, {"shell": 39, "roof": 11}, {"minecraft:oak_planks": 64, "minecraft:oak_door": 1})
+    site.clock = clock
+    assert not site.build()
+    assert site.calls == [] and site.holes() == 50
+    assert site.clock - clock < 100
+
+
+def test_an_upkeep_pass_stops_between_stages_when_the_day_runs_out(monkeypatch):
+    site = Site(monkeypatch, {"shell": 20, "roof": 13}, {"minecraft:oak_planks": 64, "minecraft:oak_door": 1})
+    site.clock = 8000
+    place = site.place
+
+    def slow(*args):
+        site.clock += 60
+        return place(*args)
+
+    monkeypatch.setattr(base, "robust_place", slow)
+    assert not site.build()
+    assert site.calls == [] and site.holes() == 13

@@ -258,7 +258,7 @@ def _upkeep(monkeypatch, surveys, build, cleared=None, **shell_overrides):
              "shell_total": 70, "roof_total": 49, "door_present": True, **shell_overrides}
     progress = iter([{**shell, "interior_clutter": count} for count in surveys])
     monkeypatch.setattr(base, "summarize_house_progress", lambda *_a: next(progress))
-    monkeypatch.setattr(base, "build_good_house", build)
+    monkeypatch.setattr(base, "build_good_house", lambda *args, **_k: build(*args))
     monkeypatch.setattr(
         house_clearing, "clear_house_interior",
         lambda *_a: (cleared if cleared is not None else []).append(_a[1:]) or False,
