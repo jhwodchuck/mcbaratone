@@ -108,14 +108,14 @@ def _close_return(rec):
         rec["return_edge_checked"] = True
 
 
-def resume_return(client, state, *, ready=None):
+def resume_return(client, state, *, ready=None, key="iron_stockpile", make=None):
     """Before starting surface jobs, retry an interrupted return near its deep route."""
     from .tunnel_miner import TunnelMiner, MineAbort, MAX_TRAIL
     from .combat import ensure_alive
     from .tunnel_travel_defense import _valid_step
 
-    rec = (getattr(state, "custom_data", None) or {}).get("iron_stockpile")
-    legacy = legacy_return_due(state)
+    rec = (getattr(state, "custom_data", None) or {}).get(key)
+    legacy = key == "iron_stockpile" and legacy_return_due(state)
     if not legacy and (not isinstance(rec, dict) or rec.get("return_pending") is not True):
         return None
     raw = rec.get("spine")
@@ -125,7 +125,7 @@ def resume_return(client, state, *, ready=None):
             or len(set(spine)) != len(spine)):
         _close_return(rec)
         return "tunnel return route invalid"
-    miner = TunnelMiner(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
+    miner = (make or TunnelMiner)(client, surface_y=spine[0][1], deadline=time.monotonic(), spine=spine)
     try:
         live = miner.state()
     except MineAbort:

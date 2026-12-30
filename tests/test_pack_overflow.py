@@ -80,3 +80,69 @@ def test_no_repeat_or_unfunded_expansion(tidy, monkeypatch, case):
             row.update(id="minecraft:iron_ingot", count=1)
     assert not run()[0]
     assert events[-1]["outcome"].startswith("cleanup_stalled_")
+
+
+@pytest.fixture
+def stuck(tidy, monkeypatch):
+    """Every slot taken, full home chests, and planks that cannot be crafted."""
+    raw, state, events, run = tidy
+    raw.update(pack(0))
+    for row in raw["inventory"]:
+        row["plain_for_feed"] = True
+    raw["inventory"][3].update(id="minecraft:netherrack", count=64)
+    raw["inventory"][4].update(id="minecraft:cobblestone", count=53)
+    raw["inventory"][5].update(id="minecraft:cobblestone", count=14)
+    raw["inventory"][6].update(id="minecraft:oak_planks", count=64)
+    raw["inventory"][7].update(id="minecraft:oak_door", count=17)
+    thrown = []
+
+    def drop(_client, items, max_stacks=None, retain_counts=None):
+        assert retain_counts == {"minecraft:cobblestone": 64}
+        rows = [row for row in raw["inventory"] if row["id"] in items and row["id"] != "minecraft:cobblestone"]
+        for row in rows[:max_stacks]:
+            thrown.append(row["id"])
+            row.update(id="minecraft:air", count=0)
+        return len(rows[:max_stacks])
+
+    monkeypatch.setattr("baritone_client.common.inventory.drop_items", drop)
+    return raw, events, run, thrown
+
+
+def test_a_full_pack_throws_one_spoil_stack_to_craft_its_chest(stuck, monkeypatch):
+    raw, events, run, thrown = stuck
+
+    def overflow(_client, _state, _anchor, _required, items, _retains):
+        assert sum(row["count"] == 0 for row in raw["inventory"]) == 1
+        assert "minecraft:oak_door" in items and "minecraft:oak_planks" not in items
+        raw.update(pack(10))
+        return True
+
+    monkeypatch.setattr(mining_storage, "bank_mining_overflow", overflow)
+    assert run()[0] and thrown == ["minecraft:netherrack"]
+    assert "crafting_room_made" in [e["outcome"] for e in events]
+
+
+@pytest.mark.parametrize("case", ["none", "named", "throw_failed"])
+def test_a_full_pack_without_a_verified_free_slot_stays_put(stuck, monkeypatch, case):
+    raw, events, run, thrown = stuck
+    if case == "none":
+        raw["inventory"][3].update(id="minecraft:iron_ingot")
+    elif case == "named":
+        raw["inventory"][3]["plain_for_feed"] = False
+    else:
+        monkeypatch.setattr("baritone_client.common.inventory.drop_items", lambda *a, **k: 1)
+    ok, detail, *_ = run()
+    assert not ok and "no_crafting_room" in detail and not thrown
+
+
+def test_more_room_is_made_when_the_wood_must_be_fetched_too(stuck, monkeypatch):
+    raw, events, run, thrown = stuck
+    raw["inventory"][6]["count"] = 4
+    for slot, item in enumerate(("tuff", "diorite", "granite"), start=8):
+        raw["inventory"][slot].update(id=f"minecraft:{item}", count=5)
+    from baritone_client.automator import pack_supplies
+
+    monkeypatch.setattr(pack_supplies, "supply_capacity",
+                        lambda *_: sum(row["count"] == 0 for row in raw["inventory"]) == 3 and False)
+    ok, detail, *_ = run()
+    assert ok and len(thrown) == 3

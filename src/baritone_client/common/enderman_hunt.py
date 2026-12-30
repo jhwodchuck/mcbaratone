@@ -398,7 +398,7 @@ def _resume_watch(client, center, hunt, deadline):
     return True
 
 
-def _watch(client, center, hunt, target, deadline):
+def _watch(client, center, hunt, target, deadline, *, note=None):
     last_seen = {}
     resumes = 0
 
@@ -457,6 +457,8 @@ def _watch(client, center, hunt, target, deadline):
         visible.update(e["uuid"] for e in nearby if e["can_see_player"])
         eligible.update(e["uuid"] for e in seen)
         if now >= next_report:
+            if note is not None:
+                note(nearby)
             hunt.record("watch", position=center, pearls=pearls, health=live["health"],
                         reason=(f"night tick {tick}, distinct Endermen within 60m since last report: "
                                 f"living={len(living)} visible={len(visible)} eligible={len(eligible)} "
@@ -511,7 +513,10 @@ def hunt_endermen(client, target_count: int = 12, timeout: int = 900, *, state=N
             if center:
                 from .pearl_watch_guard import guard_watch
                 with guard_watch(client, center, pearl_shelter.covered):
-                    reason = _watch(client, center, hunt, target_count, deadline)
+                    from ..automator.pit_hunt import survey
+
+                    reason = _watch(client, center, hunt, target_count, deadline,
+                                    note=lambda seen: survey(client, state, entities=seen, height=center[1]))
             elif not local_only and reason in ("shelter_materials", "site_deferred", "no_safe_site",
                                                 "await_daylight", "survey_exhausted"):
                 _return_after_survey(client, state, hunt, reason, deadline)

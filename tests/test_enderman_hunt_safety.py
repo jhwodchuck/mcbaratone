@@ -611,7 +611,7 @@ def test_verified_construction_holds_are_bounded_and_record_final_counts(monkeyp
     assert ends[-1]["reason"] == "shelter_deferred"
     assert state.custom_data["pearl_scout"]["deferred"] == 0
     monkeypatch.setattr(enderman_hunt.pearl_shelter, "prepare", lambda c, s, goal: goal)
-    monkeypatch.setattr(enderman_hunt, "_watch", lambda *_: "barren")
+    monkeypatch.setattr(enderman_hunt, "_watch", lambda *_, **__: "barren")
     assert enderman_hunt.hunt_endermen(client, state=state) == 1
     assert "build_holds" not in state.custom_data["pearl_scout"]
 

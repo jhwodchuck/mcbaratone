@@ -111,6 +111,13 @@ def test_building_parts_and_kit_stay_off_the_pickup_list(item):
     assert "minecraft:" + item not in pack_upkeep.BANKABLE_PICKUPS
 
 
+@pytest.mark.parametrize("count, banked", [(8, False), (17, True)])
+def test_only_a_pile_of_doors_is_banked(count, banked):
+    raw = live_pack()
+    raw["inventory"][0].update(id="minecraft:oak_door", count=count)
+    assert ("minecraft:oak_door" in eligible(raw)) is banked
+
+
 # --- worn spares -------------------------------------------------------------
 
 def plain(slot, name, damage, maximum):
