@@ -643,3 +643,31 @@ def test_restore_only_recorded_sheltered_corner(monkeypatch, state, case):
     assert ok == bool(crafts) == (case == "ok")
     assert placed == ([dict(x=10, y=66, z=10, block="minecraft:crafting_table")]
                       if case in ("ok", "refused") else [])
+
+
+@pytest.mark.parametrize("case", ["empty", "cursor", "ingredient", "result", "changed", "partial", "chest"])
+def test_bread_releases_only_same_empty_table(monkeypatch, state, case):
+    client = _Client(HOME)
+    _mock_known_house(monkeypatch, client)
+    monkeypatch.setattr("baritone_client.common.enclosed_workstation.sheltered_bread_table",
+                        lambda _: (True, TABLE))
+    routes = []
+
+    def dispatch(route, payload):
+        if route == "get_screen":
+            routes.append(route)
+            slots = [dict(slot=i, id="minecraft:air", count=0) for i in range(46)]
+            if case in ("ingredient", "result"):
+                slots[int(case == "ingredient")].update(id="minecraft:wheat", count=1)
+            return dict(type="ChestMenu" if case == "chest" else "CraftingMenu",
+                        sync_id=len(routes) if case == "changed" else 1,
+                        cursor_empty=case != "cursor", slots=slots[:-1] if case == "partial" else slots)
+        if route == "close_screen":
+            routes.append(route)
+            return {}
+        return client.dispatch(route, payload)
+
+    client.transport.dispatch = dispatch
+    assert _call(client, state, survival_ready=lambda _: True, return_home=lambda *_: False,
+                 craft=lambda *_: True)
+    assert routes.count("close_screen") == int(case == "empty")
