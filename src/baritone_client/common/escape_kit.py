@@ -84,29 +84,18 @@ def _home(client, anchor):
 
 def _fetch(client, state, anchor, items, target):
     """Only one managed home source per material. Verify the transfer before continuing."""
-    from ..automator.spent_gear import _home_rows, reserved_home_cells
-    from ..automator.station_supplies import _Stock
-    from .storage_access import unavailable
-    from .storage_organizer import _fleet_managed
+    from .storage_reconcile import home_sources
 
-    catalog = _Stock(state)
-    allowed = {p for p, row, _ in _home_rows(catalog, anchor)
-               if row.get("capacity_slots") in (27, 54) and _fleet_managed(row)}
-    allowed -= reserved_home_cells(catalog, items) | unavailable(state)
-    for item in items:
-        for row in catalog.find_item(item):
-            pos = tuple(row[k] for k in "xyz")
-            if pos not in allowed or row["dimension"] != "minecraft:overworld":
-                continue
-            if not _home(client, anchor):
-                return False
-            snapshot = _snapshot(client)
-            before = sum(snapshot[i] for i in items)
-            moved = withdraw_bounded_items(client, pos, items, target_total=target, open_attempts=1,
-                                           allow_recovery_access=False, require_plain_feed=True)
-            after = _snapshot(client)
-            return (not getattr(client, "_storage_survival_abort", False)
-                    and moved >= 0 and sum(after[i] for i in items) == before + moved)
+    for pos in home_sources(client, state, items, anchor):
+        if not _home(client, anchor):
+            return False
+        snapshot = _snapshot(client)
+        before = sum(snapshot[i] for i in items)
+        moved = withdraw_bounded_items(client, pos, items, target_total=target, open_attempts=1,
+                                       allow_recovery_access=False, require_plain_feed=True)
+        after = _snapshot(client)
+        return (not getattr(client, "_storage_survival_abort", False)
+                and moved >= 0 and sum(after[i] for i in items) == before + moved)
     return True
 
 
@@ -132,12 +121,17 @@ def _restock(client, state, pack, gold=False):
         if not _fetch(client, state, anchor, [COBBLE], stone):
             return _report(pack, "stone_transfer_unverified")
         pack = _snapshot(client, gold)
-        if pack[COBBLE] < stone:
+        if pack[COBBLE] < stone and (missing or gold or pack[COBBLE] < BLOCKS - 8):
             return _report(pack, "insufficient_stone")
     if pack["planks"] + 4 * pack["logs"] < boards:
         if not _fetch(client, state, anchor, PLANK_ITEMS, boards):
             return _report(pack, "plank_transfer_unverified")
         pack = _snapshot(client, gold)
+        logs = ceil((boards - pack["planks"]) / 4)
+        if logs > pack["logs"]:
+            if not _fetch(client, state, anchor, tuple(LOG_TO_PLANKS), logs):
+                return _report(pack, "log_transfer_unverified")
+            pack = _snapshot(client, gold)
         wanted = ceil((boards - pack["planks"]) / 4) - pack["logs"]
         if wanted > 0 and _home(client, anchor):
             gather_charcoal_logs(client, state, wanted, anchor)
@@ -171,11 +165,18 @@ def _restock(client, state, pack, gold=False):
         if not made or after[item] != pack[item] + amount:
             return _report(after, "unverified_" + item.split(":")[-1])
         pack = after
+    if pack[COBBLE] < BLOCKS and not gold:
+        from .entrance_stone import replenish
+
+        returned = replenish(client, state, anchor)
+        pack = _snapshot(client)
+        if not returned:
+            return _report(pack, "entrance_resupply_deferred")
     return _report(pack) if _home(client, anchor) else _report(pack, "unsafe_or_away")
 
 
 def prepare(client, state, *, gold=False):
-    """Try bounded home resupply. Never mine for the materials needed to leave a mine."""
+    """Try bounded home resupply. Only the shallow saved entrance can supply a small stone deficit."""
     try:
         pack = _snapshot(client, gold)
         if _report(pack):

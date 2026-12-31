@@ -453,6 +453,17 @@ class StorageCatalog(WarehouseCatalogMixin, AidRequestCatalogMixin):
             metadata={"source": "live_block_verification"},
         )
 
+    def retire_snapshot(self, position, *, dimension, last_seen):
+        """Retire only the observed version after a confirmed loaded block mismatch."""
+        with self._connect() as db:
+            result = db.execute(
+                """UPDATE containers SET status='missing'
+                   WHERE world_id=? AND dimension=? AND x=? AND y=? AND z=?
+                     AND last_seen=? AND status!='missing'""",
+                (self.world_id, dimension, *position, last_seen),
+            )
+            return result.rowcount == 1
+
     def lost_after_scan(self, position: Tuple[int, int, int], *, dimension: str) -> bool:
         """Whether a chest whose contents were once read is now marked missing.
 
@@ -677,8 +688,14 @@ def catalog_from_run_dir(
 
 def seed_from_state(client, state) -> int:
     """Register checkpointed chest landmarks without claiming contents are fresh."""
+    from .chest_pairs import observed_dimension
+
+    # Old house and single-storage landmarks have no dimension field. A
+    # restart in another dimension must not clone home storage into it.
+    if observed_dimension(client) not in ("overworld", "minecraft:overworld"):
+        return 0
     catalog = catalog_for(client, state)
-    dimension = _dimension(client)
+    dimension = "minecraft:overworld"
     positions: set[Tuple[int, int, int]] = set()
     try:
         locations = state.get_locations("chest").get("chest", [])
@@ -687,6 +704,8 @@ def seed_from_state(client, state) -> int:
             getattr(state, "custom_data", {}).get("locations", {}).get("chest", [])
         )
     for value in locations:
+        if not isinstance(value, Mapping) or value.get("dimension", dimension) not in ("overworld", dimension):
+            continue
         try:
             positions.add((int(value["x"]), int(value["y"]), int(value["z"])))
         except (KeyError, TypeError, ValueError):
@@ -698,7 +717,8 @@ def seed_from_state(client, state) -> int:
     try:
         legacy = json.loads(legacy_path.read_text(encoding="utf-8"))
         data = legacy.get("data", legacy)
-        positions.add((int(data["x"]), int(data["y"]), int(data["z"])))
+        if isinstance(data, Mapping) and data.get("dimension", dimension) in ("overworld", dimension):
+            positions.add((int(data["x"]), int(data["y"]), int(data["z"])))
     except (OSError, ValueError, TypeError, KeyError):
         pass
 

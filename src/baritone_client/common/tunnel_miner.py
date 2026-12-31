@@ -417,6 +417,7 @@ class TunnelMiner:
     def _hop(
         self, cells: Sequence[Cell], *, timeout: int = 40,
         returning: bool = False, return_deadline: Optional[float] = None,
+        lookahead: Optional[Cell] = None,
     ) -> None:
         from .navigation import goto
         from .home_surface import _read_break_setting, _write_break_setting
@@ -437,7 +438,7 @@ class TunnelMiner:
             index = 0
             while index < len(cells):
                 target = cells[index]
-                beyond = cells[index + 1] if index + 1 < len(cells) else None
+                beyond = cells[index + 1] if index + 1 < len(cells) else lookahead
                 if return_deadline is not None and time.monotonic() >= return_deadline:
                     raise MineAbort("return route time limit")
                 dx, dy, dz = (target[i] - here[i] for i in range(3))

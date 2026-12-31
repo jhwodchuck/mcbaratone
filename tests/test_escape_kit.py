@@ -167,9 +167,21 @@ def test_one_managed_source_with_physical_delta(client, monkeypatch, delta, expe
     catalog = SimpleNamespace(find_item=lambda _: [
         dict(x=x, y=3, z=5, dimension="minecraft:overworld") for x in range(4)
     ])
+    dispatch = client.dispatch
+
+    def observe(route, params):
+        if route == "get_state":
+            return {"dimension": "minecraft:overworld"}
+        if route == "get_block":
+            assert params == dict(x=3, y=3, z=5)
+            return dict(id="minecraft:chest", loaded=True, state={"type": "single"})
+        return dispatch(route, params)
+
+    monkeypatch.setattr(client, "dispatch", observe)
     monkeypatch.setattr(station_supplies, "_Stock", lambda _: catalog)
     monkeypatch.setattr(spent_gear, "_home_rows", lambda *a: [
-        ((x, 3, 5), {"capacity_slots": 27, "managed": x > 0}, 0) for x in range(4)
+        ((x, 3, 5), {"capacity_slots": 27, "managed": x > 0, "dimension": "minecraft:overworld",
+                     "container_type": "minecraft:chest"}, 0) for x in range(4)
     ])
     monkeypatch.setattr(storage_organizer, "_fleet_managed", lambda row: row["managed"])
     monkeypatch.setattr(spent_gear, "reserved_home_cells", lambda *a: {(1, 3, 5)})

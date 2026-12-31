@@ -197,3 +197,28 @@ def test_departure_space_only_combines_carried_pairs(case, monkeypatch, carried)
     monkeypatch.setattr(gear, "_withdraw", lambda *_: pytest.fail("storage withdrawal"))
     assert bool(gear.select_gear_recycling(bot, state, signals, True)) is carried
     assert gear.run_gear_recycling(bot, state)[0] is carried
+
+
+@pytest.mark.parametrize("case_name", ["pair", "equipped_missing", "enchanted", "usable", "unknown"])
+def test_recycle_worn_copper_backups_only_beside_worn_piece(case, case_name):
+    bot, state = case
+    item = "minecraft:copper_boots"
+    bot.slots[8] = piece(8, 110, item)
+    for i in (10, 11):
+        bot.slots[i] = piece(i, 115, item)
+    if case_name == "equipped_missing":
+        bot.slots[8] = empty(8)
+    elif case_name == "enchanted":
+        bot.slots[10]["enchantments"] = ["protection"]
+    elif case_name == "usable":
+        bot.slots[10]["damage"] = 50
+    elif case_name == "unknown":
+        del bot.slots[10]["plain_for_repair"]
+    old = deepcopy(bot.slots)
+    if case_name != "pair":
+        assert not gear._candidate(bot.slots, 36, state)
+        return
+    assert not gear._candidate(bot.slots, 10, state)
+    assert gear.run_gear_recycling(bot, state)[0]
+    assert bot.slots[5:9] == old[5:9]
+    assert bot.slots[12] == piece(12, 30, item)
