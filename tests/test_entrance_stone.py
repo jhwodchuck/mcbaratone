@@ -74,8 +74,28 @@ def test_take_four_from_sealed_sides_only(monkeypatch):
         dug.append(target)
         client.slots[4]["count"] += 1
 
-    miner = SimpleNamespace(client=client, dig=dig, check=lambda: True, _hop=lambda *a, **kw: None)
+    miner = SimpleNamespace(client=client, dig=dig, check=lambda: True, _hop=lambda *a, **kw: None, cell=lambda: route[1])
     monkeypatch.setattr(side.pearl_shelter, "_safe", lambda *_: True)
     monkeypatch.setattr(side, "time", SimpleNamespace(sleep=lambda *_: None))
     side._collect(miner, route, {(x, 0) for x in range(-1, 3)}, lambda _: side.STONE)
     assert len(dug) == 4 and kit.ready(client)
+
+
+def test_overshoot_uses_next_verified_stand(monkeypatch):
+    route = [(n, 64, 0) for n in range(4)]
+    hops = []
+    def hop(cells, *, lookahead, timeout):
+        hops.append((cells[0], lookahead))
+    miner = SimpleNamespace(_hop=hop, cell=lambda: route[2] if len(hops) == 1 else route[3])
+    side._collect(miner, route, set(), lambda _: "minecraft:air")
+    assert hops == [(route[1], route[2]), (route[3], None)]
+
+
+def test_failed_approach_marks_only_proven_route_displacement():
+    route = [(n, 64, 0) for n in range(3)]
+    rec = {"spine": route}
+    state = SimpleNamespace(custom_data={"iron_stockpile": rec})
+    for p in [route[0], (20, 60, 0), route[2]]:
+        side._mark_displaced(state, SimpleNamespace(cell=lambda: p), route)
+        assert bool(rec.get("return_pending")) == (p == route[2])
+    assert rec["return_best_index"] == 3 and rec["return_attempts"] == 0

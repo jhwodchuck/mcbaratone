@@ -52,9 +52,18 @@ def _sealed(block, stand, target, opened):
 
 def _collect(miner, route, protected, block):
     opened = set()
-    for i, stand in enumerate(route):
+    i = 0
+    while i < len(route):
         if i:
-            miner._hop([stand], timeout=16)
+            beyond = route[i + 1] if i + 1 < len(route) else None
+            miner._hop([route[i]], timeout=16, lookahead=beyond)
+            actual = miner.cell()
+            if beyond is not None and actual == beyond:
+                i += 1
+            elif actual != route[i]:
+                raise MineAbort("unexpected collection stand")
+        stand = route[i]
+        i += 1
         x, y, z = stand
         for dx, dz in SIDES:
             if (x + dx, z + dz) in protected:
@@ -84,6 +93,16 @@ def _collect(miner, route, protected, block):
                     return
 
 
+def _pending(state, value):
+    record = state.custom_data["iron_stockpile"]
+    record.update(return_pending=value, return_attempts=0, return_best_index=len(record["spine"]))
+
+
+def _mark_displaced(state, miner, route):
+    if miner.cell() in route[1:]:
+        _pending(state, True)
+
+
 @avoiding_water
 def replenish(client, state, anchor):
     """Use the recorded corridor only, then retrace before any normal departure."""
@@ -103,18 +122,33 @@ def replenish(client, state, anchor):
         miner = TunnelMiner(client, surface_y=route[0][1], deadline=time.monotonic() + 210,
                             spine=route, prefer_stone=True, patience=3)
         miner.reserve_escape_pick = True
-        if not navigation.goto(client, *route[0], timeout=90, tolerance=0.8) or miner.cell() != route[0]:
-            emit_diagnostic("entrance_stone", reason="approach_failed")
-            return False
         reason = "finished"
+        entered = False
         try:
-            with tunnel_work.working(client):
-                _collect(miner, route, protected, block)
+            reached = navigation.goto(client, *route[0], timeout=90, tolerance=0.8)
+            if getattr(client, "_last_navigation_survival_abort", False):
+                _mark_displaced(state, miner, route)
+                return False
+            entered = reached and miner.cell() == route[0]
+            if entered:
+                with tunnel_work.working(client):
+                    _collect(miner, route, protected, block)
+            else:
+                reason = "approach_failed"
         except INTERRUPTS:
             raise
         except Exception as exc:
             reason = exc.reason if isinstance(exc, MineAbort) else type(exc).__name__
-        returned = miner.retreat() and house_door_travel.return_to_saved_house(client, state, anchor)
+        if reason == "died":
+            return False
+        if entered or miner.cell() in route:
+            _pending(state, True)
+            if not miner.retreat():
+                emit_diagnostic("entrance_stone", reason=reason, returned=False,
+                                retreat_reason=miner.stats.retreat_reason)
+                return False
+            _pending(state, False)
+        returned = house_door_travel.return_to_saved_house(client, state, anchor)
         emit_diagnostic("entrance_stone", reason=reason, returned=returned, before=pack[kit.COBBLE],
                         after=kit._snapshot(client)[kit.COBBLE], dug=miner.stats.dug)
         return returned and reason == "finished"

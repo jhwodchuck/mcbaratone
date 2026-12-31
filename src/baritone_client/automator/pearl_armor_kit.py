@@ -269,13 +269,14 @@ def _repair_target(client, state, anchor):
     missing = gaps(client)
     if not missing:
         return None
+    funded = next((item for item, cost in ARMOR_PLAN if item in missing and cost <= pack[IRON]), None)
     if SHIELD in missing:
         available = pack["planks"] + 4 * pack["logs"]
         # Stored materials justify a local attempt only. Verify each transfer.
         short = _shield_boards(pack) - available
-        if short <= 0 or _stored_boards(state, anchor, short):
+        if short <= 0 or (not funded and _stored_boards(state, anchor, short)):
             return SHIELD
-    return next((item for item, cost in ARMOR_PLAN if item in missing and cost <= pack[IRON]), None)
+    return funded
 
 
 def local_repair_offer(client, state, signals):

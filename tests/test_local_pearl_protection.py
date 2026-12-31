@@ -124,3 +124,10 @@ def test_death_interrupts_repair(home, monkeypatch):
     monkeypatch.setattr(escape_kit, "_home", died)
     with pytest.raises(PlayerDeathDetected):
         kit.local_repair(home.client, home.state)
+
+
+def test_stored_wood_hint_cannot_displace_funded_armor(home):
+    home.pack[kit.IRON] = 4
+    assert kit._repair_target(home.client, home.state, HOME) == BOOTS
+    home.pack["planks"] = 14
+    assert kit._repair_target(home.client, home.state, HOME) == kit.SHIELD
