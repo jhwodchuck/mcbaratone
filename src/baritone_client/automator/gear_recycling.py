@@ -1,6 +1,6 @@
 """Combine two retired home items in the player's 2x2 crafting grid.
 
-Only standard iron armour and stone/iron picks with positive bridge proof
+Only standard iron or copper armour and stone/iron picks with positive bridge proof
 that no custom components are present qualify. Older bridges cannot prove
 this and leave the items alone. Never use unassigned or player-owned storage. No cursor
 clicks, drops, or speculative retries after uncertain input.
@@ -24,6 +24,8 @@ from .spent_gear import _home_rows, reserved_home_cells, spent_gear
 
 SCORE = 165
 DURABILITY = {
+    "minecraft:copper_helmet": 121, "minecraft:copper_chestplate": 176,
+    "minecraft:copper_leggings": 165, "minecraft:copper_boots": 143,
     "minecraft:iron_helmet": 165, "minecraft:iron_chestplate": 240,
     "minecraft:iron_leggings": 225, "minecraft:iron_boots": 195,
     "minecraft:iron_pickaxe": 250, "minecraft:stone_pickaxe": 131,
@@ -102,7 +104,24 @@ def _candidate(slots, selected, state=None):
     worn = slots[5:9]
     protected = protected_gear_slots(state, pack, worn)
     pair = _pair([s for s in pack if s["slot"] not in protected], spent_gear(pack, worn), selected)
-    return pair or _recoverable_picks(pack, selected)
+    return pair or _recoverable_picks(pack, selected) or _worn_copper(pack, worn, selected)
+
+
+def _worn_copper(pack, worn, selected):
+    """Merge two sub-reserve backups without touching the equipped piece."""
+    from ..common.inventory import MIN_COMBAT_ARMOR_DURABILITY
+
+    for slot, part in enumerate(("helmet", "chestplate", "leggings", "boots")):
+        item = "minecraft:copper_" + part
+        equipped = worn[slot]
+        if (equipped.get("id") != item or not _plain(equipped)
+                or equipped["slot"] != slot + 5):
+            continue
+        retired = [s for s in pack if s["id"] == item and s["slot"] != selected and _plain(s)
+                   and s["max_damage"] - s["damage"] <= MIN_COMBAT_ARMOR_DURABILITY]
+        if len(retired) >= 2:
+            return sorted(retired, key=lambda s: s["damage"])[:2]
+    return None
 
 
 def _stores(client, state, anchor):
