@@ -4,7 +4,7 @@ import math
 import time
 
 from ..observability import emit_diagnostic
-from . import escape_kit as kit, house_door_travel, navigation, pearl_shelter, tunnel_work
+from . import escape_kit as kit, house_door_travel, mine_approach, pearl_shelter, tunnel_work
 from .path_lighting import INTERRUPTS
 from .tunnel_miner import MineAbort, TunnelMiner
 from .tunnel_travel_defense import _supported_open_cell, _valid_cell, _valid_step, intact_route_start
@@ -125,7 +125,7 @@ def replenish(client, state, anchor):
         reason = "finished"
         entered = False
         try:
-            reached = navigation.goto(client, *route[0], timeout=90, tolerance=0.8)
+            reached = mine_approach.approach(client, anchor, route[0], timeout=90)
             if getattr(client, "_last_navigation_survival_abort", False):
                 _mark_displaced(state, miner, route)
                 return False
@@ -143,7 +143,7 @@ def replenish(client, state, anchor):
             return False
         if entered or miner.cell() in route:
             _pending(state, True)
-            if not miner.retreat():
+            if not miner.retreat() or not mine_approach.ascend_to_rim(client, anchor, route[0]):
                 emit_diagnostic("entrance_stone", reason=reason, returned=False,
                                 retreat_reason=miner.stats.retreat_reason)
                 return False

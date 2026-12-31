@@ -604,7 +604,7 @@ def run_supply_trip(client: Any, state: Any, *, now: Optional[float] = None,
 
 
 def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Optional[float], stock=None):
-    from ..common.navigation import goto
+    from ..common.mine_approach import approach, ascend_to_rim
     from ..common.tasks import PlayerDeathDetected, SurvivalRecoveryRequired
     from ..common.tunnel_miner import MineAbort, TunnelMiner, route_travel_seconds, saved_route
     from .armor_recovery import _home, _smelt_raw_iron
@@ -712,7 +712,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
         print(f"IRON SUPPLY: saved route lost its floor near the entrance; starting at step {start} {spine[start]}")
         spine = spine[start:]
     from ..common.defence_walks import walk_resuming
-    if not walk_resuming(client, lambda t: goto(client, *spine[0], timeout=t, tolerance=0.8), 150,
+    if not walk_resuming(client, lambda t: approach(client, anchor, spine[0], t), 150,
                          label="mine entrance approach") or not _at_cell(client, spine[0]):
         rec["approach_failures"] = int(rec.get("approach_failures", 0) or 0) + 1
         # Interrupted travel does not establish bad terrain or depleted ore.
@@ -764,7 +764,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     finally:
         rec["spine"] = saved_route(route.complete(miner.trail))
     trip.mine_stop = reason or "done"
-    returned = reason != "died" and miner.retreat()
+    returned = reason != "died" and miner.retreat() and ascend_to_rim(client, anchor, spine[0])
     rec["return_pending"] = not returned and reason != "died" and len(rec["spine"]) > 1
     rec.update(return_attempts=0, return_best_index=len(rec["spine"]))
     trip.returned = returned
