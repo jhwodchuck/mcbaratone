@@ -125,7 +125,9 @@ def replenish(client, state, anchor):
         reason = "finished"
         entered = False
         try:
-            reached = mine_approach.approach(client, anchor, route[0], timeout=90)
+            from .defence_walks import walk_resuming
+            reached = walk_resuming(client, lambda t: mine_approach.approach(client, anchor, route[0], t),
+                                    90, label="entrance stone approach")
             if getattr(client, "_last_navigation_survival_abort", False):
                 _mark_displaced(state, miner, route)
                 return False

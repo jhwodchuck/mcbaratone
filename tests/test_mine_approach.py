@@ -88,3 +88,30 @@ def test_approach_outside_view_advances_on_confirmed_level_ground(walk):
     walk.blocks[(19, 69, 0)] = "minecraft:stone"
     assert approach.approach(walk, HOME, STEP, 90)
     assert walk.moves == [(19, 70, 0), RIM, STEP]
+
+
+def test_resume_midway_after_defense(walk, monkeypatch):
+    from baritone_client.common import defence_walks
+
+    walk.position = (2, 66, 0)
+    assert approach.approach(walk, HOME, STEP, 90)
+    assert walk.moves == [STEP]
+    goto = approach.navigation.goto
+
+    def interrupted(client, *args, **kwargs):
+        client.position = (3, 67, 0)
+        client._last_navigation_outcome = "defense_abort"
+        monkeypatch.setattr(approach.navigation, "goto", goto)
+        return False
+
+    monkeypatch.setattr(approach.navigation, "goto", interrupted)
+    monkeypatch.setattr(defence_walks, "_settle", lambda *args: True)
+    assert approach.ascend_to_rim(walk, HOME, STEP)
+    assert walk.moves == [STEP, RIM]
+
+
+def test_off_stairs_underground_cannot_start_a_surface_walk(walk):
+    walk.position = (2, 66, 1)
+    assert not approach.ascend_to_rim(walk, HOME, STEP)
+    assert not approach.approach(walk, HOME, STEP, 90)
+    assert not walk.moves

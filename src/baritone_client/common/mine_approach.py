@@ -94,7 +94,7 @@ def _stage(client, anchor, target, timeout, returning):
     deadline = time.monotonic() + timeout
     with pearl_shelter.movement_guard(client):
         here = _here(client)
-        if not here or returning and here != target:
+        if not here:
             return "start_unverified"
         if not returning and here == target:
             return "arrived"
@@ -109,9 +109,17 @@ def _stage(client, anchor, target, timeout, returning):
         path = _plan(voxels, anchor, target)
         if not path:
             return "stairs_missing"
-        if not returning and not _surface(client, path[-1], deadline):
+        if not returning:
+            path.reverse()
+        if here in path:
+            path = path[path.index(here):]
+            if len(path) == 1:
+                return "arrived" if _clear(lambda p: pearl_shelter._block(client, p), here) else "unsafe"
+        elif returning or here[1] < anchor[1] - 2:
+            return "off_stairs"
+        elif not _surface(client, path[0], deadline):
             return "rim_unreachable"
-        if not _stairs(client, path if returning else path[::-1], deadline):
+        if not _stairs(client, path, deadline):
             return "stairs_unverified"
         return "arrived"
 
@@ -134,4 +142,8 @@ def approach(client, anchor, target, timeout):
 
 
 def ascend_to_rim(client, anchor, target):
-    return not _staged(anchor, target) or _walk(client, anchor, target, 80, True)
+    from .defence_walks import walk_resuming
+
+    return not _staged(anchor, target) or walk_resuming(
+        client, lambda t: _walk(client, anchor, target, t, True), 80, label="mine stairs ascent"
+    )
