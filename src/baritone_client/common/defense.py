@@ -10,6 +10,7 @@ import time
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .defense_evidence import AttackStyle, DefenseDecision, DefenseMode, ThreatAssessment, ThreatProfile
+from .hidden_below import approach_state
 from .projectile_rest import at_rest
 
 
@@ -517,7 +518,7 @@ def assess_threats(
             entity_type, entity, state, distance
         ):
             continue
-        closing = _closing_speed(entity, state)
+        closing = _closing_speed(entity, approach_state(entity, state))
         if _occluded_calm_mob(entity, state, entity_type, profile, distance, closing):
             continue
         if entity_type in _PROJECTILE_TYPES:

@@ -4,6 +4,8 @@ import math
 import time
 from typing import Any, Mapping, Optional, Sequence
 
+from .doorstep import mend_doorstep
+
 
 def _data(response):
     if not isinstance(response, Mapping):
@@ -193,6 +195,13 @@ def _restore_slot(client, slot):
         return False
 
 
+#: Full blocks the base is paved with. A tunnel floor is never one of these.
+_PAVED = frozenset("minecraft:" + name for name in (
+    "polished_andesite", "polished_diorite", "polished_granite",
+    "polished_deepslate", "stone_bricks",
+))
+
+
 def _safe_door_stand(client, position):
     """A floor torch is passable for travel; workstation placement stays strict."""
     from .farming import _block_data
@@ -206,7 +215,7 @@ def _safe_door_stand(client, position):
         floor = _block_data(client, x, y - 1, z).get("id")
         return (feet in {"minecraft:air", "minecraft:torch", "minecraft:wall_torch"}
                 and head == "minecraft:air" and floor not in GRAVITY
-                and (floor in _ALL_PLANKS or is_support(floor)))
+                and (floor in _ALL_PLANKS or floor in _PAVED or is_support(floor)))
     except Exception:
         return False
 
@@ -271,6 +280,8 @@ def _pulse_door_from_side(client, origin, side, *, want_open):
     stand = (ox + 3, oy + 1, oz + (1 if side == "inside" else -1))
     from .navigation import goto
 
+    if side == "outside":
+        mend_doorstep(client, origin)
     if not _safe_door_stand(client, stand):
         return _refused(side, want_open, f"stand {stand} is not a safe standing cell")
     fresh = _state(client)
@@ -417,6 +428,7 @@ def return_to_saved_house(client, state, anchor):
 
         if not _in_house(fresh[1], origin):
             exterior = (ox + 3, oy + 1, oz - 1)
+            mend_doorstep(client, origin)
             if not _safe_door_stand(client, exterior) or not travel(exterior, 150):
                 return False
             if not _open_from_side(client, origin, "outside"):
