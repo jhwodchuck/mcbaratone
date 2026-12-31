@@ -400,6 +400,11 @@ def select_armor_opportunity(
             200,
             f"freezing biome without leather boots ({worn}/4 armour worn)",
         )
+    if needs_resupply(state):
+        from .pearl_armor_kit import local_repair_offer
+
+        if offer := local_repair_offer(client, state, signals):
+            return offer
     # A worn-out piece also outranks the "already dressed" exit below: a
     # helmet at 153/165 damage is still counted in `worn`, so that count
     # alone would hide the one piece about to break outright.
@@ -443,6 +448,10 @@ def run_opportunity(client: Any, state: Any, opportunity: LocalOpportunity):
         from .copper_supply import restock
 
         return restock(client, state)
+    if opportunity.target_item == "pearl_protection":
+        from .pearl_armor_kit import local_repair
+
+        return local_repair(client, state)
     return run_armor_upkeep(client, state)
 
 

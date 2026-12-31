@@ -7,7 +7,7 @@ from ..common.armor_swap import swap_armor_in
 from ..common.combat_action import exclusive_combat_action
 from ..common.copper import COPPER, prefer_copper
 from ..common.combat import eat_until_hunger
-from ..common.combat_loadout import SHIELD, expedition_shield_status
+from ..common.combat_loadout import SHIELD, equip_expedition_shield, expedition_shield_status
 from ..common.food_supply import _base_anchor
 from ..common.health_recovery import recover_health
 from ..common.path_lighting import INTERRUPTS, _read
@@ -202,9 +202,144 @@ def _interim(client, anchor, item, cost):
         emit_diagnostic("pearl_armor", reason="interim_equipped", item=substitute, remaining=equipped["max_damage"])
 
 
+def _shield_boards(pack):
+    """Keep boards for an escape and, when absent, a portable table too."""
+    from ..common import escape_kit
+
+    return 6 + escape_kit.BOARDS + (0 if pack[escape_kit.TABLE] else 4)
+
+
+def _supply_shield(client, state, anchor):
+    from ..common import escape_kit
+    from ..common.resources import LOG_TO_PLANKS, PLANK_ITEMS
+
+    pack = escape_kit._snapshot(client)
+    target = _shield_boards(pack)
+    if pack["planks"] < target:
+        if not escape_kit._fetch(client, state, anchor, PLANK_ITEMS, target):
+            return False
+        pack = escape_kit._snapshot(client)
+    need = max(0, (target - pack["planks"] + 3) // 4)
+    if pack["logs"] < need:
+        if not escape_kit._fetch(client, state, anchor, tuple(LOG_TO_PLANKS), need):
+            return False
+        pack = escape_kit._snapshot(client)
+    if pack["logs"] < need or need > 4:
+        return False
+    for _ in range(need):
+        log = next((item for item in LOG_TO_PLANKS if pack[item]), None)
+        if not log or pack["free"] < 2 or not escape_kit._home(client, anchor):
+            return False
+        if not crafting_grid.craft_planks(client, LOG_TO_PLANKS[log]):
+            return False
+        after = escape_kit._snapshot(client)
+        if after[log] != pack[log] - 1 or after["planks"] != pack["planks"] + 4:
+            return False
+        pack = after
+    return pack["planks"] >= _shield_boards(pack) and pack["free"] >= 1
+
+
+def _stored_boards(state, anchor, short):
+    """Read scoped stock once, without initializing a catalog during selection."""
+    import sqlite3
+    from .station_supplies import _Stock
+    from ..common.resources import LOG_TO_PLANKS, PLANK_ITEMS
+
+    available = 0
+    try:
+        catalog = _Stock(state)
+        for item in (*LOG_TO_PLANKS, *PLANK_ITEMS):
+            for row in catalog.find_item(item):
+                pos = tuple(row[k] for k in "xyz")
+                if row["dimension"] == "minecraft:overworld" and pack_upkeep._at_home(pos, anchor):
+                    available += row["count"] * (4 if item in LOG_TO_PLANKS else 1)
+                    if available >= short:
+                        return True
+    except (sqlite3.Error, ValueError, TypeError, KeyError, OSError):
+        return False
+    return False
+
+
+def _repair_target(client, state, anchor):
+    from ..common import escape_kit
+
+    pack = escape_kit._snapshot(client)
+    if pack["free"] < 3 or not pack[IRON]:
+        return None
+    missing = gaps(client)
+    if not missing:
+        return None
+    if SHIELD in missing:
+        available = pack["planks"] + 4 * pack["logs"]
+        # Stored materials justify a local attempt only. Verify each transfer.
+        short = _shield_boards(pack) - available
+        if short <= 0 or _stored_boards(state, anchor, short):
+            return SHIELD
+    return next((item for item, cost in ARMOR_PLAN if item in missing and cost <= pack[IRON]), None)
+
+
+def local_repair_offer(client, state, signals):
+    """Use affordable iron during food holds, including upgrades from intact copper."""
+    from .local_opportunity import LocalOpportunity, OpportunityKind
+
+    anchor = _base_anchor(state)
+    if (not anchor or not getattr(signals, "safe_for_local_work", False)
+            or not getattr(signals, "inventory_observed", False)
+            or not pack_upkeep._at_home(getattr(signals, "position", None), anchor)
+            or not callable(getattr(signals, "count", None)) or not signals.count(IRON)
+            or pearl_recovery._pending(client)):
+        return None
+    try:
+        item = _repair_target(client, state, anchor)
+    except INTERRUPTS:
+        raise
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError):
+        return None
+    if item:
+        return LocalOpportunity(OpportunityKind.ARMOR_UPKEEP, 205, f"restore {item} at home",
+                                target_item="pearl_protection")
+    return None
+
+
+def local_repair(client, state):
+    """One verified equipment improvement. Only the departure gate clears resupply."""
+    from ..common import escape_kit
+
+    def result(ok, reason, item=None):
+        emit_diagnostic("pearl_armor", reason=reason, item=item)
+        return ok, f"home protection {item or ''} {reason}", 0, int(ok)
+
+    anchor = _base_anchor(state)
+    try:
+        if (state.custom_data.get(KEY) is not True or not anchor or not escape_kit._home(client, anchor)):
+            return result(False, "unsafe_or_away")
+        inventory.equip_best_armor(client)
+        item = _repair_target(client, state, anchor)
+        if not item:
+            return result(False, "no_funded_gap")
+        if item == SHIELD and not _supply_shield(client, state, anchor):
+            return result(False, "shield_materials_unverified", item)
+        if not escape_kit._home(client, anchor) or item not in (gaps(client) or {}):
+            return result(False, "changed_before_craft", item)
+        if not _craft(client, item) or not escape_kit._home(client, anchor):
+            return result(False, "craft_unverified", item)
+        if item == SHIELD:
+            if not equip_expedition_shield(client):
+                return result(False, "shield_equip_unverified", item)
+        else:
+            inventory.equip_best_armor(client)
+        remaining = gaps(client)
+        if remaining is None or item in remaining:
+            return result(False, "equip_unverified", item)
+        return result(True, "equipped", item)
+    except INTERRUPTS:
+        raise
+    except (ValueError, TypeError, KeyError, RuntimeError, OSError):
+        return result(False, "repair_unverified")
+
+
 def _replenish(client, state, anchor, missing):
     from ..common import escape_kit
-    from ..common.resources import PLANK_ITEMS
 
     if "minecraft:stone_pickaxe" in missing or "minecraft:stone_sword" in missing:
         if not escape_kit.prepare(client, state):
@@ -217,13 +352,15 @@ def _replenish(client, state, anchor, missing):
         if not escape_kit._fetch(client, state, anchor, [IRON], needed):
             return
         short = needed - inventory.count_item(client, IRON)
-        if short > 0 and escape_kit._home(client, anchor):
+        # A missing furnace must not veto an already funded replacement.
+        funded = any(0 < cost <= needed - short for cost in missing.values())
+        if short > 0 and not funded and escape_kit._home(client, anchor):
             if _smelt(client, state, anchor, short) is False:
                 return
     for item, cost in missing.items():
         if not cost or cost > inventory.count_item(client, IRON):
             continue
-        if item == SHIELD and not escape_kit._fetch(client, state, anchor, PLANK_ITEMS, 6 + escape_kit.BOARDS):
+        if item == SHIELD and not _supply_shield(client, state, anchor):
             return
         if not escape_kit._home(client, anchor):
             return
