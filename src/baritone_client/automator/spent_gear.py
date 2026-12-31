@@ -128,7 +128,7 @@ def _surplus_armor(entries):
 _STONE_PICK = "minecraft:stone_pickaxe"
 
 
-def _spare_picks(entries):
+def _spare_picks(entries, state=None):
     """Return depositable slots in this view only, leaving the best stone backup.
 
     Inventory and container screens number the hotbar differently. Never carry
@@ -146,6 +146,8 @@ def _spare_picks(entries):
 
     # Without iron, keep both a working stone pick and a return spare.
     keep = 1 if any(usable(e, "minecraft:iron_pickaxe", 250) for e in entries) else 2
+    if keep == 2 and getattr(state, "custom_data", {}).get("pearl_gear_resupply") is not True:
+        return set()
     picks = sorted((e["damage"], e["slot"]) for e in entries
                    if usable(e, _STONE_PICK, 131) and e.get("plain_for_repair") is True)
     return {slot for _, slot in picks[keep:]}
@@ -222,7 +224,7 @@ def _replaced_copper(entries, worn):
     return result
 
 
-def _spare_gear(entries, worn=()):
+def _spare_gear(entries, worn=(), state=None):
     """Reassess plain backup bows on each click, keeping the healthiest bow."""
     from .weapon_upkeep import WORN_OUT_USES
 
@@ -232,7 +234,7 @@ def _spare_gear(entries, worn=()):
                             if e.get("id") == "minecraft:bow" and e.get("plain_for_repair") is True
                             and e.get("max_damage") == 384 and (_uses(e) or 0) > WORN_OUT_USES)
         bows.update(slot for _, slot in candidates[1:])
-    return (bows | _spare_picks(entries) | _spare_swords(entries) | _spare_shields(entries, worn)
+    return (bows | _spare_picks(entries, state) | _spare_swords(entries) | _spare_shields(entries, worn)
             | _replaced_copper(entries, worn))
 
 
@@ -279,7 +281,7 @@ def _carried_spent(client: Any, state: Any) -> Tuple[list, Set[Tuple[str, int]]]
                and type(e.get("slot")) is int and 0 <= e["slot"] < 36]
     worn = [e for key in ("armor", "offhand") if isinstance(data.get(key), list)
             for e in data[key] if isinstance(e, dict)]
-    spare = _spare_gear(_carried_slots(raw) or [], worn) if data.get("snapshot_valid") is True else set()
+    spare = _spare_gear(_carried_slots(raw) or [], worn, state) if data.get("snapshot_valid") is True else set()
     picks = {(e["id"], e["damage"]) for e in carried if e["slot"] in spare}
     candidates = spent_gear(carried, worn) | _surplus_armor(carried) | picks
     protected = _bank_protection(state, carried, worn)
@@ -484,7 +486,7 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
         # A chest screen shows no armour slots, so the worn set comes from the
         # inventory read; opening a chest does not change what is worn.
         retired = spent_gear(player, worn)
-        spare = _spare_gear(player, worn)
+        spare = _spare_gear(player, worn, state)
         picks = {(s["id"], s["damage"]) for s in player if s["slot"] in spare}
         wanted = (retired | _surplus_armor(player) | picks) & spent
         protected = _bank_protection(state, player, worn)
@@ -509,6 +511,9 @@ def bank_spent_gear(client: Any, chest, *, state: Any = None) -> int:
                     guard = None
 
             def still_bankable(source, current):
+                if source["id"] == _STONE_PICK and guard is _still_surplus:
+                    return (source["slot"] not in _bank_protection(state, current, worn)
+                            and source["slot"] in _spare_picks(current, state))
                 if source["id"] in _COPPER_SLOTS and guard is _still_surplus:
                     # The chest screen omits armor. Confirm the upgrade is
                     # still equipped before releasing its working substitute.
