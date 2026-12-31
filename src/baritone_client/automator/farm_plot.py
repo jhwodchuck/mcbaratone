@@ -73,7 +73,15 @@ def supply_plot(client: Any, state: Any, block: str, wanted: int) -> int:
     if block == TORCH:
         anchor = _base_anchor(state)
         return ensure_torches(client, state, wanted, anchor) if anchor is not None else 0
-    return blueprint.stock(client, state, block, wanted, "FARM PLOT")
+    carried = blueprint.stock(client, state, block, wanted, "FARM PLOT")
+    if block == SOIL and carried == 0:
+        from .farm_soil import gather
+
+        if gather(client, state, wanted):
+            from ..common.inventory import count_item
+
+            carried = count_item(client, SOIL)
+    return carried
 
 
 PLOT = blueprint.register(Blueprint(
@@ -152,9 +160,31 @@ def run_farm_plot(client: Any, state: Any, *, now: Optional[float] = None) -> Tu
     design = _design(state)
     if design is None:
         return False, "unknown farm footprint", 0, 0
-    _record(state)["tried_compact"] = True
+    from . import farm_soil
+
+    record = _record(state)
+    record["tried_compact"] = True
+    if (record.get("planted_at") and not built(state)
+            and state.custom_data.get("pearl_gear_resupply") is True and not farm_soil.ready(client)):
+        record["next_check"] = current + 300
+        farm_soil.return_home(client, state)
+        done = record.get("built", 0)
+        return False, "farm repair waiting for armor and daylight", done, done
+    if record.get("needs_soil") and not blueprint.stock(client, state, SOIL, blueprint.BATCH, "FARM PLOT"):
+        if not farm_soil.ready(client):
+            record["next_check"] = current + 300
+            farm_soil.return_home(client, state)
+            done = record.get("built", 0)
+            return False, "farm repair needs dirt and safe daylight with armor", done, done
     ok, detail, before, after = blueprint.run(client, state, design, now=current, alternatives=SMALL_PLOTS)
-    if not built(state) or _record(state).get("last_run") != current:
+    if detail.endswith(("no dirt to place", "out of dirt")):
+        record["needs_soil"] = True
+        record["next_check"] = current + 300
+    elif ok or built(state):
+        record.pop("needs_soil", None)
+    if not built(state) or record.get("last_run") != current:
+        if not built(state) and blueprint.origin_of(state, KEY):
+            farm_soil.return_home(client, state)
         return ok, detail, before, after
     planted, plant_detail, _b, _a = plant(client, state, now=current)
     return ok or planted, f"{detail}; {plant_detail}", before, after + int(planted)
