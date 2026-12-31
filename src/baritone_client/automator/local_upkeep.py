@@ -49,8 +49,9 @@ def add_offers(offers, client, state, signals, now, ready, trace, *, plan=None, 
             animal_pen.select_pen_opportunity(state, signals, ready(Kind.ANIMAL_PEN, now)),
             utility_jobs.select(client, state, signals, ready(Kind.UTILITY, now), trace),
             station_jobs.select(client, state, signals, ready(Kind.WORKSTATION, now), trace),
-            gear_recycling.select_gear_recycling(client, state, signals, ready(Kind.GEAR_RECYCLING, now)),
         ])
+    if not food_hold or Kind.GEAR_RECYCLING in plan.allowed:
+        jobs.append(gear_recycling.select_gear_recycling(client, state, signals, ready(Kind.GEAR_RECYCLING, now)))
     if not food_hold or _base_anchor(state) is not None:
         jobs.extend(home_works.select(state, signals, ready, now))
     jobs.append(pack_upkeep.select_pack_opportunity(client, state, signals, ready(Kind.PACK_UPKEEP, now)))

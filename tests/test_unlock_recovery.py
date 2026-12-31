@@ -280,3 +280,26 @@ def test_old_synthetic_height_is_replaced_once_even_across_reload(world):
     assert world.decide().role_hold
     world.signals = replace(world.signals, position=(5, 13, 9))
     assert world.decide().objective is world.obj
+
+
+@pytest.mark.parametrize("meals,free,away,pending,repair,admit", [
+    (24, 10, False, False, True, True),
+    (23, 10, False, False, True, False),
+    (24, 9, False, False, True, False),
+    (24, 10, True, False, True, False),
+    (24, 10, False, True, True, False),
+    (24, 10, False, False, False, False),
+])
+def test_food_hold_limits_local_iron_to_safe_armor_recovery(
+        world, meals, free, away, pending, repair, admit):
+    world.state.custom_data["pearl_gear_resupply"] = repair
+    world.client.transport._pearl_recovery_pending = pending
+    signals = replace(world.signals, free_pack_slots=free, position=(100 if away else 0, 64, 0),
+                      inventory={"minecraft:bread": meals, "minecraft:blaze_rod": 6})
+    plan = recovery.gameplay_plan.TurnPlan(Phase.WORLD_UNLOCK, "meals", "food hold",
+                                          recovery.gameplay_plan.providers("meals"))
+    result = recovery.pace(world.state, signals, plan, world.client)
+    assert result.hold == "food hold"
+    assert (Kind.IRON_REFILL in result.allowed) is admit
+    assert Kind.GOLD_TRIP not in result.allowed
+    assert (Kind.GEAR_RECYCLING in result.allowed) == (repair and not away and not pending)

@@ -144,11 +144,11 @@ def _spare_picks(entries):
         return (e["id"] == item and e["count"] == 1 and type(damage) is int
                 and e.get("max_damage") == maximum and 0 <= damage < maximum - PICKAXE_RETURN_RESERVE)
 
-    if not any(usable(e, "minecraft:iron_pickaxe", 250) for e in entries):
-        return set()
+    # Without iron, keep both a working stone pick and a return spare.
+    keep = 1 if any(usable(e, "minecraft:iron_pickaxe", 250) for e in entries) else 2
     picks = sorted((e["damage"], e["slot"]) for e in entries
                    if usable(e, _STONE_PICK, 131) and e.get("plain_for_repair") is True)
-    return {slot for _, slot in picks[1:]}
+    return {slot for _, slot in picks[keep:]}
 
 
 _STONE_SWORD = "minecraft:stone_sword"

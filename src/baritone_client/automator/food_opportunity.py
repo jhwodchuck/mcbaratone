@@ -244,6 +244,21 @@ def observe_food_cycle(source, initial, final, *, cycle=None, origin=None):
         pass  # Reporting must never change a completed action's result.
 
 
+def _retry_food_sources(client, wheat):
+    """Only switch to ordinary reserve work with fresh grain and output space."""
+    from ..inventory_evidence import observed_free_slots, _carried_slots
+
+    try:
+        raw = client.transport.dispatch("get_inventory", {})
+        if (observed_free_slots(raw) or 0) < 2:
+            return False
+        return sum(s["count"] for s in _carried_slots(raw) if s["id"] == "minecraft:wheat") == wheat
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        return False
+
+
 def run_balanced_food_production(
     client: Any,
     state: Any,
@@ -268,6 +283,8 @@ def run_balanced_food_production(
         observe_food_cycle("inventory_unavailable", None, None)
         return False, "current inventory unavailable; food production deferred", 0, 0
     initial = dict(inventory)
+    custom = getattr(state, "custom_data", None)
+    stalled = custom.pop("stalled_bread_wheat", None) if isinstance(custom, dict) else None
     if before >= BALANCED_PREPARED_FOOD_TARGET:
         observe_food_cycle("already_stocked", initial, initial)
         return False, "expedition food reserve already met", before, before
@@ -283,7 +300,10 @@ def run_balanced_food_production(
         if available >= BALANCED_PREPARED_FOOD_TARGET:
             observe_food_cycle("carrot_top_up", initial, inventory)
             return True, f"topped up carrots from home storage ({before} -> {available})", before, available
-    if inventory.get("minecraft:wheat", 0) >= 3:
+    wheat = inventory.get("minecraft:wheat", 0)
+    if wheat >= 3 and stalled == wheat and _retry_food_sources(client, wheat):
+        observe_food_cycle("bread_stalled_retry_sources", initial, inventory)
+    elif wheat >= 3:
         try:
             cycle = run_food_cycle(
                 client, state,
@@ -296,6 +316,9 @@ def run_balanced_food_production(
         except Exception:
             observe_food_cycle("carried_wheat", initial, None)
             return False, "could not verify prepared food after the carried-wheat attempt", before, before
+        if (isinstance(custom, dict) and after == available and final.get("minecraft:wheat") == wheat
+                and str(cycle.detail).startswith("carried wheat produced no verified bread")):
+            custom["stalled_bread_wheat"] = wheat
         observe_food_cycle("carried_wheat", initial, final, cycle=cycle)
         return after > before, str(cycle.detail), before, after
     livestock = run_livestock_food_cycle(

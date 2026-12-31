@@ -538,3 +538,15 @@ def test_spare_storage_keeps_best_without_recycling(opened, case):
     assert sg.bank_spent_gear(world, (2, 70, 3)) == expected
     assert len(world.clicks) == expected
     assert 0 in world.pack
+
+
+def test_third_plain_stone_pick_is_banked_only_under_pressure(opened):
+    picks = [dict(tool(n, "stone_pickaxe", damage, 131), plain_for_repair=True)
+             for n, damage in enumerate((64, 0, 61))]
+    pack = picks + [tool(n, "dirt", 0, 0) for n in range(3, 27)]
+    assert not sg._spare_picks(pack[:-1])
+    assert not sg._spare_picks([dict(picks[0], plain_for_repair=False), *pack[1:]])
+    world = ChestWorld(pack, 1)
+    assert sg.bank_spent_gear(world, (0, 64, 0)) == 1
+    assert world.chest[26]["damage"] == 64
+    assert set(world.pack) == set(range(1, 27))
