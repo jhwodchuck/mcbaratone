@@ -154,6 +154,27 @@ def _door_interaction_safe(client, survival_ready):
         return False
 
 
+def _release_bread_table(client):
+    """Only release an unchanged empty crafting grid after successful baking."""
+    from .crafting_grid import read_menu
+
+    try:
+        first = read_menu(client, player=False)
+        if first is None:
+            return
+        second = read_menu(client, player=False, identity=first.identity)
+        for menu in (first, second):
+            if (menu is None or menu.data.get("cursor_empty") is not True
+                    or any(menu.slots[i] != ("minecraft:air", 0) for i in range(10))):
+                return
+        client.transport.dispatch("close_screen", {})
+    except (PlayerDeathDetected, SurvivalRecoveryRequired):
+        raise
+    except Exception:
+        # Downstream work independently refuses an open or unknown screen.
+        return
+
+
 def craft_bread_at_saved_home(
     client: Any,
     state: Any,
@@ -296,7 +317,10 @@ def craft_bread_at_saved_home(
                     or math.floor(verified[1]) != oy + 1
                 ):
                     continue
-                return bool(craft(client, BREAD, count))
+                crafted = bool(craft(client, BREAD, count))
+                if crafted:
+                    _release_bread_table(client)
+                return crafted
         return False
     except (PlayerDeathDetected, SurvivalRecoveryRequired):
         raise
