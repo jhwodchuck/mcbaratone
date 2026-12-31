@@ -38,8 +38,29 @@ def record(state, success, progress, interruption):
     runtime[KEY] = dict(repeats=repeats, delay=delay, retry_at=time.time() + delay)
 
 
-def pace(state, signals, plan):
+def _meal_repairs(client, state, signals, plan):
+    """Keep the expedition hold while permitting local kit recovery."""
+    from .end_readiness import prepared_food_reserve
+    from .iron_stockpile import ROOM_WANTED
+    from .pearl_armor_kit import batch_due
+
+    anchor = _base_anchor(state)
+    if (not pearl_armor.needs_resupply(state) or not anchor or not signals.safe_for_local_work
+            or not pack_upkeep._at_home(signals.position, anchor) or _pending(client)):
+        return plan
+    allowed = plan.allowed | {Kind.GEAR_RECYCLING}
+    free = signals.free_pack_slots
+    # At least three quarters of the full ration for a local iron run.
+    if (type(free) is int and ROOM_WANTED <= free <= 36 and prepared_food_reserve(signals.count) >= 24
+            and batch_due(state, time.time()) is None):
+        allowed |= {Kind.IRON_REFILL}
+    return replace(plan, allowed=allowed)
+
+
+def pace(state, signals, plan, client):
     """Run corrective work only at home. Never pace a successful climb waypoint."""
+    if plan.phase is Phase.WORLD_UNLOCK and plan.step == "meals" and plan.hold:
+        return _meal_repairs(client, state, signals, plan)
     if (plan.phase is not Phase.WORLD_UNLOCK or plan.hold or not signals.observed
             or not signals.inventory_observed or signals.dimension not in ("minecraft:overworld", "overworld")
             or plan.step == "blaze_supply"):

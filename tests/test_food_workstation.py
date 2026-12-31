@@ -598,3 +598,48 @@ def test_a_stand_that_never_lands_still_fails_within_a_bound(monkeypatch, state)
     crafted, crafts, grounded = _craft_after_close(monkeypatch, state, 1000)
     assert not crafted and crafts == []
     assert grounded.count(False) <= 3 * food_workstation._SETTLE_READS
+
+
+@pytest.mark.parametrize("case", ["ok", "occupied", "unloaded", "missing", "unsafe", "refused", "open"])
+def test_restore_only_recorded_sheltered_corner(monkeypatch, state, case):
+    from baritone_client.common import inventory, survival_farm
+
+    client = _Client(HOME)
+    target = (10, 66, 10)
+    state.custom_data["structures"]["starter_house"]["crafting_table"] = list(target)
+    _mock_known_house(monkeypatch, client, table=None)
+    placed, crafts = [], []
+
+    def block(_client, x, y, z):
+        item = "air"
+        if y == 65 or y == 69 or x in (9, 15) or z in (9, 15):
+            item = "stone"
+        if (x, y, z) == target:
+            if case == "occupied":
+                item = "chest"
+            if placed and case != "refused":
+                item = "crafting_table"
+        if case == "open" and (x, y, z) == (9, 66, 12):
+            item = "air"
+        return {"id": "minecraft:" + item, "loaded": case != "unloaded"}
+
+    def dispatch(route, data):
+        if route == "get_inventory":
+            return dict(inventory=[] if case == "missing" else [
+                dict(slot=2, count=1, id="minecraft:crafting_table")], snapshot_valid=True)
+        if route == "place_block":
+            placed.append(data)
+            return {}
+        return client.dispatch(route, data)
+
+    client.transport.dispatch = dispatch
+    monkeypatch.setattr("baritone_client.common.farming._block_data", block)
+    monkeypatch.setattr(inventory, "select_item", lambda *a, **kw: True)
+    monkeypatch.setattr(survival_farm, "_hostile_close", lambda *_: case == "unsafe")
+    monkeypatch.setattr("baritone_client.common.house_door_travel.close_house_door_from_inside",
+                        lambda *_: False)
+    ok = _call(client, state, survival_ready=lambda _: True, return_home=lambda *_: False,
+               craft=lambda *args: crafts.append(args) or True)
+    assert ok == bool(crafts) == (case == "ok")
+    assert placed == ([dict(x=10, y=66, z=10, block="minecraft:crafting_table")]
+                      if case in ("ok", "refused") else [])

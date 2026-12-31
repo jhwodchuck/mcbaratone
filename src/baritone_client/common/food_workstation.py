@@ -166,8 +166,7 @@ def craft_bread_at_saved_home(
 ) -> bool:
     """Craft bread only at the saved home's freshly verified enclosed table.
 
-    This helper never creates a workstation or searches outside the recorded
-    starter house. It routes to an observed table only after returning to the
+    Only restore a carried table at its exact saved starter-house corner. It routes to an observed table only after returning to the
     saved home, and delegates the final scoped craft to inventory.
     """
     if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
@@ -222,8 +221,14 @@ def craft_bread_at_saved_home(
             cell for cell in interior_slots
             if _block_data(client, *cell).get("id") == "minecraft:crafting_table"
         ]
-        if not tables:
-            return False
+        repair = not tables
+        if repair:
+            from .home_table_repair import repair_target
+
+            target = repair_target(client, state, origin)
+            if target is None:
+                return False
+            tables = [target]
         from .house_door_travel import prepare_house_door_for_entry
 
         if not prepare_house_door_for_entry(client, state, anchor):
@@ -271,6 +276,12 @@ def craft_bread_at_saved_home(
                         or tuple(math.floor(value) for value in restored_stand) != stand
                         or math.floor(restored_stand[1]) != oy + 1
                     ):
+                        return False
+                    restricted, observed = sheltered_bread_table(client)
+                if repair and restricted is True and observed is None:
+                    from .home_table_repair import restore_table
+
+                    if not restore_table(client, origin, target, stand, survival_ready):
                         return False
                     restricted, observed = sheltered_bread_table(client)
                 if restricted is not True or observed not in tables:

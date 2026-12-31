@@ -478,7 +478,7 @@ class AdaptiveScheduler:
         )
         goal_reservations.set_goal(self.state, objective.phase if objective else None)
         plan = verification_backoff.pace(self.state, objective, signals, plan)
-        plan = unlock_recovery.pace(self.state, signals, plan)
+        plan = unlock_recovery.pace(self.state, signals, plan, self.client)
         trace.plan, trace.ward_gate, hold = plan, plan.ward_gate, plan.hold
         if allows_local_work(role):
             opportunity = self.select_local_opportunity(signals, completed, role=role, trace=trace, plan=plan)

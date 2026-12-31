@@ -185,3 +185,29 @@ def test_unknown_or_offhand_capacity_cannot_admit_a_bread_craft(monkeypatch, pay
     client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_a: payload))
     result = food_supply._prepare_bread(client, SimpleNamespace(custom_data={}), 32, 8)
     assert result == (0, 0)
+
+
+@pytest.mark.parametrize("free", [0, 1, 2, None])
+def test_stalled_grain_alternates_only_with_verified_room(monkeypatch, free):
+    calls = []
+    counts = {food_supply.WHEAT: 3}
+    state = SimpleNamespace(custom_data={})
+    slots = [dict(slot=n, id="minecraft:wheat" if n == 0 else "minecraft:dirt", count=3)
+             for n in range(36)]
+    for n in range(free or 0):
+        slots[35-n].update(id="minecraft:air", count=0)
+    raw = dict(inventory=slots, snapshot_valid=free is not None)
+    client = SimpleNamespace(transport=SimpleNamespace(dispatch=lambda *_: raw))
+    monkeypatch.setattr(food_opportunity, "get_inventory", lambda _: dict(counts))
+    monkeypatch.setattr(food_opportunity, "_top_up_carrots", lambda *_: False)
+    result = SimpleNamespace(detail="carried wheat produced no verified bread", success=False)
+    monkeypatch.setattr(livestock_food, "run_livestock_food_cycle", lambda *args, **kw: result)
+
+    def cycle(*args, **kw):
+        calls.append(kw.get("reserve_mode", False))
+        return result
+
+    monkeypatch.setattr(food_supply, "run_food_cycle", cycle)
+    for _ in range(3):
+        assert not food_opportunity.run_balanced_food_production(client, state)[0]
+    assert calls == [False, free == 2, False]
