@@ -120,10 +120,7 @@ def _plots(state: Any) -> list[Tuple[int, int, int]]:
     if not isinstance(custom, Mapping):
         return found
 
-    # Earlier checkpoints used either a top-level farm_location or a
-    # structures.food_source record instead of food_worker.farm_plots. Import
-    # those locations into the worker rotation so the durable food cycle can
-    # actually revisit and verify them.
+    # Recheck legacy farm locations alongside the worker rotation.
     candidates = [custom.get("wheat_farm"), custom.get("farm_location")]
     structures = custom.get("structures", {})
     source = structures.get("food_source", {}) if isinstance(structures, Mapping) else {}
@@ -601,13 +598,15 @@ def _harvest_known_plots(client, state, worker, known, limit, cursor, farm_range
     ripe_crop = None
     if reserve_mode:
         inspected, ripe_crop = ripe_plots(client, state, worker, known, limit)
+    from ..automator.farm_plot import bed_size
     harvested = other_edible = 0
     unreachable = []
     for plot in (plot for plot in inspected if not plot_on_cooldown(state, plot)):
         if farm_site_fenced(state, plot):
             continue
         before = get_inventory(client)
-        harvest_wheat_farm(client, *plot, range_=farm_range, ripe_crop=ripe_crop)
+        options = {"bed_width": size} if (size := bed_size(state, plot)) else {}
+        harvest_wheat_farm(client, *plot, range_=farm_range, ripe_crop=ripe_crop, **options)
         after = get_inventory(client)
         harvested += max(0, _count(after, WHEAT) - _count(before, WHEAT))
         other_edible += sum(

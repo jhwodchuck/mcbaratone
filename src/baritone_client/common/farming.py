@@ -751,9 +751,9 @@ def relocate_wheat_farm(
 
 @protect_home_route(surface_work=True)
 def harvest_wheat_farm(
-    client, x: int, y: int, z: int, range_: int = 8, *, ripe_crop=None
+    client, x: int, y: int, z: int, range_: int = 8, *, ripe_crop=None, bed_width=None
 ) -> bool:
     """Harvest a wheat patch and preserve its observed crop identity."""
     from .farm_crop_identity import run_wheat_farm_harvest
 
-    return run_wheat_farm_harvest(client, x, y, z, range_, ripe_crop=ripe_crop)
+    return run_wheat_farm_harvest(client, x, y, z, range_, ripe_crop=ripe_crop, bed_width=bed_width)

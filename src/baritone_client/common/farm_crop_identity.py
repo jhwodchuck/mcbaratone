@@ -259,12 +259,46 @@ def _restore_converted_wheat(client, positions):
     return restored
 
 
-def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None):
+def _approach_bed(client, x, y, z, width):
+    """Approach a recorded bed on its nearest verified dry perimeter."""
+    from . import farming
+    from .farm_plot_evidence import _block_data
+    from .farm_site_travel import farm_position_fenced
+    from .food_workstation import _fresh_safe_position
+    from math import floor
+
+    def clear(pos):
+        px, py, pz = pos
+        for dy, expected in ((-1, "minecraft:cobblestone"), (0, "minecraft:air"), (1, "minecraft:air")):
+            block = _block_data(client, (px, py + dy, pz))
+            if not block or block.get("loaded") is not True or block["id"] != expected:
+                return False
+        return True
+
+    here = _fresh_safe_position(client, require_grounded=True)
+    if here is None or width not in (5, 7, 9):
+        return False
+    r = width // 2 + 1
+    stands = [(x + dx, y + 1, z + dz) for dx, dz in ((0, r), (0, -r), (r, 0), (-r, 0))]
+    for pos in sorted(stands, key=lambda p: (p[0]-here[0])**2 + (p[2]-here[2])**2):
+        if farm_position_fenced(client, pos[0], pos[2]) or not clear(pos):
+            continue
+        if not farming.goto(client, *pos, timeout=90, tolerance=0.75, radius=0):
+            return False
+        arrived = _fresh_safe_position(client, require_grounded=True)
+        return bool(arrived and tuple(map(floor, arrived)) == pos and clear(pos))
+    return False
+
+
+def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None, bed_width=None):
     """Run the bounded native harvest, then reconcile proven crop substitutions."""
     from . import farming
     from .farm_plot_evidence import verified_crop_plot_plane
 
-    if not farming.goto(client, x, y + 1, z, timeout=120, tolerance=4, radius=2):
+    if bed_width is not None:
+        if not _approach_bed(client, x, y, z, bed_width):
+            return False
+    elif not farming.goto(client, x, y + 1, z, timeout=120, tolerance=4, radius=2):
         return False
     if not verified_crop_plot_plane(client, (x, y, z), ripe_crop=ripe_crop):
         return False
