@@ -22,6 +22,8 @@ LOG_LIMIT = 1000
 #: A trunk's base must sit this close to home's height: a hillside or a
 #: hollow is a climb or a drop the harvest trip should not take.
 BAND_BELOW, BAND_ABOVE = 2, 4
+# Harvest existing trees farther uphill without expanding the planting zone.
+HARVEST_ABOVE = 6
 
 
 def _safe(client, anchor):
@@ -121,8 +123,9 @@ def gather_charcoal_logs(client, state, wanted, anchor):
         for row in candidates:
             x, y, z = (int(row[a]) for a in ("x", "y", "z"))
             key = f"{x},{y},{z}"
-            if (key in blocked or not 10 < math.hypot(x - anchor[0], z - anchor[2]) <= REACH
-                    or not anchor[1] - BAND_BELOW <= y <= anchor[1] + BAND_ABOVE):
+            if (key in blocked or math.hypot(x - anchor[0], z - anchor[2]) <= 10
+                    or math.dist((x, y, z), anchor) > REACH
+                    or not anchor[1] - BAND_BELOW <= y <= anchor[1] + HARVEST_ABOVE):
                 continue
             log = _block(client, (x, y, z))
             if log not in LOG_TO_PLANKS or _block(client, (x, y - 1, z)) not in GROUND:
@@ -136,6 +139,7 @@ def gather_charcoal_logs(client, state, wanted, anchor):
                       if _block(client, (x + dx, y - 1, z + dz)) in GROUND
                       and _block(client, (x + dx, y, z + dz)) in FOOT_SPACE
                       and _block(client, (x + dx, y + 1, z + dz)) in AIR]
+            stands = [p for p in stands if math.dist(p, anchor) <= REACH]
             if not stands:
                 continue
             blocked[key] = now + 1200

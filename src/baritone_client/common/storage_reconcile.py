@@ -46,7 +46,7 @@ def _verified_sources(client, state, catalog, candidates):
     return []
 
 
-def home_sources(client, state, items, anchor):
+def home_sources(client, state, items, anchor, *, max_damage_taken=None):
     """Use managed stock, including the miner's own overflow, for escape supplies."""
     from ..automator.spent_gear import _home_rows, reserved_home_cells
     from ..automator.station_supplies import _Stock
@@ -69,7 +69,9 @@ def home_sources(client, state, items, anchor):
 
     candidates = {}
     for item in items:
-        for row in catalog.find_item(item):
+        matches = (catalog.find_item(item) if max_damage_taken is None else
+                   catalog.find_item(item, max_damage_taken=max_damage_taken))
+        for row in matches:
             pos = tuple(row[k] for k in "xyz")
             if row["dimension"] == OVERWORLD and pos in allowed:
                 candidates[pos] = allowed[pos]

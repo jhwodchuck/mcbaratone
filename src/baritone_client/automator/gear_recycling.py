@@ -184,6 +184,20 @@ def _withdraw(client, state, anchor, slots):
     index = int(state.custom_data.get("gear_chest_cursor", 0))
     pos = stores[index % len(stores)]
     state.custom_data["gear_chest_cursor"] = index + 1
+
+    def choose(stored, carried):
+        # A replacement sitting in storage does not protect the player.
+        retired = set()
+        for source in stored:
+            if _plain(source):
+                retired.update(spent_gear(carried + [source], slots[5:9]))
+        return _pair(stored, retired, None) or _recoverable_picks(stored, None)
+
+    _require(take_home_gear(client, state, anchor, pos, choose), "no_verified_chest_pair")
+
+
+def take_home_gear(client, state, anchor, pos, choose):
+    """Transfer selected live stacks from a caller-verified managed home store."""
     screen = open_verified_container(client, pos, attempts=1, allow_recovery_access=False)
     _require(screen is not None, "chest_unavailable")
     try:
@@ -193,15 +207,10 @@ def _withdraw(client, state, anchor, slots):
         _require(type(sync) is int and sync > 0 and data.get("cursor_empty") is True, "invalid_chest")
         carried = [s for s in data["slots"] if s["slot"] >= size]
         stored = [s for s in data["slots"] if s["slot"] < size]
-        # A replacement sitting in storage does not protect the player.
-        retired = set()
-        for source in stored:
-            if _plain(source):
-                retired.update(spent_gear(carried + [source], slots[5:9]))
-        pair = _pair(stored, retired, None) or _recoverable_picks(stored, None)
+        pair = choose(stored, carried)
         if pair is None:
             observe_open_container(client, pos, screen, state=state)
-            raise ValueError("no_verified_chest_pair")
+            return False
         _safe(client, anchor)
         for source in pair:
             current = complete_screen(client.transport.dispatch("get_screen", {}), size)
@@ -221,6 +230,7 @@ def _withdraw(client, state, anchor, slots):
     finally:
         client.transport.dispatch("close_screen", {})
     time.sleep(0.2)
+    return True
 
 
 def _without_slot(stack):

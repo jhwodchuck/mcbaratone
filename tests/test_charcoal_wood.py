@@ -319,3 +319,19 @@ def test_a_trunk_is_replanted_with_a_kind_that_grows_alone(log, first):
 
     kinds = wood._replant_kinds(log)
     assert kinds[0] == first and sorted(kinds) == sorted(SAPLINGS)
+
+
+@pytest.mark.parametrize("rise,expected", [(6, 3), (7, 0)])
+def test_gentle_rise_has_a_bounded_height(tree, rise, expected):
+    client, state, _, _, _, digs, _ = tree
+    client._protected_home_anchor = (0, 70 - rise, 0)
+    assert wood.gather_charcoal_logs(client, state, 3, client._protected_home_anchor) == expected
+    assert len(digs) == expected
+
+
+def test_trunk_outside_collection_radius_is_left(tree, monkeypatch):
+    client, state, _, digs, trips, _ = _far_tree(tree, monkeypatch, 64)
+    client._protected_home_anchor = (0, 68, 0)
+    tree[2][(63, 69, 0)] = "minecraft:grass_block"
+    assert wood.gather_charcoal_logs(client, state, 3, client._protected_home_anchor) == 0
+    assert not digs and not trips

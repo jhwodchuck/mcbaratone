@@ -222,3 +222,32 @@ def test_recycle_worn_copper_backups_only_beside_worn_piece(case, case_name):
     assert gear.run_gear_recycling(bot, state)[0]
     assert bot.slots[5:9] == old[5:9]
     assert bot.slots[12] == piece(12, 30, item)
+
+
+@pytest.mark.parametrize("best,damage,plain,moved", [
+    (96, 64, True, True), (96, 99, True, False), (95, 64, True, False),
+    (95, 35, True, True), (96, 64, False, False),
+])
+def test_stored_escape_pick_requires_durable_pair(case, monkeypatch, best, damage, plain, moved):
+    from baritone_client.common import escape_kit as kit, storage_reconcile
+
+    bot, state = case
+    state.checkpoint_dir = "fixture"
+    bot.slots[10], bot.slots[11] = empty(10), empty(11)
+    monkeypatch.setattr(storage_reconcile, "home_sources", lambda *_, **kw: [(2, 70, 1)])
+    monkeypatch.setattr(kit, "_home", lambda *_: True)
+    monkeypatch.setattr(kit, "emit_diagnostic", lambda *a, **kw: None)
+    monkeypatch.setattr(kit, "_snapshot", lambda c: {"picks": 1 + len(c.clicks)})
+    monkeypatch.setattr(gear, "observe_open_container", lambda *a, **kw: None)
+
+    def opened(client, pos, **kwargs):
+        client.chest = [piece(0, 100, PICK), dict(piece(1, damage, PICK), plain_for_repair=plain)]
+        client.chest.extend(empty(i) for i in range(2, 27))
+        return client.dispatch("get_screen", {})
+
+    monkeypatch.setattr(gear, "open_verified_container", opened)
+    pack = kit._stored_pick(bot, state, HOME, {"picks": 1, "best_pick_uses": best})
+    assert pack["picks"] == 1 + int(moved)
+    assert bot.chest is None and len(bot.clicks) == int(moved)
+    if moved:
+        assert bot.slots[11]["damage"] == damage

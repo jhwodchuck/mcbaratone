@@ -86,3 +86,13 @@ def test_restart_outside_home_dimension_never_seeds_home_landmarks(home):
     assert seed_from_state(client, state) == 0
     assert not home_sources(client, state, [LOG], HOME)
     assert all(r["dimension"] == OVERWORLD for r in catalog.list_containers())
+
+
+def test_spent_tools_do_not_mask_a_usable_spare(home):
+    client, state, catalog, blocks = home
+    blocks[FIRST] = CHEST
+    item = "minecraft:stone_pickaxe"
+    for pos, damage in [(FIRST, [100, 99]), (SECOND, [98])]:
+        catalog.observe_inventory(pos, [dict(slot=i, count=1, id=item, damage=d) for i, d in enumerate(damage)],
+                                  capacity_slots=27, dimension=OVERWORLD, purpose="mining_overflow")
+    assert home_sources(client, state, [item], HOME, max_damage_taken=98) == [SECOND]
