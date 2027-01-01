@@ -15,13 +15,16 @@ from ..common.path_lighting import INTERRUPTS, _read
 from ..common.tasks import PacingHoldRequired, SurvivalRecoveryRequired
 from ..common.tunnel_travel_defense import _finite_vector
 from ..observability import emit_diagnostic
-from . import mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, pending_merchant, trade_chest, trading_hall
+from . import (mining_storage, pack_upkeep, pearl_armor_kit, pearl_supplies, pending_merchant, trade_chest,
+               trading_hall, village_return)
 from .expedition_observation import expedition_identity
 
 KEY = "pearl_trading"
 PRODUCTIVE = "confirmed_trades_returned"
 OVERWORLD = "minecraft:overworld"
 SHORT = 256
+# No surface route runs this far below sea level. Anything lower is a cave.
+SURFACE_FLOOR = 56
 LONG = 768
 STALE = 6 * 3600
 LOAD = {market.GEM: 64, market.FLESH: 128, market.CARROT: 256, market.BEET: 128,
@@ -114,18 +117,22 @@ def _route(state, book, live, returning, start=None):
     home = book["trip"]["home"]
     here = _here(live)
     distance = _range(home, here)
-    vertical = 40
-    radius = _range(home, book["trip"]["destination"]) + 112
+    dest = book["trip"]["destination"]
+    highest, lowest = home[1] + 40, home[1] - 40
+    radius = _range(home, dest) + 112
+    if start or not returning:
+        lowest = max(lowest, min(home[1] - 20, dest[1] - 20, SURFACE_FLOOR))
     if returning and start:
-        # A step over the limit may cancel a leg. Permit retreat from that
-        # position but never extend a leg's envelope while walking back.
-        vertical = max(vertical, min(48, abs(start[1] - home[1])))
-        radius = max(radius, min(radius + 12, _range(home, start)))
+        # A step over the limit may cancel a leg. Always permit retreat from
+        # that position, however far: a refusal here holds the player there
+        # for good. Never extend a leg's envelope while walking back.
+        highest, lowest = max(highest, start[1]), min(lowest, start[1])
+        radius = max(radius, _range(home, start))
     return (book["world"] and _world(state, live) == book["world"]
             and live.get("game_mode") == "survival" and live.get("is_dead") is False
             and live.get("on_fire") is False and live.get("eyes_in_water") is False
             and live.get("has_gui") is False and 14 <= live["health"] <= 20 and 12 <= live["food_level"] <= 20
-            and abs(here[1] - home[1]) <= vertical and distance <= radius
+            and lowest <= here[1] <= highest and distance <= radius
             and (returning or _day(live, distance)))
 
 
@@ -486,6 +493,7 @@ def _return(client, state, book, reason):
             raise SurvivalRecoveryRequired("village return needs food")
         if live["health"] < 16 and not recover_health(client, minimum_health=16, timeout=30):
             raise SurvivalRecoveryRequired("village return needs healing")
+        village_return.climb_out(client, state, book, home)
         with pearl_shelter.movement_guard(client):
             here = _stop(client, state, book, returning=True)
             if not pack_upkeep._at_home(here, home):
@@ -527,6 +535,12 @@ def resume(client, state):
     """After an interruption, only travel home. Never replay an outstanding order."""
     book = state.custom_data.get(KEY)
     if isinstance(book, dict) and "trip" in book:
+        if village_return.stalled(client, book["trip"]):
+            # Ordinary recovery has other ways home. This hold blocks them all.
+            del book["trip"]
+            book["retry_at"] = time.time() + 600
+            _record("release", "return_stalled", returned=False, pending="pending" in book)
+            raise PacingHoldRequired("village return released")
         _return(client, state, book, "interrupted")
         raise PacingHoldRequired("recheck kit after village return")
 
