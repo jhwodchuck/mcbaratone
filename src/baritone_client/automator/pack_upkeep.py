@@ -38,6 +38,7 @@ BANKABLE_PICKUPS = frozenset({
     "minecraft:bone_meal",  # composter output; nothing spends it from the pack
     "minecraft:ominous_bottle", "minecraft:crimson_roots", "minecraft:warped_roots",  # no consumer
     "minecraft:magma_cream",  # brewing withdraws it from home
+    "minecraft:phantom_membrane",  # storms bring phantoms; nothing repairs an elytra
     "minecraft:polished_deepslate",  # ancient building scrap; nothing crafts with it
 }) | frozenset(f"minecraft:{wood}_{kind}" for wood in WOODS for kind in ("button", "fence", "slab"))
 #: Most an item may be carried before the surplus is banked at home.
