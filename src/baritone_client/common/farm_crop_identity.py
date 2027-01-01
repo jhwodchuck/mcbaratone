@@ -303,11 +303,14 @@ def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None, bed_width
     width = 5 if bed_width is None else bed_width
     if not verified_crop_plot_plane(client, (x, y, z), ripe_crop=ripe_crop, width=width):
         return False
-    original_wheat = _capture_mature_wheat(client, x, y, z, size=width)
+    original_wheat = _capture_mature_wheat(client, x, y, z, width)
     target = "minecraft:carrot" if ripe_crop == "minecraft:carrots" else _WHEAT
     before = farming.count_item(client, target)
     try:
-        client.transport.dispatch("farm", {"range": range_})
+        params = {"range": range_}
+        if bed_width is not None:
+            params.update(x=x, y=y + 1, z=z)
+        client.transport.dispatch("farm", params)
     except Exception as exc:
         print(f"  Farm harvest dispatch failed: {exc}")
         # A lost response does not prove the native process never started.
@@ -340,5 +343,8 @@ def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None, bed_width
         return False
     if original_wheat is not None:
         _restore_converted_wheat(client, original_wheat)
-    farming.replant_empty_wheat_tiles(client, x, y, z)
+    if bed_width is None:
+        farming.replant_empty_wheat_tiles(client, x, y, z)
+    else:
+        farming.replant_empty_wheat_tiles(client, x, y, z, size=width)
     return harvested

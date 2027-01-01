@@ -147,3 +147,32 @@ def test_outer_row_is_checked_for_reserves_and_harvest(width):
         assert wheat_recovery.ripe_plots(client, state, {}, [ORIGIN], 1) == ([ORIGIN], "minecraft:carrots")
     blocks[x + offset, y, z + offset] = {"id": "minecraft:air", "loaded": False}
     assert not verified_crop_plot_plane(client, ORIGIN, width=width)
+
+
+def test_recorded_bed_harvest_centers_on_outer_row_crop_plane(monkeypatch):
+    from baritone_client.common import farm_crop_identity as identity, farming
+
+    x, y, z = ORIGIN
+    blocks = _plot(water=(0, 0), crops={})
+    blocks[x+4, y, z+4] = {"id": "minecraft:farmland"}
+    blocks[x+4, y+1, z+4] = {"id": "minecraft:carrots", "state": {"age": "7"}}
+    client, _ = _client(blocks)
+    read, commands, replants = client.transport.dispatch, [], []
+
+    def dispatch(route, params):
+        if route == "get_block":
+            return read(route, params)
+        commands.append((route, params))
+        return {"success": True, "cancelled": True}
+
+    client.transport.dispatch = dispatch
+    counts = iter([0, 2])
+    monkeypatch.setattr(identity, "_approach_bed", lambda *_: True)
+    monkeypatch.setattr(identity, "_stopped_after_cancel", lambda *_: True)
+    monkeypatch.setattr(identity.time, "sleep", lambda *_: None)
+    monkeypatch.setattr(farming, "farm_surface_safe", lambda *_: True)
+    monkeypatch.setattr(farming, "count_item", lambda *_: next(counts))
+    monkeypatch.setattr(farming, "replant_empty_wheat_tiles", lambda *a, size: replants.append(size))
+    assert identity.run_wheat_farm_harvest(client, x, y, z, 8, bed_width=9, ripe_crop="minecraft:carrots")
+    assert commands == [("farm", dict(range=8, x=x, y=y+1, z=z)), ("cancel", {})]
+    assert replants == [9]
