@@ -21,7 +21,7 @@ REACH = 64
 LOG_LIMIT = 1000
 #: A trunk's base must sit this close to home's height: a hillside or a
 #: hollow is a climb or a drop the harvest trip should not take.
-BAND_BELOW, BAND_ABOVE = 2, 4
+BAND_BELOW, BAND_ABOVE = 2, 6
 
 
 def _safe(client, anchor):
@@ -136,6 +136,7 @@ def gather_charcoal_logs(client, state, wanted, anchor):
                       if _block(client, (x + dx, y - 1, z + dz)) in GROUND
                       and _block(client, (x + dx, y, z + dz)) in FOOT_SPACE
                       and _block(client, (x + dx, y + 1, z + dz)) in AIR]
+            stands = [p for p in stands if math.dist(p, anchor) <= REACH]
             if not stands:
                 continue
             blocked[key] = now + 1200

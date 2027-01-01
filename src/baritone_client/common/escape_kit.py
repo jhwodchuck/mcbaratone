@@ -107,12 +107,40 @@ def _pick(client):
         inventory._safe_close_screen(client, "escape kit")
 
 
+def _stored_pick(client, state, anchor, pack):
+    """Prefer one usable plain tool over consuming the last crafting stock."""
+    from ..automator.gear_recycling import _plain, take_home_gear
+    from .storage_reconcile import home_sources
+
+    if not getattr(state, "checkpoint_dir", None):
+        return pack
+    minimum = PICKAXE_RETURN_RESERVE + 1 if pack["best_pick_uses"] >= SPARE_USES else SPARE_USES
+
+    def choose(stored, _carried):
+        picks = [s for s in stored if s["id"] == STONE and _plain(s)
+                 and s["max_damage"] - s["damage"] >= minimum]
+        return [min(picks, key=lambda s: s["damage"])] if picks else None
+
+    for pos in home_sources(client, state, [STONE], anchor):
+        if not _home(client, anchor):
+            raise ValueError("unsafe_pick_transfer")
+        moved = take_home_gear(client, state, anchor, pos, choose)
+        after = _snapshot(client)
+        if after["picks"] != pack["picks"] + int(moved) or not _home(client, anchor):
+            raise ValueError("unverified_pick_transfer")
+        emit_diagnostic("escape_pick_storage", moved=moved, minimum_uses=minimum, picks=after["picks"])
+        return after
+    return pack
+
+
 def _restock(client, state, pack, gold=False):
     from ..automator.charcoal_wood import gather_charcoal_logs
 
     anchor = _base_anchor(state)
     if not _home(client, anchor):
         return _report(pack, "unsafe_or_away")
+    if not gold and pack["picks"] == 1:
+        pack = _stored_pick(client, state, anchor, pack)
     missing = 2 - pack["picks"]
     stone = BLOCKS + missing * 3
     batches = max(0, ceil((HANDLES + 2 * missing - pack[STICK]) / 4))
