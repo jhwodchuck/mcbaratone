@@ -34,6 +34,11 @@ ARROWS = frozenset({"minecraft:arrow", "minecraft:spectral_arrow", "minecraft:ti
 #: Armour retired by wear. Leather boots stop freezing and gold is the piglin
 #: ward, so a carried leather or golden piece is never retired, however worn.
 RETIRED_ARMOR = frozenset({"copper", "chainmail", "iron", "diamond", "netherite"})
+#: No combat, trade or craft code uses a crossbow, in any condition. Pillagers
+#: drop them, and no rule named them: live A1 2026-12-31 two held 2 of 27 used
+#: slots, and 97 tidies in 18 hours ended "no_excess" one slot short.
+#: The dropped ones are not ``plain_for_repair``, so never ask for that here.
+CROSSBOW = "minecraft:crossbow"
 #: Home bounds, the same as the spoil purge and the prep's storage gate.
 HOME_RADIUS = 32.0
 HOME_VERTICAL = 8.0
@@ -47,7 +52,8 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
     A pickaxe at or under the return reserve is spent only beside a durable
     stone-or-better pickaxe, and a sword at or under ``WORN_OUT_USES`` only
     beside a weapon above it. A bow at or under ``WORN_OUT_USES`` is spent
-    when no arrows are carried or a better bow is. A carried armour piece at
+    when no arrows are carried or a better bow is. A crossbow is always spent,
+    because nothing here shoots one. A carried armour piece at
     or under the combat floor is spent only while ``worn`` (the bridge's
     ``armor`` list) has a piece for that slot of at least its tier above the
     floor. Unknown wear never counts.
@@ -72,6 +78,7 @@ def spent_gear(entries: Iterable[dict], worn: Iterable[dict] = ()) -> Set[Tuple[
          replaced(lambda i: i.endswith(("_sword", "_axe")), WORN_OUT_USES)),
         (lambda i: i == "minecraft:bow", WORN_OUT_USES,
          not arrows or replaced(lambda i: i == "minecraft:bow", WORN_OUT_USES)),
+        (lambda i: i == CROSSBOW, math.inf, True),
     )
     spent = {
         (item_id, damage)
