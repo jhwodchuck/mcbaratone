@@ -1058,3 +1058,13 @@ def test_a_defence_abort_on_the_entrance_approach_walks_again(bot, monkeypatch):
     monkeypatch.setattr("baritone_client.common.navigation.goto", interrupted)
     ok, detail, *_ = iron_stockpile.run_supply_trip(bot, state(), now=1000.0)
     assert approaches and ok and "mined" in detail
+
+
+def test_long_productive_trip_starts_rest_after_return(bot, monkeypatch):
+    with_ore(bot, 64)
+    st = state()
+    monkeypatch.setattr(iron_stockpile.time, "time", lambda: 4000 if getattr(bot, "smelt_later", False) else 1000)
+    assert iron_stockpile.run_supply_trip(bot, st)[0]
+    rec = st.custom_data[iron_stockpile.KEY]
+    assert rec["last_attempt"] == 1000
+    assert rec["next_trip"] == 4000 + iron_stockpile.SUCCESS_REST

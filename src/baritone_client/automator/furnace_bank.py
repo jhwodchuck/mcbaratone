@@ -409,6 +409,7 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     record = _record(state)
     if getattr(client, "_storage_survival_abort", False):
         return False, "storage survival stop", 0, 0
+    carried_iron = _count(client, "minecraft:raw_iron")
     fuel = _fuel(client, state)
     wood = None if fuel or getattr(client, "_storage_survival_abort", False) else _food_fuel(client, state, record)
     if wood:
@@ -479,6 +480,7 @@ def tend_bank(client: Any, state: Any, *, now: Optional[float] = None,
     record["next_check"] = max(current + MIN_TEND_GAP, min(waiting)) if waiting else current + IDLE_TEND_SECONDS
     record["last_tended"] = current
     record["stalled_until"] = 0.0 if loaded else current + STALLED_SECONDS
+    record["last_carried_iron"] = carried_iron
     if collected:
         emit_diagnostic("production_yield", source="furnace_bank", items=dict(collected))
     if collected.get("minecraft:iron_ingot"):
@@ -531,7 +533,21 @@ def select_furnace_bank(state: Any, signals: Any, cooldown_ready: bool, *, now: 
     counter = getattr(signals, "count", None)
     carried = sum(counter(raw) for raw, _product in SMELTS) if callable(counter) else 0
     stalled = current < float(record.get("stalled_until", 0) or 0)
-    if blueprint.due(state, KEY, now=current) or (carried >= MIN_LOAD and not stalled):
+    from . import mining_gates, pack_upkeep
+    from .iron_stockpile import IRON_REFILL_SCORE, RAW_IRON
+
+    due = blueprint.due(state, KEY, now=current)
+    if (mining_gates._repairing(state) and getattr(signals, "inventory_observed", False)
+            and pack_upkeep._at_home(getattr(signals, "position", None), house)):
+        raw = counter(RAW_IRON) if callable(counter) else 0
+        prior = record.get("last_carried_iron")
+        # A new haul can interrupt an idle wait. Never loop on the same blocked input.
+        fresh = type(prior) is int and 0 <= prior < raw
+        if ((raw > 0 and (due or not stalled or fresh))
+                or (due and mining_gates.pending_iron(state, current))):
+            return LocalOpportunity(OpportunityKind.FURNACE_BANK, IRON_REFILL_SCORE + 1,
+                                    "tend iron for armor before another descent", location=house)
+    if due or (carried >= MIN_LOAD and not stalled):
         return LocalOpportunity(OpportunityKind.FURNACE_BANK, SCORE, "tend the furnace bank", location=house)
     return None
 
