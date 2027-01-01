@@ -544,3 +544,29 @@ def test_unknown_slots_keep_prior_evidence_and_verified_yield_without_stale_fuel
     furnace_bank.tend_bank(bank.client, state, now=1060)
     assert record["furnaces"][key]["count"] == 5
     assert [e["items"] for n, e in events if n == "production_yield"] == [{INGOT: 4}]
+
+
+def test_armor_haul_precedes_repeat_descent_but_respects_failed_load():
+    state = _built_state(next_check=2000, stalled_until=2000, last_carried_iron=0)
+    state.custom_data["pearl_gear_resupply"] = True
+    signals = _signals(inventory={RAW: 8}, inventory_observed=True, position=ANCHOR)
+    choose = furnace_bank.select_furnace_bank
+    assert choose(state, signals, True, now=1000).score > iron_stockpile.IRON_REFILL_SCORE
+    assert choose(state, signals, False, now=1000) is None
+    state.custom_data[furnace_bank.KEY]["last_carried_iron"] = 8
+    assert choose(state, signals, True, now=1000) is None
+    assert choose(state, signals, True, now=2100).score > iron_stockpile.IRON_REFILL_SCORE
+    state.custom_data["pearl_gear_resupply"] = False
+    assert choose(state, signals, True, now=2100).score == furnace_bank.SCORE
+
+
+def test_due_armor_batch_is_collected_before_refill():
+    key = ",".join(map(str, list(furnace_bank.furnaces(BANK_ORIGIN))[0]))
+    slots = {key: dict(item=RAW, count=8, ready_at=1080)}
+    state = _built_state(next_check=1080, last_tended=1000, furnaces=slots)
+    state.custom_data["pearl_gear_resupply"] = True
+    signals = _signals(inventory={}, inventory_observed=True, position=ANCHOR)
+    choose = furnace_bank.select_furnace_bank
+    assert choose(state, signals, True, now=1050) is None
+    assert choose(state, signals, True, now=1081).score > iron_stockpile.IRON_REFILL_SCORE
+    assert choose(state, signals, True, now=3000).score == furnace_bank.SCORE

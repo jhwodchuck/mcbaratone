@@ -629,7 +629,7 @@ def _run_supply_trip(client: Any, state: Any, trip: _TripObservation, *, now: Op
     anchor = _home(state)
 
     def done(ok: bool, detail: str, *, retry_after: Optional[float] = None, quota_met=False):
-        clock = time.time() if now is None and trip.kind == "gold" else current
+        clock = time.time() if now is None and (ok or trip.kind == "gold") else current
         _schedule(rec, clock, ok, trip.kind, retry_after, quota_met=quota_met)
         after = iron_stock(client, state)
         print(f"IRON SUPPLY: {detail} (stock {before}->{after})")
