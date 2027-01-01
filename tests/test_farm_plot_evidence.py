@@ -126,3 +126,24 @@ def test_rejects_invalid_origin_without_reading_world(origin):
 
     assert not verified_crop_plot_plane(client, origin)
     assert calls == []
+
+
+@pytest.mark.parametrize("width", [7, 9])
+def test_outer_row_is_checked_for_reserves_and_harvest(width):
+    from baritone_client.common import wheat_recovery
+
+    x, y, z = ORIGIN
+    offset = width // 2
+    blocks = _plot(water=(0, 0), crops={})
+    blocks[x + offset, y, z] = {"id": "minecraft:farmland"}
+    blocks[x + offset, y + 1, z] = {"id": "minecraft:carrots", "state": {"age": "7"}}
+    client, calls = _client(blocks)
+    assert not verified_crop_plot_plane(client, ORIGIN)
+    calls.clear()
+    assert verified_crop_plot_plane(client, ORIGIN, ripe_crop="minecraft:carrots", width=width)
+    assert len(calls) == 2 * width ** 2
+    if width == 9:
+        state = SimpleNamespace(custom_data={"farm_plot": {"origin": [x-5, y, z-5]}})
+        assert wheat_recovery.ripe_plots(client, state, {}, [ORIGIN], 1) == ([ORIGIN], "minecraft:carrots")
+    blocks[x + offset, y, z + offset] = {"id": "minecraft:air", "loaded": False}
+    assert not verified_crop_plot_plane(client, ORIGIN, width=width)

@@ -31,7 +31,8 @@ def _block_data(client, position):
         return None
     for envelope in (response, response.get("data")):
         if isinstance(envelope, Mapping) and (
-            envelope.get("success") is False
+            envelope.get("loaded") is False
+            or envelope.get("success") is False
             or str(envelope.get("status", "")).casefold()
             in {"error", "failed", "failure"}
             or envelope.get("error") not in (None, "", False)
@@ -55,8 +56,8 @@ class PlotEvidence:
     safe_center: bool
 
 
-def _inspect_plot(client, origin, counts) -> PlotEvidence | None:
-    """Observe irrigation and supported crops on a saved 5x5 plane.
+def _inspect_plot(client, origin, counts, width) -> PlotEvidence | None:
+    """Observe irrigation and supported crops on a saved crop plane.
 
     ``origin`` is the soil-level center recorded by farm setup. Water may be
     off-center, but must be a level-0 source on that plane. Only supported
@@ -75,7 +76,9 @@ def _inspect_plot(client, origin, counts) -> PlotEvidence | None:
         return None
 
     x, y, z = origin
-    half = _PLOT_SIZE // 2
+    if type(width) is not int or width not in (5, 7, 9):
+        return None
+    half = width // 2
     crops = set()
     ripe = set()
     empty_soil = 0
@@ -116,10 +119,10 @@ def _inspect_plot(client, origin, counts) -> PlotEvidence | None:
     return PlotEvidence(bool(counts["water"]), frozenset(crops), frozenset(ripe), empty_soil, safe_center)
 
 
-def inspect_plot(client, origin, *, check=None, ripe_crop=None) -> PlotEvidence | None:
+def inspect_plot(client, origin, *, check=None, ripe_crop=None, width=_PLOT_SIZE) -> PlotEvidence | None:
     """Report incomplete reads separately from fully observed empty plots."""
     counts = dict(water=0, farmland=0, crops=0, unread=0, reads=0)
-    plot = _inspect_plot(client, origin, counts)
+    plot = _inspect_plot(client, origin, counts, width)
     if check is None:
         return plot
     if not counts["reads"]:
@@ -148,8 +151,8 @@ def inspect_plot(client, origin, *, check=None, ripe_crop=None) -> PlotEvidence 
     return plot
 
 
-def verified_crop_plot_plane(client, origin, *, ripe_crop=None) -> bool:
+def verified_crop_plot_plane(client, origin, *, ripe_crop=None, width=_PLOT_SIZE) -> bool:
     """Only a complete, irrigated crop plane authorizes native harvesting."""
-    plot = inspect_plot(client, origin, check="native_harvest", ripe_crop=ripe_crop)
+    plot = inspect_plot(client, origin, check="native_harvest", ripe_crop=ripe_crop, width=width)
     return bool(plot and plot.irrigated and plot.crops
                 and (ripe_crop is None or ripe_crop in plot.ripe))

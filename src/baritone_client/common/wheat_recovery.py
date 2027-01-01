@@ -99,12 +99,12 @@ def ripe_plots(client, state, worker, known, limit):
     cursor = int(worker.get("wheat_cursor", 0))
     # One local check before rotating through remote sites. Pace it even
     # when navigation fails, so distant plots still get their turn.
-    from ..automator.farm_plot import is_plot_center
+    from ..automator.farm_plot import bed_size, is_plot_center
 
     home = next((p for p in known if is_plot_center(state, p)), None)
     if home and _available(state, worker, home) and worker.get("home_scan_after", 0) <= time.time():
         worker["home_scan_after"] = time.time() + 300
-        evidence = inspect_plot(client, home, check="reserve_scan")
+        evidence = inspect_plot(client, home, check="reserve_scan", width=bed_size(state, home))
         if evidence and evidence.irrigated:
             for crop in ("minecraft:wheat", "minecraft:carrots"):
                 if crop in evidence.ripe:
@@ -115,7 +115,7 @@ def ripe_plots(client, state, worker, known, limit):
         worker["wheat_cursor"] = (cursor + step + 1) % len(known)
         if not _available(state, worker, plot):
             continue
-        evidence = inspect_plot(client, plot, check="reserve_scan")
+        evidence = inspect_plot(client, plot, check="reserve_scan", width=bed_size(state, plot) or 5)
         has_wheat = bool(evidence and evidence.irrigated and "minecraft:wheat" in evidence.crops)
         scan[_key(plot)] = "wheat" if has_wheat else "other"
         if evidence is None:

@@ -300,9 +300,10 @@ def run_wheat_farm_harvest(client, x, y, z, range_, *, ripe_crop=None, bed_width
             return False
     elif not farming.goto(client, x, y + 1, z, timeout=120, tolerance=4, radius=2):
         return False
-    if not verified_crop_plot_plane(client, (x, y, z), ripe_crop=ripe_crop):
+    width = 5 if bed_width is None else bed_width
+    if not verified_crop_plot_plane(client, (x, y, z), ripe_crop=ripe_crop, width=width):
         return False
-    original_wheat = _capture_mature_wheat(client, x, y, z)
+    original_wheat = _capture_mature_wheat(client, x, y, z, size=width)
     target = "minecraft:carrot" if ripe_crop == "minecraft:carrots" else _WHEAT
     before = farming.count_item(client, target)
     try:
