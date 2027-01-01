@@ -234,7 +234,7 @@ def test_stored_escape_pick_requires_durable_pair(case, monkeypatch, best, damag
     bot, state = case
     state.checkpoint_dir = "fixture"
     bot.slots[10], bot.slots[11] = empty(10), empty(11)
-    monkeypatch.setattr(storage_reconcile, "home_sources", lambda *_: [(2, 70, 1)])
+    monkeypatch.setattr(storage_reconcile, "home_sources", lambda *_, **kw: [(2, 70, 1)])
     monkeypatch.setattr(kit, "_home", lambda *_: True)
     monkeypatch.setattr(kit, "emit_diagnostic", lambda *a, **kw: None)
     monkeypatch.setattr(kit, "_snapshot", lambda c: {"picks": 1 + len(c.clicks)})

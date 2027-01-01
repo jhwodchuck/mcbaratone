@@ -121,7 +121,8 @@ def _stored_pick(client, state, anchor, pack):
                  and s["max_damage"] - s["damage"] >= minimum]
         return [min(picks, key=lambda s: s["damage"])] if picks else None
 
-    for pos in home_sources(client, state, [STONE], anchor):
+    limit = PICKAXE_MAX_DAMAGE[STONE] - minimum
+    for pos in home_sources(client, state, [STONE], anchor, max_damage_taken=limit):
         if not _home(client, anchor):
             raise ValueError("unsafe_pick_transfer")
         moved = take_home_gear(client, state, anchor, pos, choose)

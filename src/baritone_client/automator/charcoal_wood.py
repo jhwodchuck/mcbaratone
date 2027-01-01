@@ -121,7 +121,8 @@ def gather_charcoal_logs(client, state, wanted, anchor):
         for row in candidates:
             x, y, z = (int(row[a]) for a in ("x", "y", "z"))
             key = f"{x},{y},{z}"
-            if (key in blocked or not 10 < math.hypot(x - anchor[0], z - anchor[2]) <= REACH
+            if (key in blocked or math.hypot(x - anchor[0], z - anchor[2]) <= 10
+                    or math.dist((x, y, z), anchor) > REACH
                     or not anchor[1] - BAND_BELOW <= y <= anchor[1] + BAND_ABOVE):
                 continue
             log = _block(client, (x, y, z))
