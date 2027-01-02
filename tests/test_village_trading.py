@@ -561,7 +561,7 @@ def test_overflow_only_for_flesh_in_unreserved_single_home_chests(monkeypatch):
     monkeypatch.setattr(supplies, "_Stock", lambda _: catalog)
     state = SimpleNamespace()
     assert supplies._sources(state, HOME, HOME, {}, [CARROT], trade=True) == [((6, 70, 0), CARROT, False)]
-    assert supplies._sources(state, HOME, HOME, {}, [market.FLESH]) == [((6, 70, 0), market.FLESH)]
+    assert supplies._sources(state, HOME, HOME, {}, [market.FLESH]) == [((6, 70, 0), market.FLESH, False)]
     assert supplies._sources(state, HOME, HOME, {}, [market.FLESH], trade=True) == [
         ((9, 70, 0), market.FLESH, True), ((8, 70, 0), market.FLESH, True), ((6, 70, 0), market.FLESH, False)]
 

@@ -16,8 +16,9 @@ def kit(monkeypatch):
     pack = {COBBLE: 23, "minecraft:stone_bricks": 3}
     visits = []
 
-    def take(client, pos, items, *, target_total, open_attempts, allow_recovery_access):
+    def take(client, pos, items, *, target_total, open_attempts, allow_recovery_access, require_single_chest):
         assert open_attempts == 1 and not allow_recovery_access
+        assert require_single_chest is (pos == (2, 64, 1))
         item, = items
         visits.append((item, target_total))
         moved = min(10, target_total - pack.get(item, 0))
@@ -28,7 +29,7 @@ def kit(monkeypatch):
     monkeypatch.setattr(supplies.inventory, "free_inventory_slots", lambda _: 3)
     monkeypatch.setattr(supplies, "_fresh_safe_position", lambda *a, **kw: HOME)
     monkeypatch.setattr(supplies.pearl_shelter, "_safe", lambda *_: True)
-    monkeypatch.setattr(supplies, "_sources", lambda *_: [((2, 64, 1), COBBLE), ((0, 64, 2), STONE)])
+    monkeypatch.setattr(supplies, "_sources", lambda *_: [((2, 64, 1), COBBLE, True), ((0, 64, 2), STONE, False)])
     monkeypatch.setattr(supplies, "withdraw_bounded_items", take)
     return SimpleNamespace(state=state, pack=pack, visits=visits, client=SimpleNamespace())
 
@@ -84,7 +85,26 @@ def test_managed_sources_exclude_player_adjacent_and_machine_chests(monkeypatch)
     catalog = SimpleNamespace(list_containers=lambda: rows, machine_cells={(3, 64, 0)},
                               find_item=lambda item: rows if item == COBBLE else [])
     monkeypatch.setattr(supplies, "_Stock", lambda _: catalog)
-    assert supplies._sources(SimpleNamespace(), HOME, HOME, {}) == [((4, 64, 0), COBBLE)]
+    assert supplies._sources(SimpleNamespace(), HOME, HOME, {}) == [((4, 64, 0), COBBLE, False)]
+
+
+def test_stone_banked_in_own_overflow_chest_supplies_the_shelter(monkeypatch):
+    """Live: 180 blocks sat beside a hunter that reported none for a whole evening."""
+    stock = {(1, 64, 0): ("minecraft:andesite", 3), (3, 64, 0): (COBBLE, 160), (5, 64, 0): (COBBLE, 64)}
+    rows = [dict(x=x, y=y, z=z, dimension="minecraft:overworld", purpose="mining_overflow",
+                 container_type="minecraft:chest", capacity_slots=27, metadata_json="{}")
+            for x, y, z in stock]
+    rows[2]["metadata_json"] = {"player_owned": True}
+
+    def find(item):
+        return [dict(row, count=stock[row["x"], 64, 0][1]) for row in rows
+                if stock[row["x"], 64, 0][0] == item]
+
+    catalog = SimpleNamespace(list_containers=lambda: rows, machine_cells=(), find_item=find)
+    monkeypatch.setattr(supplies, "_Stock", lambda _: catalog)
+    wanted = [((3, 64, 0), COBBLE, True), ((1, 64, 0), "minecraft:andesite", True)]
+    assert supplies._sources(SimpleNamespace(), HOME, HOME, {}) == wanted
+    assert supplies._sources(SimpleNamespace(), HOME, HOME, {}, trade=True) == []
 
 
 def test_end_unlock_top_up_immediately_precedes_hunt(kit, monkeypatch):
