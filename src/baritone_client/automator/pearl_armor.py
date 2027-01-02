@@ -15,6 +15,8 @@ from . import gear_recycling as gear
 from .station_supplies import _Stock
 
 MINIMUM = inventory.MIN_COMBAT_ARMOR_DURABILITY
+#: A walk home this short is safer after dark than standing outside until dawn.
+NIGHT_WALK = 48
 
 
 def needs_resupply(state):
@@ -289,7 +291,7 @@ def prepare_home_armor(client, state):
             or worn_out_pieces(client) or gaps(client)):
         return True
     if not _at_home(here, anchor):
-        if restock:
+        if restock and dist(here, anchor) > NIGHT_WALK:
             from ..common.pearl_shelter import build_window
             from ..common.path_lighting import _read
 

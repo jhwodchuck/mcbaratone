@@ -21,37 +21,44 @@ BUILD = len(tuple(pearl_shelter._build_plan((0, 0, 0))))
 TARGET = BUILD + 8  # best effort, never require extra blocks for an existing roof
 
 
+def _own_overflow(pos, row):
+    """A single chest this bot placed for its own mining surplus."""
+    meta = row.get("metadata_json")
+    if isinstance(meta, str):
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            return False
+    return (isinstance(meta, dict) and row.get("container_type") == "minecraft:chest"
+            and row.get("capacity_slots") == 27 and meta.get("player_owned", False) is False
+            and meta.get("fleet_managed", True) is True
+            and meta.get("canonical_coordinate", pos) in (pos, list(pos)))
+
+
 def _sources(state, anchor, here, counts, items=pearl_shelter.MATERIALS, *, trade=False):
+    """Yield (chest, item, single). Pass ``single`` on so the live chest is checked too."""
     catalog = _Stock(state)
     eligible, overflow = set(), set()
     for pos, row, _ in _home_rows(catalog, anchor):
-        if trade and row.get("purpose") == "mining_overflow":
-            meta = row.get("metadata_json")
-            if isinstance(meta, str):
-                try:
-                    meta = json.loads(meta)
-                except ValueError:
-                    continue
-            if not isinstance(meta, dict):
-                continue
-            if (row.get("container_type") == "minecraft:chest" and row.get("capacity_slots") == 27
-                    and meta.get("player_owned", False) is False and meta.get("fleet_managed", True) is True
-                    and meta.get("canonical_coordinate", pos) in (pos, list(pos))):
-                overflow.add(pos)
-        elif _fleet_managed(row) and row.get("capacity_slots") in (27, 54):
+        mined = row.get("purpose") == "mining_overflow"
+        if mined and _own_overflow(pos, row):
+            overflow.add(pos)
+        elif not (mined and trade) and _fleet_managed(row) and row.get("capacity_slots") in (27, 54):
             eligible.add(pos)
     choices = []
     for item in items:
-        pool = eligible | overflow if item == "minecraft:rotten_flesh" else eligible
+        # Tidying banks surplus stone in the overflow chest. After a raid on the
+        # other chests that was the only stone left, and no hunt could start.
+        spare = item == "minecraft:rotten_flesh" if trade else item in pearl_shelter.MATERIALS
+        pool = eligible | overflow if spare else eligible
         allowed = pool - reserved_home_cells(catalog, [item]) - unavailable(state)
         for row in catalog.find_item(item):
             pos = tuple(row[k] for k in "xyz")
             if pos in allowed and row["dimension"] == "minecraft:overworld" and row["count"] > 0:
-                rank = -row["count"] if trade else not counts.get(item)
+                # Only two visits: do not spend them on a handful of blocks.
+                rank = -row["count"] if trade else (not counts.get(item), -min(row["count"], TARGET))
                 choices.append((rank, dist(pos, here), pos, item, pos in overflow))
-    if trade:
-        return [(pos, item, single) for _, _, pos, item, single in sorted(choices)]
-    return [(pos, item) for _, _, pos, item, _ in sorted(choices)]
+    return [(pos, item, single) for _, _, pos, item, single in sorted(choices)]
 
 
 def _total(counts):
@@ -91,7 +98,7 @@ def top_up(client, state):
             return
         visits = 0
         blocked = set()
-        for pos, item in _sources(state, anchor, here, counts):
+        for pos, item, single in _sources(state, anchor, here, counts):
             needed = TARGET - _total(counts)
             if needed <= 0 or visits >= 2:
                 break
@@ -108,7 +115,8 @@ def top_up(client, state):
             prior = counts
             with observe_access() as access:
                 moved = withdraw_bounded_items(client, pos, [item], target_total=held + needed,
-                                                open_attempts=1, allow_recovery_access=False)
+                                                open_attempts=1, allow_recovery_access=False,
+                                                require_single_chest=single)
             counts = inventory.get_inventory(client)
             after = counts.get(item, 0)
             if (getattr(client, "_storage_survival_abort", False)

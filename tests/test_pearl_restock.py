@@ -78,6 +78,16 @@ def test_remote_restock_waits_for_verified_clear_daylight(trip, monkeypatch, wea
     assert not trip.walks and trip.state.custom_data[SHORT] is True
 
 
+@pytest.mark.parametrize("site", [(20, 53, 0), (40, 64, 0)])
+def test_short_walk_home_does_not_wait_outside_for_dawn(trip, site):
+    """Live: seven holds in a hollow 26 blocks from the door ended beside a creeper."""
+    trip.client.transport.position = dict(zip("xyz", site))
+    trip.client.transport.tick = 16000
+    trip.state.custom_data[SHORT] = True
+    assert pearl_armor.prepare_home_armor(trip.client, trip.state)
+    assert trip.walks == [HOME] and trip.events == ["home"]
+
+
 @pytest.mark.parametrize("arrival", [None, SITE])
 def test_failed_or_unverified_home_arrival_keeps_shortage(trip, arrival):
     assert trip.refuge() == (None, "shelter_materials")
